@@ -188,14 +188,11 @@ impl<T: Debug + ZeroCopySend + 'static> Subscriber<[T]> {
 #[track_caller]
 fn receive_error(e: iceoryx2::port::ReceiveError) -> Error {
     use iceoryx2::port::ReceiveError;
-    match e {
-        ReceiveError::ExceedsMaxBorrows => {
-            Error::temporary(ErrorKind::ResourceExhausted, "receive IPC sample").with_source(e)
-        }
-        ReceiveError::ConnectionFailure(_) => {
-            Error::caused_by(ErrorKind::Unavailable, "receive IPC sample", e)
-        }
-    }
+    let kind = match e {
+        ReceiveError::ExceedsMaxBorrows => ErrorKind::ResourceExhausted,
+        ReceiveError::ConnectionFailure(_) => ErrorKind::Unavailable,
+    };
+    Error::caused_by(kind, "receive IPC sample", e)
 }
 
 #[cfg(test)]

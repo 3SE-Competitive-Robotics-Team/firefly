@@ -1,13 +1,12 @@
 use core::fmt;
 use core::panic::Location;
 
-use crate::{ErrorKind, ErrorStatus};
+use crate::ErrorKind;
 
 /// A classified failure with its origin, operation, diagnostic context and source.
 #[derive(Clone)]
 pub struct Error {
     kind: ErrorKind,
-    status: ErrorStatus,
     message: String,
     operation: Option<&'static str>,
     location: &'static Location<'static>,
@@ -20,7 +19,6 @@ impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
-            status: ErrorStatus::Permanent,
             message: message.into(),
             operation: None,
             location: Location::caller(),
@@ -39,24 +37,9 @@ impl Error {
         Self::new(kind, message).with_source(source)
     }
 
-    #[track_caller]
-    pub fn temporary(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self::new(kind, message).with_status(ErrorStatus::Temporary)
-    }
-
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         self.kind
-    }
-
-    #[must_use]
-    pub const fn status(&self) -> ErrorStatus {
-        self.status
-    }
-
-    #[must_use]
-    pub const fn is_retryable(&self) -> bool {
-        self.status.is_retryable()
     }
 
     #[must_use]
@@ -71,12 +54,6 @@ impl Error {
 
     pub fn context(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.context.iter().map(|(k, v)| (*k, v.as_str()))
-    }
-
-    #[must_use]
-    pub fn with_status(mut self, status: ErrorStatus) -> Self {
-        self.status = status;
-        self
     }
 
     /// 设置当前操作；上层边界再次设置时替换该字段，不写入通用上下文。
@@ -105,7 +82,6 @@ impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Error")
             .field("kind", &self.kind)
-            .field("status", &self.status)
             .field("message", &self.message)
             .field("operation", &self.operation)
             .field("location", &self.location)
@@ -181,7 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn io_boundary_preserves_the_cause_and_path_without_promising_a_retry() {
+    fn io_boundary_preserves_the_kind_cause_path_and_location() {
         use crate::IoResultExt;
         use std::error::Error as _;
         use std::io::ErrorKind as Io;
@@ -198,7 +174,6 @@ mod tests {
             let call_line = line!() + 1;
             let error = result.at_path("read config", path).unwrap_err();
             assert_eq!(error.kind(), expected);
-            assert!(!error.is_retryable());
             assert_eq!(error.operation(), Some("read config"));
             assert_eq!(error.context().next(), Some(("path", "camera.toml")));
             assert_eq!(
@@ -217,27 +192,16 @@ mod tests {
 
     #[test]
     fn io_adapter_preserves_classification_and_context() {
-        let busy = Error::temporary(ErrorKind::ResourceExhausted, "sample loan")
-            .with_context("topic", "Test");
+        let busy =
+            Error::new(ErrorKind::ResourceExhausted, "sample loan").with_context("topic", "Test");
         let original = busy.to_string();
         let recovered = Error::from(std::io::Error::other(busy));
         assert_eq!(recovered.kind(), ErrorKind::ResourceExhausted);
-        assert!(recovered.is_retryable());
         assert_eq!(recovered.to_string(), original);
     }
 
     #[test]
-    fn kind_and_status() {
-        let e = Error::temporary(ErrorKind::Timeout, "planning timed out");
-        assert_eq!(e.kind(), ErrorKind::Timeout);
-        assert_eq!(e.status(), ErrorStatus::Temporary);
-        assert!(e.is_retryable());
-    }
-
-    #[test]
     fn error_parts_and_display() {
-        let e = Error::new(ErrorKind::InvalidArgument, "bad input");
-        assert!(!e.is_retryable());
         let e = Error::new(ErrorKind::OutOfRange, "index out of bounds")
             .with_context("piece", 3)
             .with_context("dim", "x");

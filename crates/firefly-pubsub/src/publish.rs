@@ -260,15 +260,12 @@ impl<T: Debug + ZeroCopySend + 'static> Publisher<[T]> {
 #[track_caller]
 fn loan_error(e: iceoryx2::port::LoanError) -> Error {
     use iceoryx2::port::LoanError;
-    match e {
-        LoanError::ExceedsMaxLoans | LoanError::OutOfMemory => {
-            Error::temporary(ErrorKind::ResourceExhausted, "loan IPC sample").with_source(e)
-        }
-        LoanError::ExceedsMaxLoanSize => {
-            Error::caused_by(ErrorKind::OutOfRange, "loan IPC sample", e)
-        }
-        LoanError::InternalFailure => Error::caused_by(ErrorKind::Internal, "loan IPC sample", e),
-    }
+    let kind = match e {
+        LoanError::ExceedsMaxLoans | LoanError::OutOfMemory => ErrorKind::ResourceExhausted,
+        LoanError::ExceedsMaxLoanSize => ErrorKind::OutOfRange,
+        LoanError::InternalFailure => ErrorKind::Internal,
+    };
+    Error::caused_by(kind, "loan IPC sample", e)
 }
 
 #[track_caller]
@@ -291,17 +288,14 @@ mod tests {
     use iceoryx2::port::{LoanError, SendError};
 
     #[test]
-    fn only_resource_pressure_makes_a_loan_retryable() {
+    fn publish_classifies_resource_pressure_size_and_delivery_failures() {
         let exhausted = loan_error(LoanError::ExceedsMaxLoans);
         assert_eq!(exhausted.kind(), ErrorKind::ResourceExhausted);
-        assert!(exhausted.is_retryable());
 
         let oversized = loan_error(LoanError::ExceedsMaxLoanSize);
         assert_eq!(oversized.kind(), ErrorKind::OutOfRange);
-        assert!(!oversized.is_retryable());
 
         let partial = send_error(SendError::UnableToDeliver);
         assert_eq!(partial.kind(), ErrorKind::Unavailable);
-        assert!(!partial.is_retryable());
     }
 }

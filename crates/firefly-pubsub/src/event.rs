@@ -90,7 +90,7 @@ impl TopicListener {
     /// 否则 fd 持续可读导致 busy-loop。当前只有一种事件 id，计数即排空。
     ///
     /// # Errors
-    /// 信号中断时可以再次排空。监听器内部故障或契约违规时返回内部错误。
+    /// 信号中断返回 `Interrupted`。监听器内部故障或契约违规返回 `Internal`。
     pub fn drain(&self) -> Result<usize, firefly_error::Error> {
         let count = self.listener.try_wait(|_| {}).map_err(drain_error)?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
@@ -106,14 +106,13 @@ impl FileDescriptorBased for TopicListener {
 impl SynchronousMultiplexing for TopicListener {}
 
 fn drain_error(source: ListenerWaitError) -> Error {
-    let message = "排空事件通知失败";
-    match source {
-        ListenerWaitError::InterruptSignal => Error::temporary(ErrorKind::Interrupted, message),
+    let kind = match source {
+        ListenerWaitError::InterruptSignal => ErrorKind::Interrupted,
         ListenerWaitError::ContractViolation | ListenerWaitError::InternalFailure => {
-            Error::new(ErrorKind::Internal, message)
+            ErrorKind::Internal
         }
-    }
-    .with_source(source)
+    };
+    Error::caused_by(kind, "排空事件通知失败", source)
 }
 
 #[cfg(test)]
@@ -122,17 +121,16 @@ mod tests {
     use std::error::Error as _;
 
     #[test]
-    fn only_an_interrupted_drain_is_retryable() {
+    fn drain_preserves_failure_kind_and_source() {
         use ListenerWaitError::{ContractViolation, InternalFailure, InterruptSignal};
 
-        for (source, kind, retryable) in [
-            (InterruptSignal, ErrorKind::Interrupted, true),
-            (ContractViolation, ErrorKind::Internal, false),
-            (InternalFailure, ErrorKind::Internal, false),
+        for (source, kind) in [
+            (InterruptSignal, ErrorKind::Interrupted),
+            (ContractViolation, ErrorKind::Internal),
+            (InternalFailure, ErrorKind::Internal),
         ] {
             let error = drain_error(source);
             assert_eq!(error.kind(), kind);
-            assert_eq!(error.is_retryable(), retryable);
             assert_eq!(
                 error.source().unwrap().downcast_ref::<ListenerWaitError>(),
                 Some(&source)

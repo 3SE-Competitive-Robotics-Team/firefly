@@ -147,13 +147,13 @@ impl Planner {
     }
 
     fn check_cancelled(&self) -> Result<()> {
-        if self.cancelled() {
-            Err(Error::temporary(
-                ErrorKind::Convergence,
-                "planning task cancelled",
-            ))
-        } else {
-            Ok(())
+        match self
+            .cancellation
+            .as_ref()
+            .and_then(crate::worker::Cancellation::stop_reason)
+        {
+            Some((kind, message)) => Err(Error::new(kind, message)),
+            None => Ok(()),
         }
     }
 
@@ -168,7 +168,8 @@ impl Planner {
 
     /// # Errors
     ///
-    /// `NotFound`：起点/终点不可达；`Convergence`：Rebound 超出迭代上限。
+    /// 目标不可达返回 `NotFound`，优化未收敛返回 `Convergence`。
+    /// 任务取消返回 `Interrupted`，超过求解截止时间返回 `Timeout`。
     #[fastrace::trace]
     pub fn plan(&mut self, start: State, goal: Point3<f64>) -> Result<PlanResult> {
         self.plan_in_swarm(start, goal, &[])
@@ -179,7 +180,7 @@ impl Planner {
     ///
     /// # Errors
     ///
-    /// `NotFound`：起点/终点不可达；`Convergence`：Rebound 超出迭代上限。
+    /// 错误分类见 [`Self::plan`]。
     #[fastrace::trace]
     pub fn plan_with_init(
         &mut self,
@@ -193,7 +194,7 @@ impl Planner {
 
     /// # Errors
     ///
-    /// `NotFound`：起点/终点不可达；`Convergence`：Rebound 超出迭代上限。
+    /// 错误分类见 [`Self::plan`]。
     #[fastrace::trace]
     pub fn plan_in_swarm(
         &mut self,
@@ -229,13 +230,14 @@ impl Planner {
                     false,
                 );
             }
+            self.check_cancelled()?;
         }
         result
     }
 
     /// # Errors
     ///
-    /// `NotFound`：起点/终点不可达；`Convergence`：Rebound 超出迭代上限。
+    /// 错误分类见 [`Self::plan`]。
     #[fastrace::trace]
     pub fn plan_in_swarm_with_init(
         &mut self,
@@ -333,7 +335,8 @@ impl Planner {
             touch_goal,
         );
         if check == CheckResult::Error {
-            return Err(Error::temporary(
+            self.check_cancelled()?;
+            return Err(Error::new(
                 ErrorKind::Convergence,
                 "planner: initial finely check failed",
             ));
@@ -371,6 +374,9 @@ impl Planner {
                         best = Some((outcome.final_cost, outcome));
                     }
                 }
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::Timeout) => {
+                    return Err(e);
+                }
                 Err(e) => log::debug!("multi-topo: 候选失败({e})"),
             }
         }
@@ -379,7 +385,7 @@ impl Planner {
                 log::debug!("multi-topo: 最优 final_cost={cost:.3}");
                 Ok(Self::finish(outcome))
             }
-            None => Err(Error::temporary(
+            None => Err(Error::new(
                 ErrorKind::Convergence,
                 "planner: all multi-topo candidates failed",
             )),
@@ -409,7 +415,7 @@ impl Planner {
             self.check_cancelled()?;
             iteration += 1;
             if iteration > Self::REBOUND_MAX_ITERATIONS {
-                return Err(Error::temporary(
+                return Err(Error::new(
                     ErrorKind::Convergence,
                     format!("planner exceeded rebound iteration limit ({iteration})"),
                 ));
@@ -460,7 +466,7 @@ impl Planner {
                     planes_by_point.iter().map(Vec::len).sum::<usize>()
                 );
                 if rebound_times > 20 {
-                    return Err(Error::temporary(
+                    return Err(Error::new(
                         ErrorKind::Convergence,
                         "planner exceeded rebound limit",
                     ));
@@ -491,7 +497,7 @@ impl Planner {
             }
             restart_nums += 1;
             if restart_nums >= 3 {
-                return Err(Error::temporary(
+                return Err(Error::new(
                     ErrorKind::Convergence,
                     "planner exceeded restart limit",
                 ));

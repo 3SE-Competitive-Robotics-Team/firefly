@@ -79,33 +79,37 @@ impl Daemon {
     fn ground(&self) -> firefly_error::Result<(firefly_pubsub::odom::OdomMessage, u64)> {
         use firefly_error::{Error, ErrorKind};
         if self.bus.airframe.within(Duration::from_secs(3)).is_none() {
-            return Err(Error::temporary(
+            return Err(Error::new(
                 ErrorKind::Unavailable,
                 "waiting for actuator airframe data",
             ));
         }
         let (pose, session, mode) = self.bus.navigation().ok_or_else(|| {
-            Error::temporary(
+            Error::new(
                 ErrorKind::Unavailable,
                 "waiting for fresh FC, attitude and initialized odometry",
             )
         })?;
         if mode != Mode::Disarmed {
-            return Err(Error::temporary(
-                ErrorKind::Unavailable,
+            return Err(Error::new(
+                ErrorKind::Rejected,
                 format!("waiting for FC DISARMED, currently {}", mode.name()),
             ));
         }
         let velocity = speed(pose);
-        if self.bus.fc.fresh().is_none_or(|fc| fc.can_arm != 1) {
-            return Err(Error::temporary(
-                ErrorKind::Unavailable,
+        let fc =
+            self.bus.fc.fresh().ok_or_else(|| {
+                Error::new(ErrorKind::Unavailable, "waiting for FC arming checks")
+            })?;
+        if fc.can_arm != 1 {
+            return Err(Error::new(
+                ErrorKind::Rejected,
                 "waiting for FC arming checks",
             ));
         }
         if velocity > 0.12 {
-            return Err(Error::temporary(
-                ErrorKind::Unavailable,
+            return Err(Error::new(
+                ErrorKind::Rejected,
                 format!(
                     "waiting for stationary odometry, speed {velocity:.3} m/s exceeds 0.12 m/s"
                 ),

@@ -2,11 +2,9 @@
 
 mod error;
 mod kind;
-mod status;
 
 pub use error::{Error, Result};
 pub use kind::ErrorKind;
-pub use status::ErrorStatus;
 
 /// Print one terminal diagnostic on stderr and return the process exit code.
 pub fn report(app: &str, result: Result<()>) -> std::process::ExitCode {

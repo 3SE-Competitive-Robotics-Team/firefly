@@ -107,7 +107,7 @@ impl Astar {
     /// # Errors
     ///
     /// `OutOfRange`：起点/终点在地图外或无法外推至自由；`NotFound`：无可达路径；
-    /// `Convergence`：超出扩展上限。
+    /// `ResourceExhausted`：用完节点扩展预算；`Interrupted`：搜索被取消。
     #[fastrace::trace]
     pub fn search(
         &mut self,
@@ -179,7 +179,7 @@ impl Astar {
             if expansions.is_multiple_of(64)
                 && self.cancelled.as_ref().is_some_and(|cancelled| cancelled())
             {
-                return Err(Error::temporary(ErrorKind::Convergence, "a* cancelled"));
+                return Err(Error::new(ErrorKind::Interrupted, "a* cancelled"));
             }
             if self.rounds[node.0 as usize] != round
                 || self.state[node.0 as usize] != NodeState::Open
@@ -190,8 +190,8 @@ impl Astar {
                 return Ok(self.reconstruct(map, goal_node, start_pt, goal_pt));
             }
             if expansions >= self.config.max_expansions {
-                return Err(Error::temporary(
-                    ErrorKind::Convergence,
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
                     "a* exceeded expansion limit",
                 ));
             }
@@ -200,7 +200,7 @@ impl Astar {
             let idx = Self::decode(map, node);
             self.expand(map, idx, goal_idx, node, g);
         }
-        Err(Error::temporary(ErrorKind::NotFound, "no path found"))
+        Err(Error::new(ErrorKind::NotFound, "no path found"))
     }
 
     #[inline]
@@ -510,6 +510,19 @@ mod tests {
         assert_eq!(path.points().first(), Some(&Vector3::new(0.5, 0.5, 0.5)));
         assert_eq!(path.points().last(), Some(&Vector3::new(9.5, 0.5, 0.5)));
         assert!(path.points().len() <= 10);
+    }
+
+    #[test]
+    fn expansion_budget_and_cancellation_have_distinct_kinds() {
+        let map = empty_map();
+        let mut astar = Astar::with_config(AstarConfig {
+            max_expansions: 0,
+            ..AstarConfig::default()
+        });
+        let run = |astar: &mut Astar| search(astar, &map, [0.5; 3], [9.5; 3]).unwrap_err();
+        assert_eq!(run(&mut astar).kind(), ErrorKind::ResourceExhausted);
+        astar.set_cancellation(Some(std::sync::Arc::new(|| true)));
+        assert_eq!(run(&mut astar).kind(), ErrorKind::Interrupted);
     }
 
     #[test]

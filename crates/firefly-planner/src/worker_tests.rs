@@ -280,6 +280,25 @@ fn stalled_solver_cannot_block_safety_or_queue_snapshots() {
 }
 
 #[test]
+fn planner_reports_cancellation_and_deadline_separately() {
+    use firefly_error::ErrorKind;
+
+    let mut fsm = fsm();
+    let planner = &mut fsm.manager.planner;
+    for (flag, budget, kind) in [
+        (false, Duration::ZERO, ErrorKind::Timeout),
+        (true, Duration::from_secs(10), ErrorKind::Interrupted),
+    ] {
+        planner.set_cancellation(Cancellation {
+            flag: Arc::new(AtomicBool::new(flag)),
+            deadline: Instant::now() + budget,
+        });
+        let error = planner.plan(state(), Point3::new(4., 1., 1.)).unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+}
+
+#[test]
 fn cancelled_solver_does_not_run_optimization_or_retries() {
     let fsm = fsm();
     let ticket = completion(&fsm).ticket;

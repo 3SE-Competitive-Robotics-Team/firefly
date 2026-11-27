@@ -16,8 +16,20 @@ pub(crate) struct Cancellation {
     deadline: Instant,
 }
 impl Cancellation {
+    pub(crate) fn stop_reason(&self) -> Option<(firefly_error::ErrorKind, &'static str)> {
+        use firefly_error::ErrorKind;
+
+        if self.flag.load(Ordering::Relaxed) {
+            Some((ErrorKind::Interrupted, "planning task cancelled"))
+        } else if Instant::now() >= self.deadline {
+            Some((ErrorKind::Timeout, "planning deadline reached"))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.stop_reason().is_some()
     }
     fn cancel(&self) {
         self.flag.store(true, Ordering::Relaxed);
