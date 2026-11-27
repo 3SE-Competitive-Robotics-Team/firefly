@@ -406,6 +406,22 @@ def test_fly_through_requires_measured_speed_proximity_and_track(fault):
     ]
     result = evaluate(data)
     assert result["passed"] == (fault == "none"), result
+    if fault == "none":
+        passage, *stops = result["metrics"]["waypoints"]
+        assert (passage["index"], passage["arrival"]) == (0, "pass")
+        assert "hover_seconds" not in passage
+        assert [(s["index"], s["arrival"], s["hover_seconds"]) for s in stops] == [
+            (1, "stop", 3.), (2, "stop", 3.),
+        ]
+
+
+@pytest.mark.parametrize("arrival", [None, "unknown", {"stop": None}])
+def test_explicit_invalid_arrival_is_reported(arrival):
+    data = successful_evidence()
+    next(row for _, row in data.events if row["kind"] == "waypoint")["arrival"] = arrival
+    report = evaluate(data)
+    assert not report["passed"]
+    assert any("invalid waypoint arrival mode" in reason for reason in report["failures"])
 
 
 @pytest.mark.parametrize("fault", ["skipped", "identity", "wrong_goal", "wrong_return", "missing_intent", "short_hold", "no_track", "no_hold", "missed_middle", "count", "missing_count"])

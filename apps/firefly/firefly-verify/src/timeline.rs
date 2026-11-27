@@ -1,4 +1,5 @@
 use super::{Event, FlightEvidence, Report, Value, Vec3};
+use firefly_mission::Arrival;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 #[derive(Clone)]
@@ -53,7 +54,7 @@ impl EventPhase {
 }
 
 type PhaseLayout = Vec<(EventPhase, Option<&'static str>)>;
-fn layout(native: bool, round: bool, precision: bool, arrivals: &[Option<&str>]) -> PhaseLayout {
+fn layout(native: bool, round: bool, precision: bool, arrivals: &[Arrival]) -> PhaseLayout {
     use EventPhase::Native;
     use firefly_mission::Phase::{
         Acquire, Arm, Complete, Dwell, Ground, Hold, Hover, Land, Navigate, Takeoff,
@@ -76,7 +77,7 @@ fn layout(native: bool, round: bool, precision: bool, arrivals: &[Option<&str>])
     if round {
         for arrival in arrivals {
             layout.push((name(Navigate, "waypoint"), Some("waypoint")));
-            if *arrival == Some("stop") {
+            if *arrival == Arrival::Stop {
                 if native {
                     layout.push((Native(Hold), None));
                 }
@@ -102,7 +103,7 @@ fn layout(native: bool, round: bool, precision: bool, arrivals: &[Option<&str>])
 fn observed_windows(
     layout: PhaseLayout,
     observed: &[&Event],
-    arrivals: &[Option<&str>],
+    arrivals: &[Arrival],
     native: bool,
     report: &mut Report,
 ) -> Option<Vec<(&'static str, Phase)>> {
@@ -138,7 +139,7 @@ fn observed_windows(
             );
             if name == EventPhase::Native(Dwell)
                 || (name == EventPhase::Native(Navigate)
-                    && arrivals.get(cursor) == Some(&Some("pass")))
+                    && arrivals.get(cursor) == Some(&Arrival::Pass))
             {
                 cursor += 1;
             }
@@ -153,7 +154,7 @@ fn observed_windows(
 fn waypoint_legs(
     timeline: &Timeline,
     planned: &[&Event],
-    arrivals: &[Option<&str>],
+    arrivals: &[Arrival],
     windows: &[Phase],
     report: &mut Report,
 ) -> Option<Vec<Leg>> {
@@ -181,7 +182,7 @@ fn waypoint_legs(
     for ((i, (stamp, w)), arrival) in planned.iter().enumerate().zip(arrivals) {
         let travel = windows[cursor].clone();
         cursor += 1;
-        let hold = if *arrival == Some("stop") {
+        let hold = if *arrival == Arrival::Stop {
             cursor += 1;
             Some(windows[cursor - 1].clone())
         } else {
@@ -263,14 +264,18 @@ impl Timeline {
             return None;
         }
         let planned: Vec<_> = rows(data.events, "waypoint").collect();
-        let arrivals: Vec<_> = planned
+        let arrivals: Option<Vec<_>> = planned
             .iter()
-            .map(|e| e.1.get("arrival").map_or(Some("stop"), Value::as_str))
+            .map(|(_, row)| match row.get("arrival") {
+                None => Some(Arrival::Stop),
+                Some(value @ Value::String(_)) => Arrival::deserialize(value).ok(),
+                Some(_) => None,
+            })
             .collect();
-        report.check(
-            arrivals.iter().all(|a| matches!(a, Some("pass" | "stop"))),
-            "invalid waypoint arrival mode",
-        );
+        let Some(arrivals) = arrivals else {
+            report.check(false, "invalid waypoint arrival mode");
+            return None;
+        };
         let native = settings.get("mission_id").is_some() && settings.get("flight_id").is_some();
         let precision = settings["precision_land"] == true;
         let observed: Vec<_> = rows(data.events, "phase").collect();
