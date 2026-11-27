@@ -110,6 +110,41 @@ impl Stack {
             thread::sleep(Duration::from_millis(200));
         }
     }
+    fn wait_ready(
+        &mut self,
+        limit: Duration,
+        needs_planner: bool,
+        mut status: impl FnMut() -> firefly_error::Result<Value>,
+    ) -> firefly_error::Result<()> {
+        let mut reason = String::new();
+        self.wait(limit, || {
+            reason = match status() {
+                Err(error) => error.to_string(),
+                Ok(s) if s["ready"] != true => {
+                    if let Some(id) = s["active"]["id"].as_str() {
+                        format!("mission {id} is active")
+                    } else {
+                        s["waiting"]
+                            .as_str()
+                            .unwrap_or("mission service not ready")
+                            .to_owned()
+                    }
+                }
+                Ok(s) if needs_planner && s["planner_ready"] != true => {
+                    "waiting for planner heartbeat".into()
+                }
+                Ok(_) => return Ok(true),
+            };
+            Ok(false)
+        })
+        .map_err(|error| {
+            if error.kind() == ErrorKind::Timeout {
+                error.with_context("waiting", reason)
+            } else {
+                error
+            }
+        })
+    }
     fn board_snapshot(
         &mut self,
         socket: &Path,
@@ -260,12 +295,8 @@ fn fly(
     expected: &mut Vec<String>,
 ) -> firefly_error::Result<()> {
     for (i, plan) in plans.into_iter().enumerate() {
-        stack.wait(Duration::from_secs(90), || {
-            Ok(
-                call_at(socket, &Request::Status { id: None }).is_ok_and(|s| {
-                    s["ready"] == true && (plan.waypoints.is_empty() || s["planner_ready"] == true)
-                }),
-            )
+        stack.wait_ready(Duration::from_secs(90), !plan.waypoints.is_empty(), || {
+            call_at(socket, &Request::Status { id: None })
         })?;
         let id = format!("session-{nonce}-{}", i + 1);
         expected.push(id.clone());
@@ -442,6 +473,39 @@ pub fn run(hil: bool, paths: &[PathBuf], seed: u64) -> firefly_error::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_retries_and_reports_the_latest_blocker() {
+        let dir =
+            tempfile::tempdir_in(super::super::target::workspace_root().join("target")).unwrap();
+        let mut stack = Stack::new(dir.path(), "readiness-test").unwrap();
+        let offline = || Error::new(ErrorKind::Unavailable, "socket unavailable");
+        let grounded = json!({"ready":true, "planner_ready":false});
+        let mut replies = [Err(offline()), Ok(grounded.clone())].into_iter();
+        stack
+            .wait_ready(Duration::from_secs(2), false, || replies.next().unwrap())
+            .unwrap();
+        assert!(replies.next().is_none());
+
+        for (reply, expected) in [
+            (Err(offline()), "socket unavailable"),
+            (
+                Ok(json!({"ready":false, "waiting":"waiting for odometry"})),
+                "waiting for odometry",
+            ),
+            (
+                Ok(json!({"ready":false, "active":{"id":"survey"}})),
+                "mission survey is active",
+            ),
+            (Ok(grounded), "waiting for planner heartbeat"),
+        ] {
+            let error = stack
+                .wait_ready(Duration::ZERO, true, || reply.clone())
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Timeout);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     #[test]
     #[ignore = "requires release SIL stack, GPU and scene assets"]
