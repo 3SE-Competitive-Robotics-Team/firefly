@@ -4,12 +4,11 @@ use firefly_calibration::{
     calibration::Calibration,
     camera::{generic_camera::GenericCamera, kannala_brandt_camera4::KannalaBrandtCamera4},
 };
-use firefly_error::Result;
+use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::{Isometry3, Matrix3, SVector, Translation3, UnitQuaternion, Vector2, Vector3};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -35,24 +34,19 @@ struct Imu {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path).map_err(|e| {
-        error("Cannot open Kalibr file")
-            .with_source(e)
-            .with_context("path", path.display())
-    })?;
-    serde_yaml_ng::from_reader(file).map_err(|e| {
-        error("Invalid Kalibr sensor file")
-            .with_source(e)
+    let bytes = std::fs::read(path).at_path("read Kalibr calibration", path)?;
+    serde_yaml_ng::from_slice(&bytes).map_err(|e| {
+        Error::caused_by(ErrorKind::InvalidData, "Invalid Kalibr sensor file", e)
             .with_context("path", path.display())
     })
 }
 
 pub(super) fn load(directory: &Path) -> Result<SensorModel> {
     let paths: Vec<PathBuf> = std::fs::read_dir(directory)
-        .map_err(|e| error("Cannot read calibration directory").with_source(e))?
+        .at_path("read calibration directory", directory)?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| error("Cannot read calibration directory entry").with_source(e))?
+        .at_path("read calibration directory entry", directory)?
         .into_iter()
         .filter(|p| {
             p.file_name()

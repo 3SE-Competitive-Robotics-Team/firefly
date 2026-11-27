@@ -7,6 +7,7 @@ use iceoryx2::port::listener::{Listener, ListenerWaitError};
 use iceoryx2::port::notifier::Notifier;
 use iceoryx2::prelude::*;
 use iceoryx2::service::ipc::Service;
+use iceoryx2::waitset::{WaitSet, WaitSetAttachmentId, WaitSetRunError};
 
 use crate::node::IpcNode;
 
@@ -105,6 +106,33 @@ impl FileDescriptorBased for TopicListener {
 
 impl SynchronousMultiplexing for TopicListener {}
 
+/// Run until the handler requests a stop, a signal arrives, or an operation fails.
+///
+/// # Errors
+/// Returns the handler's original error or the classified [`WaitSet`] failure.
+pub fn wait_and_process(
+    waitset: &WaitSet<Service>,
+    operation: &'static str,
+    mut handle: impl FnMut(WaitSetAttachmentId<Service>) -> firefly_error::Result<CallbackProgression>,
+) -> firefly_error::Result<()> {
+    let mut handled = Ok(());
+    let waited = waitset.wait_and_process(|id| match handle(id) {
+        Ok(action) => action,
+        Err(error) => {
+            handled = Err(error);
+            CallbackProgression::Stop
+        }
+    });
+    handled?;
+    waited.map(|_| ()).map_err(|e| {
+        let kind = match e {
+            WaitSetRunError::InsufficientPermissions => ErrorKind::PermissionDenied,
+            WaitSetRunError::InternalError | WaitSetRunError::NoAttachments => ErrorKind::Internal,
+        };
+        Error::caused_by(kind, "process WaitSet events", e).with_operation(operation)
+    })
+}
+
 fn drain_error(source: ListenerWaitError) -> Error {
     let kind = match source {
         ListenerWaitError::InterruptSignal => ErrorKind::Interrupted,
@@ -119,6 +147,24 @@ fn drain_error(source: ListenerWaitError) -> Error {
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn waitset_returns_the_handlers_original_drain_failure() {
+        let waitset = WaitSetBuilder::new().create::<Service>().unwrap();
+        let _timer = waitset
+            .attach_interval(std::time::Duration::from_millis(1))
+            .unwrap();
+        let original =
+            drain_error(ListenerWaitError::InternalFailure).with_context("topic", "test");
+        let error =
+            wait_and_process(&waitset, "wait for event", |_| Err(original.clone())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(error.to_string(), original.to_string());
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<ListenerWaitError>(),
+            Some(&ListenerWaitError::InternalFailure)
+        );
+    }
 
     #[test]
     fn drain_preserves_failure_kind_and_source() {

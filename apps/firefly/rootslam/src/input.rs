@@ -3,14 +3,10 @@
 mod kalibr;
 use firefly_basalt::io::dataset_io::{DatasetIoFactory, DatasetIoInterface, VioDatasetPtr};
 use firefly_calibration::calibration::Calibration;
-use firefly_error::{Error, ErrorKind, Result};
+use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector2, Vector3, Vector4};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    io::BufReader,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Default, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -55,15 +51,10 @@ pub(crate) fn camera_time_in_imu_clock(time: i64, offset: i64) -> Result<i64> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path).map_err(|e| {
-        error("Cannot open sensor calibration")
+    let bytes = std::fs::read(path).at_path("read sensor calibration", path)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        Error::caused_by(ErrorKind::InvalidData, "Invalid sensor calibration", e)
             .with_context("path", path.display())
-            .with_source(e)
-    })?;
-    serde_json::from_reader(BufReader::new(file)).map_err(|e| {
-        error("Invalid sensor calibration")
-            .with_context("path", path.display())
-            .with_source(e)
     })
 }
 
@@ -304,6 +295,24 @@ mod tests {
     use firefly_basalt::io::dataset_io::ImageData;
     use firefly_calibration::image::image::ManagedImage;
     use std::sync::Arc;
+
+    #[test]
+    fn calibration_read_distinguishes_missing_file_and_invalid_content() {
+        use std::error::Error as _;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join("missing-calibration.json");
+        let missing = read_json::<serde_json::Value>(&path).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        assert!(missing.source().unwrap().is::<std::io::Error>());
+        assert!(
+            missing
+                .context()
+                .any(|(k, v)| k == "path" && v == path.to_string_lossy())
+        );
+        let malformed = read_json::<serde_json::Value>(&root.join("Cargo.toml")).unwrap_err();
+        assert_eq!(malformed.kind(), ErrorKind::InvalidData);
+        assert!(malformed.source().unwrap().is::<serde_json::Error>());
+    }
 
     #[test]
     fn kalibr_clock_direction_and_overflow() {

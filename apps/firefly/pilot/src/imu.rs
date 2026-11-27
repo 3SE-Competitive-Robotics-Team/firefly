@@ -2,15 +2,14 @@
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_imu::{Estimator, Options, Sample};
 use firefly_pubsub::{
-    event::TopicListener,
+    event::{TopicListener, wait_and_process},
     imu::{IMU_SUBSCRIPTION, IMU_TOPIC, ImuMessage},
     node::create_node,
     subscriber::Subscriber,
 };
 use iceoryx2::prelude::{CallbackProgression, ipc};
-use iceoryx2::waitset::{WaitSetAttachmentId, WaitSetBuilder, WaitSetRunResult};
+use iceoryx2::waitset::WaitSetBuilder;
 use nalgebra::{UnitQuaternion, Vector3};
-use std::cell::RefCell;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -126,59 +125,33 @@ fn run(
     let mut estimator = Estimator::new(options)?;
     let mut samples = Samples::default();
     let mut last_log = Instant::now();
-    let failure = RefCell::new(None::<Error>);
-    {
-        let mut on_event = |_attachment: WaitSetAttachmentId<ipc::Service>| {
-            if stop.load(Ordering::Relaxed) || !super::RUNNING.load(Ordering::Relaxed) {
-                return CallbackProgression::Stop;
-            }
-            let _ = imu_events.drain();
-            let result = {
-                let root = fastrace::Span::root(
-                    "fc-imu",
-                    fastrace::prelude::SpanContext::random().sampled(false),
-                );
-                let _guard = root.set_local_parent();
-                observe_batch(&mut estimator, &imu, grounded, output, &mut samples)
-            };
-            if last_log.elapsed() >= Duration::from_secs(1) {
-                log::debug!("FC IMU worker 已收 {} 条", samples.count);
-                last_log = Instant::now();
-            }
-            match result {
-                Ok(()) => CallbackProgression::Continue,
-                Err(error) => {
-                    *failure.borrow_mut() = Some(error);
-                    CallbackProgression::Stop
-                }
-            }
-        };
-
-        loop {
-            if stop.load(Ordering::Relaxed) || !super::RUNNING.load(Ordering::Relaxed) {
-                break;
-            }
-            match waitset.wait_and_process(&mut on_event) {
-                Ok(WaitSetRunResult::AllEventsHandled) => {}
-                Ok(
-                    WaitSetRunResult::StopRequest
-                    | WaitSetRunResult::Interrupt
-                    | WaitSetRunResult::TerminationRequest,
-                ) => break,
-                Err(error) => {
-                    return Err(
-                        Error::caused_by(ErrorKind::Internal, "FC IMU WaitSet", error)
-                            .with_operation("FC IMU waitset"),
-                    );
-                }
-            }
+    let result = wait_and_process(&waitset, "FC IMU waitset", |_| {
+        if stop.load(Ordering::Relaxed) || !super::RUNNING.load(Ordering::Relaxed) {
+            return Ok(CallbackProgression::Stop);
         }
-    }
+        match imu_events.drain() {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                return Ok(CallbackProgression::Continue);
+            }
+            Err(e) => return Err(e),
+        }
+        {
+            let root = fastrace::Span::root(
+                "fc-imu",
+                fastrace::prelude::SpanContext::random().sampled(false),
+            );
+            let _guard = root.set_local_parent();
+            observe_batch(&mut estimator, &imu, grounded, output, &mut samples)?;
+        }
+        if last_log.elapsed() >= Duration::from_secs(1) {
+            log::debug!("FC IMU worker 已收 {} 条", samples.count);
+            last_log = Instant::now();
+        }
+        Ok(CallbackProgression::Continue)
+    });
     fastrace::flush();
-    if let Some(message) = failure.into_inner() {
-        return Err(message);
-    }
-    Ok(())
+    result
 }
 
 #[derive(Default)]

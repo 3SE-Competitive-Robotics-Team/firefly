@@ -4,17 +4,16 @@ pub use publish::{Publishers, Sample, publish_pose_diagnostic, publish_scalar_di
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_imu_propagation::ImuSample;
 use firefly_pubsub::{
-    event::TopicListener,
+    event::{TopicListener, wait_and_process},
     imu::{IMU_SUBSCRIPTION, IMU_TOPIC, ImuMessage},
     node::create_node,
     subscriber::Subscriber,
 };
 use iceoryx2::prelude::{CallbackProgression, ipc};
-use iceoryx2::waitset::{WaitSetBuilder, WaitSetRunResult};
+use iceoryx2::waitset::{WaitSetAttachmentError, WaitSetBuilder, WaitSetCreateError};
 use jiff::Timestamp;
 use nalgebra::Vector3;
 use std::{
-    cell::RefCell,
     mem::DropGuard,
     sync::{
         Arc,
@@ -116,98 +115,84 @@ pub fn run_imu<A: ImuAdapter>(
     let mut publishers = Publishers::open(&node, options)?;
     let waitset = WaitSetBuilder::new()
         .create::<ipc::Service>()
-        .map_err(|e| error(format!("create IMU WaitSet: {e:?}")))?;
+        .map_err(|e| {
+            let kind = match e {
+                WaitSetCreateError::InsufficientResources => ErrorKind::ResourceExhausted,
+                WaitSetCreateError::InternalError => ErrorKind::Internal,
+            };
+            Error::caused_by(kind, "create IMU WaitSet", e).with_operation("vio.imu")
+        })?;
     let _notification = waitset
         .attach_notification(&events)
-        .map_err(|e| error(format!("attach IMU event: {e:?}")))?;
+        .map_err(|e| attachment_error("attach IMU event", e))?;
     let _timeout = waitset
         .attach_interval(Duration::from_millis(2))
-        .map_err(|e| error(format!("attach IMU timeout: {e:?}")))?;
+        .map_err(|e| attachment_error("attach IMU timeout", e))?;
     let mut adapter = build()?;
-    let failure = RefCell::new(None);
     let mut last_time = None;
     let mut admitted = 0u64;
     let mut published = 0u64;
-    let result = (|| {
-        let mut on_event = |_| {
-            if stop.load(Ordering::Acquire) {
-                return CallbackProgression::Stop;
+    let result = wait_and_process(&waitset, "vio.imu", |_| {
+        if stop.load(Ordering::Acquire) {
+            return Ok(CallbackProgression::Stop);
+        }
+        match events.drain() {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                return Ok(CallbackProgression::Continue);
             }
-            let _ = events.drain();
-            firefly_observability::pump_log_ipc(&log_ipc);
-            let result = (|| {
-                adapter.posteriors(&publishers)?;
-                while let Some(packet) = imu.receive()? {
-                    let trace = *packet.user_header();
-                    let _span = trace.continue_span("vio-receive-imu");
-                    let (time, sample) = measurement(&packet)?;
-                    if last_time.is_some_and(|last| time <= last) {
-                        continue;
-                    }
-                    firefly_observability::set_sim_time(packet.timestamp);
-                    last_time = Some(time);
-                    adapter.enqueue(sample)?;
-                    admitted += 1;
-                    trace_accepted(admitted, packet.timestamp);
-                    if log::log_enabled!(target: "vio-input", log::Level::Debug)
-                        && let Some(viz) = publishers.viz()
-                    {
-                        publish_scalar_diagnostic(
-                            viz,
-                            packet.timestamp,
-                            "vio/input/gyro_rad_s",
-                            sample.gyro.into(),
-                        );
-                        publish_scalar_diagnostic(
-                            viz,
-                            packet.timestamp,
-                            "vio/input/accel_m_s2",
-                            sample.accel.into(),
-                        );
-                    }
-                    watermark.store(time);
-                    if let Some(output) = adapter.predict(sample)? {
-                        publishers.publish(&output, packet.timestamp)?;
-                        published += 1;
-                        if published.is_multiple_of(10) && trace.send_ts_secs > 0 {
-                            let ms = (Timestamp::now().as_nanosecond()
-                                - trace.send_timestamp().as_nanosecond())
-                                as f64
-                                * 1e-6;
-                            publishers.ipc(packet.timestamp, ms.max(0.0))?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            match result {
-                Ok(()) => CallbackProgression::Continue,
-                Err(e) => {
-                    *failure.borrow_mut() = Some(e);
-                    CallbackProgression::Stop
-                }
+            Err(e) => return Err(e),
+        }
+        firefly_observability::pump_log_ipc(&log_ipc);
+        adapter.posteriors(&publishers)?;
+        while let Some(packet) = imu.receive()? {
+            let trace = *packet.user_header();
+            let _span = trace.continue_span("vio-receive-imu");
+            let (time, sample) = measurement(&packet)?;
+            if last_time.is_some_and(|last| time <= last) {
+                continue;
             }
-        };
-        while !stop.load(Ordering::Acquire) {
-            match waitset.wait_and_process(&mut on_event) {
-                Ok(WaitSetRunResult::AllEventsHandled) => {}
-                Ok(
-                    WaitSetRunResult::StopRequest
-                    | WaitSetRunResult::Interrupt
-                    | WaitSetRunResult::TerminationRequest,
-                ) => break,
-                Err(e) => return Err(error(format!("IMU WaitSet: {e:?}"))),
+            firefly_observability::set_sim_time(packet.timestamp);
+            last_time = Some(time);
+            adapter.enqueue(sample)?;
+            admitted += 1;
+            trace_accepted(admitted, packet.timestamp);
+            if log::log_enabled!(target: "vio-input", log::Level::Debug)
+                && let Some(viz) = publishers.viz()
+            {
+                publish_scalar_diagnostic(
+                    viz,
+                    packet.timestamp,
+                    "vio/input/gyro_rad_s",
+                    sample.gyro.into(),
+                );
+                publish_scalar_diagnostic(
+                    viz,
+                    packet.timestamp,
+                    "vio/input/accel_m_s2",
+                    sample.accel.into(),
+                );
+            }
+            watermark.store(time);
+            if let Some(output) = adapter.predict(sample)? {
+                publishers.publish(&output, packet.timestamp)?;
+                published += 1;
+                if published.is_multiple_of(10) && trace.send_ts_secs > 0 {
+                    let ms = (Timestamp::now().as_nanosecond()
+                        - trace.send_timestamp().as_nanosecond())
+                        as f64
+                        * 1e-6;
+                    publishers.ipc(packet.timestamp, ms.max(0.0))?;
+                }
             }
         }
-        Ok(())
-    })();
+        Ok(CallbackProgression::Continue)
+    });
     log::info!("IMU accepted={admitted} last={last_time:?}");
     firefly_observability::pump_log_ipc(&log_ipc);
     stop.store(true, Ordering::Release);
     let finished = adapter.finish();
-    result
-        .and(failure.into_inner().map_or(Ok(()), Err))
-        .and(finished)
+    result.and(finished)
 }
 
 fn measurement(packet: &ImuMessage) -> Result<(Timestamp, ImuSample)> {
@@ -231,7 +216,10 @@ fn measurement(packet: &ImuMessage) -> Result<(Timestamp, ImuSample)> {
         .chain(sample.accel.iter())
         .any(|v| !v.is_finite())
     {
-        return Err(error("nonfinite IMU measurement"));
+        return Err(
+            Error::new(ErrorKind::InvalidData, "nonfinite IMU measurement")
+                .with_operation("vio.imu"),
+        );
     }
     Ok((time, sample))
 }
@@ -240,17 +228,76 @@ fn measurement(packet: &ImuMessage) -> Result<(Timestamp, ImuSample)> {
 /// Rejects negative, nonfinite and unrepresentable measurement times.
 pub fn sensor_time(seconds: f64) -> Result<Timestamp> {
     if !seconds.is_finite() || seconds < 0.0 {
-        return Err(error("invalid sensor timestamp"));
+        return Err(
+            Error::new(ErrorKind::InvalidData, "invalid sensor timestamp")
+                .with_operation("vio.imu"),
+        );
     }
-    Timestamp::from_nanosecond((seconds * 1e9).round() as i128).map_err(|e| error(e.to_string()))
+    Timestamp::from_nanosecond((seconds * 1e9).round() as i128).map_err(|e| {
+        Error::caused_by(
+            ErrorKind::OutOfRange,
+            "sensor timestamp outside representable range",
+            e,
+        )
+        .with_operation("vio.imu")
+    })
 }
 
-fn error(message: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Internal, message).with_operation("vio.imu")
+fn attachment_error(message: &'static str, source: WaitSetAttachmentError) -> Error {
+    let kind = match source {
+        WaitSetAttachmentError::InsufficientCapacity
+        | WaitSetAttachmentError::InsufficientResources => ErrorKind::ResourceExhausted,
+        WaitSetAttachmentError::AlreadyAttached | WaitSetAttachmentError::InternalError => {
+            ErrorKind::Internal
+        }
+    };
+    Error::caused_by(kind, message, source).with_operation("vio.imu")
 }
 
 fn trace_accepted(admitted: u64, stamp: f64) {
     if admitted.is_multiple_of(8192) {
         log::debug!(target: "vio-receive", "IMU accepted={admitted} stamp={stamp:.6}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn waitset_attachment_preserves_resource_failure_and_source() {
+        let source = WaitSetAttachmentError::InsufficientCapacity;
+        let error = attachment_error("attach IMU event", source);
+        assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
+        assert_eq!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<WaitSetAttachmentError>(),
+            Some(&source)
+        );
+    }
+
+    #[test]
+    fn measurement_classifies_invalid_values_and_timestamp_overflow() {
+        for stamp in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                sensor_time(stamp).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        let packet = ImuMessage {
+            timestamp: 1.,
+            angular_velocity_x: f64::NAN,
+            ..ImuMessage::default()
+        };
+        assert_eq!(
+            measurement(&packet).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        let overflow = sensor_time(f64::MAX).unwrap_err();
+        assert_eq!(overflow.kind(), ErrorKind::OutOfRange);
+        assert!(overflow.source().unwrap().is::<jiff::Error>());
     }
 }

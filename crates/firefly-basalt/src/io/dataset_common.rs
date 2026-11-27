@@ -1,6 +1,6 @@
 use super::dataset_io::{AccelData, GyroData, ImageData};
 use firefly_calibration::image::image::ManagedImage;
-use firefly_error::{Error, ErrorKind, Result};
+use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion};
 use std::{fs, path::Path, str::FromStr, sync::Arc};
 
@@ -18,19 +18,7 @@ pub(super) fn failure(path: &Path, message: impl Into<String>) -> Error {
         .with_context("path", path.display())
 }
 pub(super) fn lines(path: &Path) -> Result<Vec<(usize, String)>> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        Error::new(
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ErrorKind::NotFound
-            } else {
-                ErrorKind::Internal
-            },
-            "Cannot read dataset metadata",
-        )
-        .with_operation("basalt.dataset.read")
-        .with_context("path", path.display())
-        .with_source(e)
-    })?;
+    let text = fs::read_to_string(path).at_path("basalt.dataset.read", path)?;
     Ok(text
         .lines()
         .enumerate()

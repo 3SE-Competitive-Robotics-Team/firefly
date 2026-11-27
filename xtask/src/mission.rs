@@ -118,9 +118,26 @@ impl Stack {
     ) -> firefly_error::Result<()> {
         let mut reason = String::new();
         self.wait(limit, || {
+            let flag = |reply: &Value, field: &'static str| {
+                reply[field].as_bool().ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidData, "expected boolean in mission status")
+                        .with_context("field", field)
+                })
+            };
             reason = match status() {
-                Err(error) => error.to_string(),
-                Ok(s) if s["ready"] != true => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::Unavailable
+                            | ErrorKind::Interrupted
+                            | ErrorKind::Timeout
+                    ) =>
+                {
+                    error.to_string()
+                }
+                Err(error) => return Err(error),
+                Ok(s) if !flag(&s, "ready")? => {
                     if let Some(id) = s["active"]["id"].as_str() {
                         format!("mission {id} is active")
                     } else {
@@ -130,7 +147,7 @@ impl Stack {
                             .to_owned()
                     }
                 }
-                Ok(s) if needs_planner && s["planner_ready"] != true => {
+                Ok(s) if needs_planner && !flag(&s, "planner_ready")? => {
                     "waiting for planner heartbeat".into()
                 }
                 Ok(_) => return Ok(true),
@@ -486,6 +503,30 @@ mod tests {
             .wait_ready(Duration::from_secs(2), false, || replies.next().unwrap())
             .unwrap();
         assert!(replies.next().is_none());
+
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::Rejected,
+        ] {
+            let original = Error::new(kind, "status failed").with_context("socket", "mission.sock");
+            let mut replies = [Err(original.clone())].into_iter();
+            let error = stack
+                .wait_ready(Duration::from_secs(2), false, || replies.next().unwrap())
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), original.to_string());
+        }
+        for reply in [
+            json!({}),
+            json!({"ready":"yes"}),
+            json!({"ready":true,"planner_ready":null}),
+        ] {
+            let error = stack
+                .wait_ready(Duration::ZERO, true, || Ok(reply.clone()))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
 
         for (reply, expected) in [
             (Err(offline()), "socket unavailable"),

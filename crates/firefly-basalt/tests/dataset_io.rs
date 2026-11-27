@@ -74,6 +74,30 @@ fn check_cpp_reference(kind: &str, reader: &dyn DatasetIoInterface) {
     );
 }
 #[test]
+fn kitti_reports_invalid_utf8_in_metadata_with_its_io_cause() {
+    use std::error::Error as _;
+    let fixture = Fixture::new();
+    let path = fixture.0.join("times.txt");
+    std::fs::write(&path, [0xff]).unwrap();
+    let error = KittiIo::default().read(&fixture.0).unwrap_err();
+    assert_eq!(error.kind(), firefly_error::ErrorKind::InvalidData);
+    assert_eq!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "path" && value == path.to_string_lossy())
+    );
+}
+
+#[test]
 fn euroc_loads_stereo_imu_exposure_and_selects_groundtruth() {
     let f = Fixture::new();
     f.text(
