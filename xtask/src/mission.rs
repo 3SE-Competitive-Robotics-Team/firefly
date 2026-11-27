@@ -1,5 +1,5 @@
 use firefly_archive::{Run, output::Output};
-use firefly_error::{Error, ErrorKind, IoResultExt};
+use firefly_error::{Error, ErrorKind};
 use firefly_mission::{Phase, Plan, Request, call_at};
 use nix::{
     sys::signal::{Signal, kill},
@@ -340,24 +340,12 @@ fn program(path: impl AsRef<Path>, args: &[&str]) -> Command {
     cmd
 }
 
-fn read_plan(path: &Path) -> firefly_error::Result<Plan> {
-    let plan: Plan = toml::from_str(&fs::read_to_string(path).at_path("read mission plan", path)?)
-        .map_err(|e| {
-            Error::caused_by(ErrorKind::InvalidArgument, "parse mission plan", e)
-                .with_context("path", path.display())
-        })?;
-    plan.validate()
-        .map_err(|e| e.with_context("path", path.display()))?;
-    Ok(plan)
-}
-
 pub fn run(hil: bool, paths: &[PathBuf], seed: u64) -> firefly_error::Result<()> {
     let root = super::target::workspace_root();
     std::env::set_current_dir(&root)?;
     let mut plans = Vec::with_capacity(paths.len());
     for path in paths {
-        let plan = read_plan(path)?;
-        plans.push(plan);
+        plans.push(Plan::load(path)?);
     }
     let release = root.join("target/release");
     let verifier = release.join("firefly-verify");

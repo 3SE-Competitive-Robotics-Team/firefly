@@ -363,12 +363,9 @@ mod tests {
         for entry in fs::read_dir(workspace.join("configs/mission")).unwrap() {
             let source = entry.unwrap();
             if source.path().extension().is_some_and(|ext| ext == "toml") {
-                let plan = fs::read_to_string(missions.join(source.file_name())).unwrap();
-                assert_eq!(plan, fs::read_to_string(source.path()).unwrap());
-                toml::from_str::<firefly_mission::Plan>(&plan)
-                    .unwrap()
-                    .validate()
-                    .unwrap();
+                let plan = missions.join(source.file_name());
+                assert_eq!(fs::read(&plan).unwrap(), fs::read(source.path()).unwrap());
+                firefly_mission::Plan::load(&plan).unwrap();
             }
         }
         assert!(installed.join("bin/hil-gadget").is_file());

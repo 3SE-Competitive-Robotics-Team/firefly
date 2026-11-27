@@ -3683,6 +3683,7 @@ dependencies = [
  "firefly-error",
  "serde",
  "serde_json",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -11044,7 +11045,6 @@ dependencies = [
  "signal-hook",
  "sysinfo 0.40.4",
  "tempfile",
- "toml 1.2.3+spec-1.1.0",
  "usage-rs",
  "zstd",
 ]

@@ -48,10 +48,7 @@ impl Run for Status {
 impl Run for Submit {
     type Output = ExitCode;
     fn run(self) -> ExitCode {
-        report(
-            firefly_config::load::<Plan>(self.plan)
-                .and_then(|plan| call(&Request::Submit { id: self.id, plan })),
-        )
+        report(Plan::load(&self.plan).and_then(|plan| call(&Request::Submit { id: self.id, plan })))
     }
 }
 impl Run for Cancel {

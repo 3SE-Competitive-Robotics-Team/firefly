@@ -59,6 +59,22 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Read and validate a required TOML mission plan.
+    ///
+    /// # Errors
+    /// Returns a path-qualified read, parse or plan validation error.
+    pub fn load(path: &std::path::Path) -> firefly_error::Result<Self> {
+        use firefly_error::{Error, ErrorKind, IoResultExt};
+        let text = std::fs::read_to_string(path).at_path("read mission plan", path)?;
+        let plan: Self = toml::from_str(&text).map_err(|error| {
+            Error::caused_by(ErrorKind::InvalidArgument, "parse mission plan", error)
+                .with_context("path", path.display())
+        })?;
+        plan.validate()
+            .map_err(|error| error.with_context("path", path.display()))?;
+        Ok(plan)
+    }
+
     /// The final user waypoint may pass through to the return point.
     #[must_use]
     pub fn return_point(&self) -> [f64; 3] {

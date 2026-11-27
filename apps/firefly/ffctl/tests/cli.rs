@@ -28,6 +28,34 @@ fn relative_manifest_names_persist_autostart_and_report_success() {
 }
 
 #[test]
+fn submit_reports_plan_file_errors_before_contacting_the_daemon() {
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
+    let dir = tempfile::tempdir_in(target).unwrap();
+    let path = dir.path().join("plan.toml");
+    for (contents, diagnostic) in [
+        (None, "[not found]"),
+        (Some("altitude = ["), "parse mission plan"),
+        (
+            Some("altitude=0\nhover_seconds=1\nprecision_land=false"),
+            "invalid takeoff height",
+        ),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ffctl"))
+            .args(["mission", "submit", "survey"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+    }
+}
+
+#[test]
 fn top_level_lists_domains() {
     let out = usage_rs::test::command!("ffctl", "--help").assert_success();
     let stdout = out.stdout_text();
