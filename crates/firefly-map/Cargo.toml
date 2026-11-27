@@ -18,5 +18,8 @@ fastrace = { workspace = true, optional = true }
 firefly-error = { workspace = true }
 nalgebra = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3.27.0"
+
 [lints]
 workspace = true

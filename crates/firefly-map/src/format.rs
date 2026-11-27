@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use firefly_error::{Error, ErrorKind, Result};
+use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::Vector3;
 
 use crate::grid::{GridMap, GridMapBuilder};
@@ -119,11 +119,10 @@ impl MapFile {
     ///
     /// # Errors
     ///
-    /// `NotFound`：文件不存在；`InvalidData`：解析失败。
+    /// 读取失败时保留 I/O 分类和路径，内容解析失败时返回对应的格式错误。
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let text = fs::read_to_string(path.as_ref())
-            .map_err(|e| Error::new(ErrorKind::NotFound, "map file not found").with_source(e))?;
-        text.parse()
+        let path = path.as_ref();
+        fs::read_to_string(path).at_path("read map", path)?.parse()
     }
 
     /// 静态环境栅格化。
@@ -449,6 +448,44 @@ fn parse_f64_n(rest: &[&str], n: usize, line_no: usize) -> Result<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_file_preserves_io_kind_path_and_source() {
+        use std::error::Error as _;
+        use std::io::ErrorKind as Io;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .unwrap();
+        let invalid = dir.path().join("invalid.ffmap");
+        fs::write(&invalid, [0xff]).unwrap();
+        for (path, expected, io_kind) in [
+            (invalid, ErrorKind::InvalidData, Io::InvalidData),
+            (
+                dir.path().join("missing.ffmap"),
+                ErrorKind::NotFound,
+                Io::NotFound,
+            ),
+        ] {
+            let error = MapFile::from_file(&path).unwrap_err();
+            assert_eq!(error.kind(), expected);
+            assert_eq!(error.operation(), Some("read map"));
+            assert!(
+                error
+                    .context()
+                    .any(|(key, value)| key == "path" && value == path.to_string_lossy())
+            );
+            assert_eq!(
+                error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                io_kind
+            );
+        }
+    }
 
     fn assert_close(a: [f64; 3], b: [f64; 3]) {
         for (x, y) in a.iter().zip(b) {
