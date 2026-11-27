@@ -13,6 +13,7 @@
 
 ## 按任务必读
 
+- 新增或修改 Firefly 错误分类、业务错误映射或重试策略时，遵守 [Firefly 错误分类与处理](crates/firefly-error/AGENTS.md)。
 - 运行日志与录制产物统一遵循 [运行归档规则](docs/mimir.md)。一次启动共享 `logs/runs/log_NNNN/`，Mimir 独占 RRD 编码和封口。
 - 修改、构建、运行或验证项目：阅读并遵守 [开发指南](docs/development.md) 的相关章节。
 - 修改系统职责、坐标或算法：同时阅读 [系统架构](docs/architecture.md)。
