@@ -3,7 +3,7 @@
 //! 跨语言事件 ID 为 [`EVENT_ID_SENT_SAMPLE`]；无监听者时 notify 成功返回 0。
 
 use firefly_error::{Error, ErrorKind};
-use iceoryx2::port::listener::Listener;
+use iceoryx2::port::listener::{Listener, ListenerWaitError};
 use iceoryx2::port::notifier::Notifier;
 use iceoryx2::prelude::*;
 use iceoryx2::service::ipc::Service;
@@ -90,12 +90,9 @@ impl TopicListener {
     /// 否则 fd 持续可读导致 busy-loop。当前只有一种事件 id，计数即排空。
     ///
     /// # Errors
-    /// 底层 event 监听失败。
+    /// 信号中断时可以再次排空。监听器内部故障或契约违规时返回内部错误。
     pub fn drain(&self) -> Result<usize, firefly_error::Error> {
-        let count = self.listener.try_wait(|_| {}).map_err(|e| {
-            Error::caused_by(ErrorKind::Unavailable, "排空事件通知失败", e)
-                .with_status(firefly_error::ErrorStatus::Temporary)
-        })?;
+        let count = self.listener.try_wait(|_| {}).map_err(drain_error)?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 }
@@ -107,3 +104,39 @@ impl FileDescriptorBased for TopicListener {
 }
 
 impl SynchronousMultiplexing for TopicListener {}
+
+fn drain_error(source: ListenerWaitError) -> Error {
+    let message = "排空事件通知失败";
+    match source {
+        ListenerWaitError::InterruptSignal => Error::temporary(ErrorKind::Interrupted, message),
+        ListenerWaitError::ContractViolation | ListenerWaitError::InternalFailure => {
+            Error::new(ErrorKind::Internal, message)
+        }
+    }
+    .with_source(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn only_an_interrupted_drain_is_retryable() {
+        use ListenerWaitError::{ContractViolation, InternalFailure, InterruptSignal};
+
+        for (source, kind, retryable) in [
+            (InterruptSignal, ErrorKind::Interrupted, true),
+            (ContractViolation, ErrorKind::Internal, false),
+            (InternalFailure, ErrorKind::Internal, false),
+        ] {
+            let error = drain_error(source);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.is_retryable(), retryable);
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<ListenerWaitError>(),
+                Some(&source)
+            );
+        }
+    }
+}

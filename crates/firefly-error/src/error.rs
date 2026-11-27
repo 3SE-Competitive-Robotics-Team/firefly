@@ -163,6 +163,7 @@ impl From<std::io::Error> for Error {
         let kind = match value.kind() {
             Io::NotFound => ErrorKind::NotFound,
             Io::PermissionDenied => ErrorKind::PermissionDenied,
+            Io::Interrupted => ErrorKind::Interrupted,
             Io::InvalidInput => ErrorKind::InvalidArgument,
             Io::InvalidData | Io::UnexpectedEof => ErrorKind::InvalidData,
             Io::TimedOut => ErrorKind::Timeout,
@@ -188,6 +189,7 @@ mod tests {
             (Io::NotFound, ErrorKind::NotFound),
             (Io::InvalidData, ErrorKind::InvalidData),
             (Io::PermissionDenied, ErrorKind::PermissionDenied),
+            (Io::Interrupted, ErrorKind::Interrupted),
             (Io::TimedOut, ErrorKind::Timeout),
             (Io::BrokenPipe, ErrorKind::Io),
         ] {
