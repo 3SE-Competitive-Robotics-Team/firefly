@@ -1,4 +1,33 @@
 #[test]
+fn relative_manifest_names_persist_autostart_and_report_success() {
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target");
+    let dir = tempfile::tempdir_in(target).unwrap();
+    let manifest = dir.path().join("processes.toml");
+    std::fs::write(
+        &manifest,
+        "[[process]]\nname='fixture'\ncommand=['noop']\nautostart=false\n",
+    )
+    .unwrap();
+    for config in ["processes.toml", "./processes.toml"] {
+        for (verb, expected) in [("enable", true), ("disable", false)] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_ffctl"))
+                .current_dir(dir.path())
+                .args(["process", verb, "fixture", "--config", config])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let saved: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            assert_eq!(saved["process"][0]["autostart"].as_bool(), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn top_level_lists_domains() {
     let out = usage_rs::test::command!("ffctl", "--help").assert_success();
     let stdout = out.stdout_text();

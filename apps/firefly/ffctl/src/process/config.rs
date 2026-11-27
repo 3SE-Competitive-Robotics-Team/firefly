@@ -109,18 +109,16 @@ impl Config {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidArgument,
-            format!("{} 没有父目录", path.display()),
-        )
-    })?;
     let file_name = path.file_name().ok_or_else(|| {
         Error::new(
             ErrorKind::InvalidArgument,
             format!("{} 没有文件名", path.display()),
         )
     })?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let temp = parent.join(format!(".{}.tmp", file_name.to_string_lossy()));
 
     let mut file = OpenOptions::new()
