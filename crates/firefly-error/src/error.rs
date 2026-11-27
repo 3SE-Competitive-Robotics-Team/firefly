@@ -1,13 +1,7 @@
 use core::fmt;
+use core::panic::Location;
 
 use crate::{ErrorKind, ErrorStatus};
-
-#[derive(Debug, Clone, Copy)]
-struct Location {
-    file: &'static str,
-    line: u32,
-    column: u32,
-}
 
 /// A classified failure with its origin, operation, diagnostic context and source.
 #[derive(Clone)]
@@ -16,7 +10,7 @@ pub struct Error {
     status: ErrorStatus,
     message: String,
     operation: Option<&'static str>,
-    location: Location,
+    location: &'static Location<'static>,
     context: Vec<(&'static str, String)>,
     source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
@@ -29,7 +23,7 @@ impl Error {
             status: ErrorStatus::Permanent,
             message: message.into(),
             operation: None,
-            location: location(),
+            location: Location::caller(),
             context: Vec::new(),
             source: None,
         }
@@ -127,11 +121,7 @@ impl fmt::Display for Error {
         if let Some(op) = self.operation {
             write!(f, " ({op})")?;
         }
-        write!(
-            f,
-            ", at {}:{}:{}",
-            self.location.file, self.location.line, self.location.column
-        )?;
+        write!(f, ", at {}", self.location)?;
         for (key, value) in &self.context {
             write!(f, "\n  {key}: {value}")?;
         }
@@ -185,16 +175,6 @@ impl From<std::io::Error> for Error {
     }
 }
 
-#[track_caller]
-fn location() -> Location {
-    let loc = core::panic::Location::caller();
-    Location {
-        file: loc.file(),
-        line: loc.line(),
-        column: loc.column(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,9 +192,9 @@ mod tests {
             (Io::BrokenPipe, ErrorKind::Io),
         ] {
             let result: std::io::Result<()> = Err(input.into());
-            let error = result
-                .at_path("read config", std::path::Path::new("camera.toml"))
-                .unwrap_err();
+            let path = std::path::Path::new("camera.toml");
+            let call_line = line!() + 1;
+            let error = result.at_path("read config", path).unwrap_err();
             assert_eq!(error.kind(), expected);
             assert!(!error.is_retryable());
             assert_eq!(error.operation(), Some("read config"));
@@ -228,7 +208,8 @@ mod tests {
                     .kind(),
                 input
             );
-            assert_eq!(error.location.file, file!());
+            assert_eq!(error.location.file(), file!());
+            assert_eq!(error.location.line(), call_line);
         }
     }
 
