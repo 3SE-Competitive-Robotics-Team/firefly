@@ -9,6 +9,7 @@ import argparse
 from collections.abc import Callable, Sequence
 from enum import Enum, auto
 from functools import partial
+from math import isfinite
 from typing import Protocol
 
 import sys
@@ -172,22 +173,27 @@ def decode_config(cfg: dict, *, scene_loader: Callable[[], str] = load_scene_nam
         raise ValueError("rates 必须是配置表")
     if unknown := rates.keys() - {"physics", "imu", "pose"}:
         raise ValueError(f"未知 rates 配置项: {', '.join(sorted(unknown))}")
-    frequencies = [rates.get("physics", 1000.0), rates.get("imu", 1000.0), rates.get("pose", 10.0)]
-    if not np.isfinite(frequencies).all() or any(rate <= 0 for rate in frequencies):
-        raise ValueError("物理、IMU 与位姿频率必须有限且为正")
+    def frequency(name: str, default: float) -> float:
+        rate = rates.get(name, default)
+        if type(rate) not in (int, float) or not isfinite(rate) or rate <= 0:
+            raise ValueError(f"rates.{name} 必须是有限的正数")
+        return rate
+
+    physics = frequency("physics", 1000.0)
+    imu = frequency("imu", 1000.0)
+    pose = frequency("pose", 10.0)
     # IMU 必须落在物理步网格上；位姿只是采样最新物理状态，允许非整数倍。
-    imu_ratio = frequencies[0] / frequencies[1]
-    if imu_ratio < 1 or abs(imu_ratio - round(imu_ratio)) > 1e-9:
+    imu_ratio = physics / imu
+    if not isfinite(imu_ratio) or imu_ratio < 1 or abs(imu_ratio - round(imu_ratio)) > 1e-9:
         raise ValueError("物理频率必须为 IMU 频率的整数倍")
-    if frequencies[2] > frequencies[0] + 1e-9:
+    if pose > physics + 1e-9:
         raise ValueError("位姿频率不能高于物理频率")
-    physics_period, imu_period, pose_period = (1.0 / rate for rate in frequencies)
     # 出生点由 drone_pad 提供，包含所选机库表面的离地余量。
     scene_name = scene_loader()
     start_pos = np.asarray(cfg.get("start", drone_pad(scene_name)), dtype=float)
     if start_pos.shape != (3,) or not np.isfinite(start_pos).all():
         raise ValueError("start 必须是三个有限坐标值")
-    return physics_period, imu_period, pose_period, start_pos, scene_name
+    return 1.0 / physics, 1.0 / imu, 1.0 / pose, start_pos, scene_name
 
 
 def cli(argv: Sequence[str] | None = None, *, publish_plant_state: bool = True,
