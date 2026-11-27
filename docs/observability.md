@@ -36,6 +36,7 @@ Every observation change must include these steps in the same review:
 | Poses, keypoints and maps | Transform3D, Points2D, VoxelGridMap | Explicit source coordinates; conversions belong to the display layer |
 | Process events | `logs/<app>` TextLog | `sim_time` if available, otherwise `wall_time` |
 | Camera images | `cameras/{left,right,down}/image` Image | Lossless grayscale at capture time. Mono depth consumes the latest left image. HIL stereo depth uses the camera service's two-slot buffer on each eye to pair capture timestamps across short inference overruns. |
+| Inferred depth | `cameras/left/depth` DepthImage | Left-camera axial metres at capture time, recorded with the camera images when `images` is enabled. |
 | Keypoints | `cameras/{left,right}/points` Points2D and `track_id` | Original image timestamp, IDs and detected count retained; display coordinates add half a pixel |
 | Configuration and calibration | `mimir/config`, static camera components | Only data constant for the recording is static |
 
@@ -63,20 +64,20 @@ This catalog covers all production topic constants; test topics use isolated nam
 | `Firefly/Log` | Rust applications, sim, flight scripts → mimir | Sequence and producer loss count checked |
 | `Firefly/GroundTruth` | sim → render, mimir, tools | Pose and trajectory; independent scoring samples |
 | `Firefly/CameraRig` | Render → Mimir on the host | One retained 288-byte snapshot per Render start. Left, right and down each carry resolution, pixel-center intrinsics and the body←RDF transform. Late subscribers receive the current rig. Offline Render uses `Firefly/Offline/CameraRig` alongside its offline images. Mimir stores one static baseline per camera per segment and rejects changes during a recording. |
-| `Firefly/VioPrediction` | VIO → Mimir, directly or via HIL | With VIO diagnostics enabled, at most 50 samples per measurement second. Each 136-byte sample carries the measured pose and velocity, plus angular velocity and posterior age when attitude is available. One publisher, 16 receive slots, sequence checked. HIL v15 carries 129 payload bytes per sample. |
+| `Firefly/VioPrediction` | VIO → Mimir, directly or via HIL | With VIO diagnostics enabled, at most 50 samples per measurement second. Each 136-byte sample carries the measured pose and velocity, plus angular velocity and posterior age when attitude is available. One publisher, 16 receive slots, sequence checked. HIL v16 carries 129 payload bytes per sample. |
 | `Firefly/CorrectedOdometry` | VIO/localization → mimir, tools | Map-frame pose and trajectory |
-| `Firefly/VioAttitude` | VIO prediction → FC, mimir | V2 includes the count of previously mapped landmarks seen in both stereo cameras at the accepted posterior. 112 bytes in IPC, 108 bytes of HIL v15 payload. Uses the existing prediction rate and queues. |
+| `Firefly/VioAttitude` | VIO prediction → FC, mimir | V2 includes the count of previously mapped landmarks seen in both stereo cameras at the accepted posterior. 112 bytes in IPC, 108 bytes of HIL v16 payload. Uses the existing prediction rate and queues. |
 | `Firefly/CameraLeft`, `Firefly/CameraRight` | render/camera → VIO, depth, mimir | HIL depth pairs both eyes at the same capture timestamp. The mono backend consumes the left eye. Recordings store lossless grayscale samples when images are enabled. |
 | `Firefly/Activity` | Task → landing; HIL priority downlink | 32-byte owner/sequence inference lease, 5 Hz per owner, 8 receive slots and up to 8 owners/publishers; local arrival expiry ≤2s. LANDING requests inference; release/expiry suspends inference work. Phase requests are retained in `logs/flight`; actual resources in `landing/runtime`. Camera acquisition, publication and HIL image transport run continuously. |
 | `Firefly/CameraDown` | render/camera → landing, mimir; OV2640 CIF 352×288, sensor id 3 | Latest-value 101400-byte grayscale input; lossless samples when images are enabled |
 | `Firefly/LandingTarget` | landing → pilot, daemon, Mimir and HIL | Latest-value 136-byte V2 message (132-byte HIL payload). The existing odom contact target and validity use capture time, session and team. Independently flagged raw metric H pose carries body-frame translation, xyzw rotation modulo a half-turn about marker Z, and pixel residual. |
 | `Firefly/CameraPair` | render → image consumers | Pair notification; image topics carry the recording |
-| `Firefly/Depth` | depth → planner-owned EGO mapper | Latest 320×240 float32 axial metres in the left camera frame, with its capture timestamp. HIL runs ZipDepth and stereo anchor correction on board. Zero denotes missing depth. Offline dataset labels use a separate namespace. |
+| `Firefly/Depth` | depth → planner-owned EGO mapper and Mimir | Latest 320×240 float32 axial metres in the left camera frame, with its capture timestamp. HIL forwards the board's ZipDepth output with stereo anchor correction to the host recorder. Zero denotes missing depth. Offline dataset labels use a separate namespace. |
 | `Firefly/Imu` | Matrix pilot or sim → RootSLAM, simulation controllers | Optional replay observations use the registered `vio/input/*` diagnostic gate |
 | `Firefly/Odometry` | VIO → control, planning, flight scripts and Mimir | Mimir samples initialized local odometry at up to 10 Hz on the measurement clock for `vio/odom` and its display trail |
 | `Firefly/Navigation` | VIO/localization → optional consumers, mimir | Atomic map←odom relation; mimir records changes only and uses bounded startup matching, with poses supplied by their existing observation streams |
 | `Firefly/Reference` | traj → simulation pilot, flight scripts | Flight scripts observe reference goal identity |
-| `Firefly/Sticks` | Stick source → Orange Pi pilot over local IPC, or simulation pilot → Mac fc via IPC/HIL | 16 bytes, queue depth 2, up to 50 Hz over USB. Four primary channels in µs. On hardware, the timestamp is in seconds on the Orange Pi monotonic clock. HIL v15 carries the same 16 bytes, little-endian. Commands expire after 100 ms. |
+| `Firefly/Sticks` | Stick source → Orange Pi pilot over local IPC, or simulation pilot → Mac fc via IPC/HIL | 16 bytes, queue depth 2, up to 50 Hz over USB. Four primary channels in µs. On hardware, the timestamp is in seconds on the Orange Pi monotonic clock. HIL v16 carries the same 16 bytes, little-endian. Commands expire after 100 ms. |
 | `Firefly/Control` | Mac fc → simulated plant | Motor evidence and FC summaries |
 | `Firefly/PlantState`, `Firefly/Airframe` | sim/airframe → FC, system consumers | Optional physical-state evidence; VIO uses camera and IMU observations |
 | `Firefly/Command` | daemon, ffctl, HIL relay → simulation pilot | Three publisher slots. The simulation pilot consumes the latest request, the HIL bridge buffers up to eight. Results and rejection reasons in event logs. |
@@ -128,7 +129,7 @@ of subsequent business events. Known loss makes the recording fail.
 | `fc/debug/vertical_ned` | FC vertical velocity target/measurement, acceleration target and thrust target in NED, at the existing FC diagnostic cadence; retained for HIL and simulation control diagnosis |
 | `corr/*` | External localization gates, disagreement and correction |
 | `plan/*` | Global guides, accepted executable local paths including their stopping tail, poses, obstacle planes and maps for display |
-| `depth/inference` | At most 1 Hz while publishing depth, four scalars on the image clock: cumulative published frames, preprocessing + inference + restore + IPC milliseconds for that frame, center pixel metres, A733 NPU active (0/1). No depth image telemetry. |
+| `depth/inference` | At most 1 Hz while publishing depth, four scalars on the image clock: cumulative published frames, preprocessing + inference + restore + IPC milliseconds for that frame, center pixel metres, A733 NPU active (0/1). |
 | `plan/collision` | Planner-owned depth map after obstacle inflation, in odom coordinates at the planner simulation timestamp; bounded voxel snapshots/deltas for checking collision geometry, using the existing map display cadence and budgets |
 | `map/frame_ms` | Per accepted depth frame, including empty frames. Wall milliseconds from sampled-image enqueue to fusion start, then from fusion start through local snapshot handoff. |
 | `map/update_ms` | One row per worker update after the first accepted measurement. Integration, obstacle maintenance, snapshot construction and shared-slot handoff (including release of a superseded snapshot), in wall milliseconds. Zero marks a skipped operation. Maintenance alone uses the latest accepted measurement timestamp. |
@@ -405,7 +406,7 @@ Voxel chunks must arrive in order and form a complete update before a map snapsh
 Deltas require a baseline and matching geometry. Planner display coarsening remains separate from its
 planning grid. Incomplete, reordered or over-budget updates fail recording.
 
-Images use native lossless grayscale Image components.
+The `images` option (default on) records grayscale frames and inferred depth. Mimir subscribes to the latest `Firefly/Depth` sample and writes its 307,200 pixel bytes to `cameras/left/depth` as float32 DepthImage with one unit per metre. Zero marks missing depth. The timestamp is the left image capture time. In HIL, each uplink depth payload is 307,216 bytes (19 USB fragments), up to 4.61 MB/s before framing at 15 Hz. Depth shares the existing bounded uplink and recorder queues.
 Keypoints retain their capture timestamps and track IDs; display pixels and principal points add 0.5
 because the algorithms use integer pixel centers and Rerun uses image boundaries.
 Viewer history selection pairs point sets and images by measurement timestamp.
@@ -416,7 +417,7 @@ with the standard Rerun viewer.
 
 Open a run with `cargo xtask view "$run"`. Mimir embeds the [shared blueprint](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly.rbl) in each new segment. If Rerun opens a cached layout, select **Reset to default blueprint** or load the RBL explicitly.
 
-The map shows ground truth in blue, local odometry in yellow, map-frame navigation in purple, the guide path in green and the local plan in coral. The Down and Stereo views show images at capture time. Landing, Planner and Traj plots use the same measurement timeline. Controller tracking error compares the target to the estimated position. Ground-truth drift requires frame alignment.
+The map shows ground truth in blue, local odometry in yellow, map-frame navigation in purple, the guide path in green and the local plan in coral. The Cameras panel includes Down, Stereo and Inferred depth. The depth view uses a fixed 0–30 m display range; recorded pixels retain their full range. Landing, Planner and Traj plots use the same measurement timeline. Controller tracking error compares the target to the estimated position. Ground-truth drift requires frame alignment.
 
 Numeric cards show the latest value at the cursor. Missing, nonfinite or more-than-two-second-old measurements display `—`. Camera FPS uses strictly increasing `render/capture/publish_s` timestamps over at least one second. The counter ignores repeated or out-of-order timestamps and restarts after a two-second gap. Publication latency comes from `publish_s.total_s` and the landmark count from `vio/diagnostics/tracks.landmark_ids`. The cards add at most twelve document rows per measurement second after initialization.
 

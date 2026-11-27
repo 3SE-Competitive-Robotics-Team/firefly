@@ -172,7 +172,7 @@ def _verify_recording(path: Path) -> None:
     for name in ("gt/pose", "vio/odom", "vio/map/pose"):
         assert counts[f"/{name}"] >= 2, f"missing pose history: {name}"
     for name in ("gt/traj", "vio/traj", "vio/map/traj", "vio/diagnostics/tracks", "rootslam/frame_processing_ms",
-                 "cameras/left/image", "cameras/right/image", "cameras/left/points", "cameras/right/points",
+                 "cameras/left/image", "cameras/right/image", "cameras/left/depth", "cameras/left/points", "cameras/right/points",
                  "render/capture/publish_s"):
         assert counts[f"/{name}"], f"missing recording entity: {name}"
     for camera in ("left", "right"):

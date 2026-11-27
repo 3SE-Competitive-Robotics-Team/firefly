@@ -2,7 +2,10 @@ use crate::protocol::{Kind, Message};
 use firefly_pubsub::{
     activity::ActivityMessage,
     attitude::AttitudeMessage,
-    camera::{DownImageMessage, DownImagePublisher, GrayImageMessage, GrayImagePublisher},
+    camera::{
+        DEPTH_TOPIC, DepthImageMessage, DownImageMessage, DownImagePublisher, GrayImageMessage,
+        GrayImagePublisher,
+    },
     command::CommandMessage,
     event::TopicNotifier,
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
@@ -84,6 +87,13 @@ impl Sequences {
 }
 
 macro_rules! routes {
+    // Copy the 300 KiB depth payload directly into the IPC loan.
+    (@publish $port:expr, $payload:expr, Depth) => {
+        $port.publish_with(|slot| *slot = *$payload)
+    };
+    (@publish $port:expr, $payload:expr, $variant:ident) => {
+        $port.publish(*$payload)
+    };
     ($sub:ident, $pub:ident; $( $field:ident: $payload:ty => $variant:ident ($topic:expr, $capacity:expr, $publishers:expr) ),+ $(,)?) => {
         pub struct $sub {
             $($field: Subscriber<$payload>,)+
@@ -131,7 +141,7 @@ macro_rules! routes {
                 match message {
                     $(Message::$variant(value) => {
                         let payload: &$payload = std::borrow::Borrow::borrow(&value);
-                        self.$field.publish(*payload).map_err(io::Error::other)?;
+                        routes!(@publish self.$field, payload, $variant).map_err(io::Error::other)?;
                     },)+
                     other => return Err(io::Error::other(format!("unregistered HIL IPC route: {}", other.kind().name()))),
                 }
@@ -163,6 +173,7 @@ routes! { TelemetrySubscribers, TelemetryPublishers;
     voxels: VoxelMessage => Voxels (firefly_pubsub::viz::VOXEL_TOPIC, VOXEL_BUFFER_SIZE, 1),
     scalar: ScalarMessage => Scalar (firefly_pubsub::viz::SCALAR_TOPIC, SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS),
     log: LogMessage => Log (firefly_pubsub::log::LOG_TOPIC, LOG_BUFFER_SIZE, LOG_MAX_PUBLISHERS),
+    depth: DepthImageMessage => Depth (DEPTH_TOPIC, 1, 1),
 }
 
 pub struct SensorSubscribers {

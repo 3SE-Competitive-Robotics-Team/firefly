@@ -12,6 +12,7 @@ import iceoryx2 as iox2
 import psutil
 import pytest
 from rerun.chunk import RrdReader
+from rerun.encodings import ChannelDatatype
 
 from firefly_workspace.process import ManagedProcess, isolated_run
 from firefly_workspace.recording import recording_chunks, recording_files
@@ -372,11 +373,15 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
         images = [publisher(node, "Firefly/Camera" + side, GrayImageMessage) for side in ("Left", "Right")]
         geometry = publisher(node, "Firefly/Viz", VizMessage, 256, 8)
         down = publisher(node,"Firefly/CameraDown",DownImageMessage)
+        depth = publisher(node, "Firefly/Depth", DepthImageMessage)
         target = publisher(node,"Firefly/LandingTarget",LandingTargetMessage)
         try:
             frame=DownImageMessage(timestamp=2.,sensor_id=3,width=352,height=288)
             frame.data[:]=bytes([173])*len(frame.data)
             down.loan_uninit().write_payload(frame).send()
+            inferred = DepthImageMessage(timestamp=2., sensor_id=0, width=320, height=240)
+            inferred.data[:] = [0., 1.25, 2.5, 48.] * (320 * 240 // 4)
+            depth.loan_uninit().write_payload(inferred).send()
             observation=LandingTargetMessage(timestamp=2.,session=42,position=(.1,-.2,.3),reprojection_px=.7,confidence=.91,team=1,valid=1)
             observation.h_pose_valid = 1
             observation.body_from_h_translation[:] = [.2, -.1, -.9]
@@ -410,6 +415,13 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
                 assert batch.column("sim_time").cast("int64").to_pylist()==[2_000_000_000]
                 assert bytes(batch.column("Image:buffer")[0].as_py()[0])==bytes([173])*(352*288)
                 found_images.add("down")
+            if chunk.entity_path == "/cameras/left/depth":
+                assert batch["sim_time"].cast("int64").to_pylist() == [2_000_000_000]
+                fmt, = batch["DepthImage:format"][0].as_py()
+                assert (fmt["width"], fmt["height"], fmt["channel_datatype"]) == (320, 240, ChannelDatatype.F32.value)
+                assert batch["DepthImage:meter"].to_pylist() == [[1.]]
+                assert bytes(batch["DepthImage:buffer"][0].as_py()[0]) == bytes(inferred.data)
+                found_images.add("depth")
             for camera, side in enumerate(("left", "right")):
                 if chunk.entity_path == f"/cameras/{side}/image":
                     assert batch.column("sim_time").cast("int64").to_pylist() == [2_000_000_000]
@@ -418,7 +430,7 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
                 if chunk.entity_path == f"/cameras/{side}/points" and "track_id" in batch.schema.names:
                     assert batch.column("track_id").to_pylist() == [[42., 43.]]
                     found_points.add(side)
-        assert found_images == {"left", "right", "down"}
+        assert found_images == {"left", "right", "down", "depth"}
         assert found_points == {"left","right"}
 
 

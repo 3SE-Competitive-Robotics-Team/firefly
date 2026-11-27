@@ -43,9 +43,13 @@ def build():
     cameras = bp.Tabs(
         bp.Spatial2DView(name="Down camera / landing", origin="/cameras/down"),
         bp.Vertical(
-            bp.Spatial2DView(name="Left camera / tracks", origin="/cameras/left"),
+            bp.Spatial2DView(name="Left camera / tracks", origin="/cameras/left",
+                             contents=["$origin/**", "- /cameras/left/depth"]),
             bp.Spatial2DView(name="Right camera / tracks", origin="/cameras/right"), name="Stereo",
-        ), active_tab=0, name="Cameras",
+        ),
+        bp.Spatial2DView(name="Inferred depth · m", origin="/cameras/left/depth",
+                         defaults=[rr.DepthImage.from_fields(depth_range=[0, 30], colormap="Turbo")]),
+        active_tab=0, name="Cameras",
     )
     tracking = bp.Horizontal(
         chart("Tracks · IDs", "/vio/diagnostics/tracks"),

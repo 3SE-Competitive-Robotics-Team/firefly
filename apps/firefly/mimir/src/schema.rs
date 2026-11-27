@@ -2,6 +2,8 @@
 use firefly_error::Result;
 use firefly_pubsub::viz::kind;
 
+pub(crate) const LEFT_DEPTH: &str = "cameras/left/depth";
+
 /// Recorder-derived display documents; no additional IPC topics or raw-series filtering.
 pub(crate) const STATUS_ENTITIES: [&str; 6] = [
     "mimir/status/fc/tick_rate",

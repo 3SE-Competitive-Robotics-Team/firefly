@@ -41,7 +41,7 @@ def test_default_blueprint_only_selects_registered_observations():
         "traj/sample_hz", "traj/reference_hz", "traj/timing_ms",
         "map/frame_ms", "map/update_ms", "map/fusion_ms", "map/work",
     } <= selected
-    assert {"cameras/down", "landing/target", "landing/quality", "fc/debug/precision"} <= selected
+    assert {"cameras/down", "cameras/left/depth", "landing/target", "landing/quality", "fc/debug/precision"} <= selected
 
 
 def test_down_camera_is_active_and_quality_keeps_session_off_the_axis():
@@ -60,6 +60,9 @@ def test_down_camera_is_active_and_quality_keeps_session_off_the_axis():
               if fields.get("ViewBlueprint:space_origin") == ["/cameras/down"]]
     [cameras] = [fields for fields in values.values() if fields.get("ContainerBlueprint:display_name") == ["Cameras"]]
     assert down in cameras["ContainerBlueprint:contents"]
+    [depth] = [path.lstrip("/") for path, fields in values.items()
+               if fields.get("ViewBlueprint:space_origin") == ["/cameras/left/depth"]]
+    assert depth in cameras["ContainerBlueprint:contents"]
     assert cameras["ContainerBlueprint:active_tab"] == [down]
     assert any("/landing/quality/visualizers/" in path
                and fields.get("SeriesLines:visible_series") == [False, False, True, True]

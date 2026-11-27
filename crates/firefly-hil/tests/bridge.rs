@@ -314,8 +314,17 @@ fn every_uplink_route_roundtrips_through_ipc_and_wire() {
         ))),
         Message::Scalar(ScalarMessage::base(1., "landing/runtime")),
         Message::Log(LogMessage::default()),
+        Message::Depth({
+            let mut image = Box::<firefly_pubsub::camera::DepthImageMessage>::default();
+            image.width = 320;
+            image.height = 240;
+            image.timestamp = 12.5;
+            image.data[32_000] = 1.25;
+            image
+        }),
     ];
     for message in &expected {
+        assert_eq!(message.kind().link(), firefly_hil::Link::Actuator);
         source.publish(message.clone()).unwrap();
     }
     let mut writer = FrameWriter::new(Vec::new());

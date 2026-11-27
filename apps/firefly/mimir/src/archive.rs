@@ -549,6 +549,21 @@ impl Archive {
         Ok(())
     }
 
+    pub(crate) fn inferred_depth(
+        &mut self,
+        stamp: f64,
+        resolution: [u32; 2],
+        pixels: Vec<u8>,
+    ) -> Result<()> {
+        let image = rr::DepthImage::from_data_type_and_bytes(
+            pixels,
+            resolution,
+            re_sdk_types::encodings::ChannelDatatype::F32,
+        )
+        .with_meter(1.0);
+        self.write(schema::LEFT_DEPTH, Some(stamp), &image)
+    }
+
     /// Clear stale overlays without clearing points already received for this image.
     /// # Errors
     /// Invalid timestamp or a serialization/disk failure.

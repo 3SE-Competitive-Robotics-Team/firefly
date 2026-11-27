@@ -91,7 +91,6 @@ impl SensorIngress {
                 publish_image_checksum(&self.ports, &image)?;
                 Ok(0)
             }
-            Message::Depth(_) => Err(invalid("depth is inferred onboard")),
             Message::Hello(_) | Message::Ping(_) | Message::Bye(_) => Ok(0),
             request => {
                 self.ports.sensors.requests.publish(request)?;

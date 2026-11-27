@@ -13,8 +13,8 @@ use firefly_pubsub::{
     attitude::{ATTITUDE_TOPIC, AttitudeMessage},
     camera::{
         CAMERA_DOWN_TOPIC, CAMERA_LEFT_TOPIC, CAMERA_RIG_TOPIC, CAMERA_RIGHT_TOPIC, CameraRig,
-        DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DownImageMessage, GrayImageMessage, IMAGE_HEIGHT,
-        IMAGE_WIDTH,
+        DEPTH_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DepthImageMessage, DownImageMessage,
+        GrayImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH,
     },
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
     landing::{LANDING_TARGET_TOPIC, LandingTargetMessage},
@@ -53,6 +53,11 @@ enum Event {
     Navigation(Box<NavigationMessage>),
     Attitude(AttitudeMessage),
     Landing(LandingTargetMessage),
+    Depth {
+        timestamp: f64,
+        resolution: [u32; 2],
+        pixels: Vec<u8>,
+    },
     Image {
         camera: usize,
         timestamp: f64,
@@ -69,7 +74,7 @@ impl Event {
                 Self::Voxel(msg) => msg.heap_bytes(),
                 Self::Log(_) => size_of::<LogMessage>(),
                 Self::Rig(_) => size_of::<CameraRig>(),
-                Self::Image { pixels, .. } => pixels.capacity(),
+                Self::Image { pixels, .. } | Self::Depth { pixels, .. } => pixels.capacity(),
                 Self::Navigation(_) => size_of::<NavigationMessage>(),
                 _ => 0,
             }
@@ -157,6 +162,11 @@ impl Event {
                 )
             }
             Self::Attitude(msg) => archive.scalar("vio/gyro_bias", msg.timestamp, &msg.gyro_bias),
+            Self::Depth {
+                timestamp,
+                resolution,
+                pixels,
+            } => archive.inferred_depth(timestamp, resolution, pixels),
             Self::Image {
                 camera,
                 timestamp,
@@ -276,6 +286,10 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
         None
     };
     let mut continuity = Continuity::default();
+    let depth = options
+        .images
+        .then(|| Subscriber::<DepthImageMessage>::with_topic(&node, DEPTH_TOPIC))
+        .transpose()?;
     let fc_status = buffered::<FcStatusMessage>(&node, FC_STATUS_TOPIC, FC_STATUS_BUFFER_SIZE, 1)?;
     let mut last_attitude = f64::NEG_INFINITY;
     log::info!("mimir subscriptions ready");
@@ -420,6 +434,26 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
                 resolution: [sample.width, sample.height],
                 pixels: sample.data.to_vec(),
             })?;
+        }
+        if let Some(subscriber) = &depth
+            && let Some(sample) = subscriber.receive()?
+        {
+            if sample.sensor_id != 0
+                || sample.width as usize != IMAGE_WIDTH
+                || sample.height as usize != IMAGE_HEIGHT
+            {
+                return Err(invalid("left depth dimensions/id"));
+            }
+            sender.send(Event::Depth {
+                timestamp: sample.timestamp,
+                resolution: [sample.width, sample.height],
+                pixels: sample
+                    .data
+                    .iter()
+                    .flat_map(|pixel| pixel.to_le_bytes())
+                    .collect(),
+            })?;
+            received_diagnostics = true;
         }
         if stopping && !received_diagnostics {
             break;

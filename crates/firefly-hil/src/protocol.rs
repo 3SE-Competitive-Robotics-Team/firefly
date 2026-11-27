@@ -28,7 +28,7 @@ use firefly_pubsub::viz::{
 
 pub const MAGIC: [u8; 4] = *b"FHL1";
 /// 当前协议版本；接收端拒绝版本不一致的帧，主机与板端同步部署。
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 pub const HEADER_LEN: usize = 48;
 /// Maximum serialized JSON request or reply, excluding its 8-byte correlation ID.
 pub const MISSION_BODY_MAX: usize = 8192;
@@ -141,7 +141,6 @@ impl Kind {
             Self::Imu
             | Self::GrayLeft
             | Self::GrayRight
-            | Self::Depth
             | Self::ImageChunk
             | Self::Airframe
             | Self::Hello
@@ -152,6 +151,7 @@ impl Kind {
             | Self::Bye
             | Self::MissionRequest => Link::Sensor,
             Self::HelloAck
+            | Self::Depth
             | Self::Navigation
             | Self::Viz
             | Self::Voxels
@@ -850,8 +850,11 @@ impl Message {
                 let width = input.u16()?;
                 let height = input.u16()?;
                 let sensor_id = input.i32()?;
-                if usize::from(width) != IMAGE_WIDTH || usize::from(height) != IMAGE_HEIGHT {
-                    return Err(invalid("depth image size"));
+                if sensor_id != 0
+                    || usize::from(width) != IMAGE_WIDTH
+                    || usize::from(height) != IMAGE_HEIGHT
+                {
+                    return Err(invalid("left depth dimensions/id"));
                 }
                 let timestamp = input.f64()?;
                 let raw = input.bytes(IMAGE_SIZE * 4)?;
