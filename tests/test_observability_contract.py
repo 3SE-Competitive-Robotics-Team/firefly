@@ -15,6 +15,8 @@ def test_default_blueprint_only_selects_registered_observations():
 
     registered = set(re.findall(r'"([a-z][a-z_/]+)"', (ROOT / "apps/firefly/mimir/src/schema.rs").read_text()))
     registered.add("logs")
+    registered.update(f"cameras/{eye}/{layer}" for eye in ("left", "right", "down")
+                      for layer in ("image", "points"))
     reader = RrdReader(ROOT / "configs/firefly.rbl")
     [store] = reader.blueprints()
     assert store.application_id == "firefly"
@@ -44,7 +46,7 @@ def test_default_blueprint_only_selects_registered_observations():
     assert {"cameras/down", "cameras/left/depth", "landing/target", "landing/quality", "fc/debug/precision"} <= selected
 
 
-def test_down_camera_is_active_and_quality_keeps_session_off_the_axis():
+def test_camera_grid_order_and_landing_quality_series():
     from rerun.chunk import RrdReader
 
     reader = RrdReader(ROOT / "configs/firefly.rbl")
@@ -52,18 +54,27 @@ def test_down_camera_is_active_and_quality_keeps_session_off_the_axis():
     for chunk in reader.stream(store=reader.blueprints()[0]):
         batch = chunk.to_record_batch()
         for name in batch.schema.names:
-            if name.startswith(("ContainerBlueprint:", "ViewBlueprint:", "SeriesLines:")):
+            if name.startswith(("ContainerBlueprint:", "ViewBlueprint:", "ViewContents:query",
+                                "SpatialInformation:target_frame", "SeriesLines:", "DepthImage:depth_range")):
                 for row in batch.column(name).to_pylist():
                     if row is not None:
                         values.setdefault(str(chunk.entity_path), {})[name] = row
-    [down] = [path.lstrip("/") for path, fields in values.items()
-              if fields.get("ViewBlueprint:space_origin") == ["/cameras/down"]]
     [cameras] = [fields for fields in values.values() if fields.get("ContainerBlueprint:display_name") == ["Cameras"]]
-    assert down in cameras["ContainerBlueprint:contents"]
-    [depth] = [path.lstrip("/") for path, fields in values.items()
-               if fields.get("ViewBlueprint:space_origin") == ["/cameras/left/depth"]]
-    assert depth in cameras["ContainerBlueprint:contents"]
-    assert cameras["ContainerBlueprint:active_tab"] == [down]
+    assert cameras["ContainerBlueprint:grid_columns"] == [2]
+    assert [values["/" + view]["ViewBlueprint:space_origin"][0] for view in cameras["ContainerBlueprint:contents"]] == [
+        "/cameras/left", "/cameras/right", "/cameras/left/depth", "/cameras/down",
+    ]
+    depth_view = cameras["ContainerBlueprint:contents"][2]
+    queries = [values[f"/{view}/ViewContents"]["ViewContents:query"] for view in cameras["ContainerBlueprint:contents"]]
+    assert queries == [
+        ["/cameras/left/image", "/cameras/left/points"],
+        ["/cameras/right/image", "/cameras/right/points"],
+        ["/cameras/left/depth"],
+        ["/cameras/down/image", "/cameras/down/points"],
+    ]
+    [scene] = [path for path, fields in values.items() if "/plan/collision" in fields.get("ViewContents:query", [])]
+    assert values[scene.removesuffix("/ViewContents") + "/SpatialInformation"]["SpatialInformation:target_frame"] == ["odom"]
+    assert values[f"/{depth_view}/defaults"]["DepthImage:depth_range"] == [[0., 5.]]
     assert any("/landing/quality/visualizers/" in path
                and fields.get("SeriesLines:visible_series") == [False, False, True, True]
                for path, fields in values.items())

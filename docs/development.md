@@ -74,7 +74,7 @@ SIL 和 HIL 都在录制结束后逐架次评分。要重新评分，向 `target
 
 ### 板上任务服务
 
-用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json`、单目深度模型 `yolo26n-depth-320-int8.nb` 和 HIL 双目深度模型 `zipdepth/relative-320-int8.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#板端模型)
+用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json`和板端双目深度模型 `zipdepth/metric-center-fine4-320.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#板端模型)
 
 ```bash
 container system start
@@ -117,30 +117,13 @@ python3 compile_landing_viplite.py
 
 将工作目录 `bundle/` 下的 `h-marker.nb` 与 `viplite.json` 一起放入 `models/h-marker-yolo26n-cif-v1/`。板端 `landing --image` 可用 352×288 图像验证 VIPLite 推理。桌面 `landing --simulation --image` 使用同一检测器的 ONNX 版本进行对照。
 
-### 单张 RGB 图像的深度验证
+### ZipDepth 双目深度
 
-`scripts/depth_image.py` 使用 ONNX Runtime CPU 后端读取一张图片，按原图高、宽写出以米为单位的 `float32` 数组。模型目录是 `models/yolo26n-depth/`。输入是 Ultralytics 发布的 nano 权重，SHA-256 为 `befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9`。[官方权重](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-depth.pt) · [模型和距离标定说明](https://docs.ultralytics.com/tasks/depth/)
+将混合精度 A733 模型放入 `models/zipdepth/metric-center-fine4-320.nb`，校验 SHA-256 为 `b737fa239f81947876380ef55a2af7016f8204e8a2a0e42e12f653306288fd34`。NBG 输入为两个依次存放的 320×240 UINT8 灰度平面，左目在前。NPU 在同一张图中完成 ZipDepth 推理、双目逐帧定标、中心加权与 4×4 图块细化，输出左目同尺寸的 FP32 轴向米制深度。[ZipDepth 源权重](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)
 
-用 Ultralytics 8.4.216 从权重导出固定尺寸的 FP32 ONNX。脚本接受该 ONNX，也接受由 ONNX Runtime 1.31.0 的 CPU 后端以 `ORT_ENABLE_EXTENDED` 保存的优化图 `yolo26n-depth.ort`。
+实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。实机需提供与模型标定匹配、经过极线校正的双目图像。左右目发布完成后各自发出到帧通知。深度进程校验相机 ID 和尺寸，按相同采集时间配对，并以 15 Hz 为目标从 30 Hz 双目流选帧。板端推理线程复用启动时绑定的输入和输出内存。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。运行 `cargo xtask deploy-hil`，再运行 `cargo xtask hil configs/mission/square.toml`。
 
-```bash
-yolo export task=depth model=models/yolo26n-depth/yolo26n-depth.pt format=onnx imgsz=768 opset=17 simplify=False dynamic=False device=cpu
-python scripts/depth_image.py models/yolo26n-depth/yolo26n-depth.ort input.jpg depth.npy
-```
-
-图片推理需要 Python、NumPy、OpenCV 和 ONNX Runtime。脚本读取模型输入的固定高宽，支持仓库里的 320 和 768 两种导出，再按官方深度预测器的双线性插值方式将输出恢复到原图尺寸。用同图对照 PyTorch 输出可验证导出和预后处理。现场距离精度需用相机拍摄的画面和对应距离真值评估。
-
-### HIL 的 ZipDepth 双目深度
-
-将 A733 VIPLite 模型放入 `models/zipdepth/relative-320-int8.nb`。当前部署产物 SHA-256 为 `27258bda43f37516e97037fc5241d7264fe2b987ef8de6863fb0b2010d09f190`。源权重为 [ZipDepth 的 zipdepth_base_npu.pth](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)。NBG 输入为 320×240 左右目依次存放的两个原始 UINT8 平面，图中取左目预测，输出一个同尺寸 FP32 相对视差平面。板端运行时使用 Debian trixie 的 OpenCV core、imgproc 和 video 库。
-
-HIL 清单使用 `depth --zipdepth`。左右目的 sensor ID 和采集时刻必须匹配已校正的 HIL 相机组。VIO 接收 30 Hz 双目图像，深度进程按采集时间从中选取 15 Hz 同步帧对，再提交 NPU 推理。NPU 执行时，CPU 3 从双向光流和水平极线匹配中提取锚点。全图拟合后沿左图边缘平滑局部视差残差，按 HIL 相机的焦距和基线换算成轴向米数。有效锚点不足时发布零深度，仍使用该帧采集时钟。运行 `cargo x deploy-hil`，再运行 `cargo x hil configs/mission/square.toml`。
-
-### 单目飞行链路的 320 深度模型
-
-`depth` 订阅最新一张 320×240 左目灰度图，全视场缩放至 320×320，按 RGB 三通道输入。SIL 的 `depth --simulation` 加载 `models/yolo26n-depth/yolo26n-depth-320.onnx`。按上节从同一权重导出，使用 `imgsz=320`。板端加载同目录的 `yolo26n-depth-320-int8.nb`，输入为有符号 INT8，输出为 80×80 FP16 米制深度。部署包随程序安装该 NBG。两个后端按端点对齐插值恢复为 320×240，并保留原图的采集时间戳。仅离线数据集导出使用渲染几何标签。
-
-在同一工作目录放置 320 ONNX 和 `scripts/compile_depth_viplite.py`。把选定的 JPEG 或 PNG 标定图片打成 ZIP，用导出环境运行 `python compile_depth_viplite.py --prepare /path/to/calibration.zip`，再在上述 ACUITY 镜像中运行 `python3 compile_depth_viplite.py`。量化迭代次数取自生成的图片清单。将 ONNX 和生成的 NBG 安装到模型目录。本次板测 NBG 的 SHA-256 为 `4dbadb624f071d7a15f5df059a5a39df0bfcf4fe84f1ec2e4ddfe20367677a08`。
+桌面 SIL 使用同一米制图的 FP32 ONNX 导出，由 ONNX Runtime 按默认策略选择执行设备。将编译上述 NBG 时的源图 `official.onnx` 安装为 `models/zipdepth/metric-center-fine4-320.onnx`，SHA-256 为 `7f34814be7d689f46fbd5cc18d727233a60dd11b1f73c70eb4cf5c54a4bd1b73`。输入 `pair` 为 `uint8[1,2,240,320]`，输出 `metres` 为 `float32[1,1,240,320]`。SIL 和板端共用配对、选帧和深度发布逻辑。
 
 ## 测试
 

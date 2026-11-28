@@ -32,7 +32,8 @@ def build():
     history = bp.VisibleTimeRanges(timeline="sim_time", start=bp.TimeRangeBoundary(None, kind="infinite"),
                                    end=bp.TimeRangeBoundary(0))
     scene = bp.Spatial3DView(
-        name="Map / estimated path / ground truth", origin="/",
+        name="Occupancy / estimated path / ground truth", origin="/",
+        spatial_information=bp.SpatialInformation(target_frame="odom"),
         contents=["/gt/**", "/vio/odom", "/vio/traj", "/vio/map/**", "/plan/drone",
                   "/plan/global_path", "/plan/local_traj", "/plan/collision",
                   "/cameras/left", "/cameras/right", "/cameras/down"],
@@ -40,16 +41,17 @@ def build():
                    for path, color in [("/gt/traj", 0x50AAF0FF), ("/vio/traj", 0xFFA040FF),
                                        ("/vio/map/traj", 0xE66EE0FF)]},
     )
-    cameras = bp.Tabs(
-        bp.Spatial2DView(name="Down camera / landing", origin="/cameras/down"),
-        bp.Vertical(
-            bp.Spatial2DView(name="Left camera / tracks", origin="/cameras/left",
-                             contents=["$origin/**", "- /cameras/left/depth"]),
-            bp.Spatial2DView(name="Right camera / tracks", origin="/cameras/right"), name="Stereo",
-        ),
+    cameras = bp.Grid(
+        bp.Spatial2DView(name="Left camera / tracks", origin="/cameras/left",
+                         contents=["/cameras/left/image", "/cameras/left/points"]),
+        bp.Spatial2DView(name="Right camera / tracks", origin="/cameras/right",
+                         contents=["/cameras/right/image", "/cameras/right/points"]),
         bp.Spatial2DView(name="Inferred depth · m", origin="/cameras/left/depth",
-                         defaults=[rr.DepthImage.from_fields(depth_range=[0, 30], colormap="Turbo")]),
-        active_tab=0, name="Cameras",
+                         contents=["/cameras/left/depth"],
+                         defaults=[rr.DepthImage.from_fields(depth_range=[0, 5], colormap="Turbo")]),
+        bp.Spatial2DView(name="Down camera / landing", origin="/cameras/down",
+                         contents=["/cameras/down/image", "/cameras/down/points"]),
+        grid_columns=2, name="Cameras",
     )
     tracking = bp.Horizontal(
         chart("Tracks · IDs", "/vio/diagnostics/tracks"),

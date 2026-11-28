@@ -283,7 +283,7 @@ fn launch_stack(
         vio.env("RAYON_NUM_THREADS", "4");
         stack.launch(vio)?;
         stack.launch(program(release.join("pilot"), &["--simulation"]))?;
-        stack.launch(program(release.join("depth"), &["--simulation"]))?;
+        stack.launch(program(release.join("depth"), &[]))?;
         if plans.iter().any(|p| p.precision_land) {
             stack.launch(program(release.join("landing"), &["--simulation"]))?;
         }

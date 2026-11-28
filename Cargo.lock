@@ -3028,8 +3028,8 @@ dependencies = [
  "firefly-error",
  "firefly-observability",
  "firefly-pubsub",
- "firefly-stereo-depth",
  "firefly-viplite",
+ "iceoryx2",
  "iceoryx2-bb-posix",
  "log",
  "ort",
@@ -3825,15 +3825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "firefly-stereo-depth"
-version = "0.1.0"
-dependencies = [
- "cc",
- "firefly-error",
- "firefly-viplite",
-]
-
-[[package]]
 name = "firefly-trajectory"
 version = "0.1.0"
 dependencies = [
@@ -3879,7 +3870,6 @@ name = "firefly-viplite"
 version = "0.1.0"
 dependencies = [
  "firefly-error",
- "half",
  "libloading 0.9.1",
 ]
 

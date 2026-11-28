@@ -96,6 +96,16 @@ impl TopicListener {
         let count = self.listener.try_wait(|_| {}).map_err(drain_error)?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
+
+    /// Wait for a publication or the caller's next scheduled task, collecting pending events.
+    /// # Errors
+    /// Propagates listener interruptions and transport errors.
+    pub fn wait_for(&self, timeout: std::time::Duration) -> firefly_error::Result<()> {
+        self.listener
+            .timed_wait(|_| {}, timeout)
+            .map(|_| ())
+            .map_err(drain_error)
+    }
 }
 
 impl FileDescriptorBased for TopicListener {

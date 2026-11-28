@@ -33,7 +33,12 @@ fn check(operation: &'static str, status: vip_status_e) -> Result<()> {
     }
 }
 
+#[derive(Clone)]
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
 struct Buffer {
+    backing: Option<Box<[Page]>>,
     handle: vip_buffer,
     elements: usize,
     scale: f32,
@@ -56,11 +61,10 @@ pub struct Network {
 #[derive(PartialEq, Eq)]
 enum ModelKind {
     Detection,
-    MonoDepth,
     Stereo,
 }
 
-/// Raw planar stereo input with a camera-sized FP32 relative disparity head.
+/// Raw planar stereo input with a camera-sized FP32 metric depth head.
 pub struct StereoNetwork(Network);
 
 impl StereoNetwork {
@@ -68,32 +72,27 @@ impl StereoNetwork {
         Network::create(model, width, height, ModelKind::Stereo).map(Self)
     }
 
-    /// Run CPU correspondence while the device owns the input and output buffers.
-    pub fn run(
-        &mut self,
-        left: &[u8],
-        right: &[u8],
-        correspond: impl FnOnce() -> Result<()>,
-    ) -> Result<&[f32]> {
+    /// Return left-camera axial metres from the bound FP32 output.
+    pub fn run(&mut self, left: &[u8], right: &[u8]) -> Result<&[f32]> {
         let net = &mut self.0;
-        let input = &net.buffers[0];
-        if left.len() != net.output.len() || right.len() != left.len() {
+        let input = &mut net.buffers[0];
+        if left.len() != input.elements / 2 || right.len() != left.len() {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "Stereo image dimensions differ from NBG",
             ));
         }
-        // SAFETY: open validated both tensor sizes and formats. Mappings are scoped
-        // to the copies; CPU correspondence has no access to the device buffers.
+        let bytes = input
+            .backing
+            .as_mut()
+            .expect("bound stereo input")
+            .as_mut_ptr()
+            .cast::<u8>();
+        // SAFETY: the page allocation covers both validated planes. The previous run completed
+        // before this mutable borrow; input is flushed before device ownership begins.
         unsafe {
-            let dst = net.api.vip_map_buffer(input.handle).cast::<u8>();
-            if dst.is_null() {
-                return Err(Error::new(ErrorKind::Io, "Map stereo input"));
-            }
-            let (l, r) = slice::from_raw_parts_mut(dst, input.elements).split_at_mut(left.len());
-            l.copy_from_slice(left);
-            r.copy_from_slice(right);
-            check("unmap stereo input", net.api.vip_unmap_buffer(input.handle))?;
+            ptr::copy_nonoverlapping(left.as_ptr(), bytes, left.len());
+            ptr::copy_nonoverlapping(right.as_ptr(), bytes.add(left.len()), right.len());
             check(
                 "flush stereo input",
                 net.api
@@ -103,38 +102,36 @@ impl StereoNetwork {
                 "submit stereo network",
                 (net.api.vip_trigger_network)(net.network),
             )?;
-            let matching = correspond();
             check(
-                "wait for stereo network",
+                "complete stereo network",
                 (net.api.vip_wait_network)(net.network),
             )?;
-            matching?;
-            let output = net.buffers[1].handle;
-            check(
-                "invalidate relative disparity",
-                net.api
-                    .vip_flush_buffer(output, VIP_BUFFER_OPER_TYPE_INVALIDATE),
-            )?;
-            let src = net.api.vip_map_buffer(output).cast::<f32>();
-            if src.is_null() {
-                return Err(Error::new(ErrorKind::Io, "Map relative disparity"));
-            }
-            net.output
-                .copy_from_slice(slice::from_raw_parts(src, net.buffers[1].elements));
-            check("unmap relative disparity", net.api.vip_unmap_buffer(output))?;
         }
-        Ok(&net.output)
+        let output = &net.buffers[1];
+        // SAFETY: device writes have completed. The aligned FP32 storage stays bound until
+        // network destruction, and the returned borrow prevents submitting the next frame.
+        unsafe {
+            check(
+                "invalidate metric depth",
+                net.api
+                    .vip_flush_buffer(output.handle, VIP_BUFFER_OPER_TYPE_INVALIDATE),
+            )?;
+            Ok(slice::from_raw_parts(
+                output
+                    .backing
+                    .as_ref()
+                    .expect("bound stereo output")
+                    .as_ptr()
+                    .cast(),
+                output.elements,
+            ))
+        }
     }
 }
 
 impl Network {
     pub fn open(model: Vec<u8>, width: usize, height: usize) -> Result<Self> {
         Self::create(model, width, height, ModelKind::Detection)
-    }
-
-    /// Compact depth networks expose a single FP16 metric head at quarter resolution.
-    pub fn open_depth(model: Vec<u8>, side: usize) -> Result<Self> {
-        Self::create(model, side, side, ModelKind::MonoDepth)
     }
 
     fn create(model: Vec<u8>, width: usize, height: usize, kind: ModelKind) -> Result<Self> {
@@ -210,26 +207,14 @@ impl Network {
                 format!("Unexpected NBG input {input:?}"),
             ));
         }
-        if kind != ModelKind::Detection {
-            let dims = result.bind(
-                false,
-                0,
-                if stereo {
-                    VIP_BUFFER_FORMAT_FP32
-                } else {
-                    VIP_BUFFER_FORMAT_FP16
-                },
-            )?;
-            let divisor = if stereo { 1 } else { 4 };
-            if dims.get(..2) != Some(&[width / divisor, height / divisor])
-                || dims[2..].iter().any(|&d| d != 1)
-            {
+        if stereo {
+            let dims = result.bind(false, 0, VIP_BUFFER_FORMAT_FP32)?;
+            if dims.get(..2) != Some(&[width, height]) || dims[2..].iter().any(|&d| d != 1) {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     format!("Unexpected depth head {dims:?}"),
                 ));
             }
-            result.output.resize(result.buffers[1].elements, 0.);
         } else {
             let boxes = result.bind(false, 0, VIP_BUFFER_FORMAT_INT8)?;
             let scores = result.bind(false, 1, VIP_BUFFER_FORMAT_INT8)?;
@@ -363,20 +348,43 @@ impl Network {
             .try_fold(1_usize, |n, d| n.checked_mul(*d))
             .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "tensor size overflow"))?;
         let mut handle = ptr::null_mut();
-        check("vip_create_buffer", unsafe {
-            self.api.vip_create_buffer(&mut p, 0, &mut handle)
-        })?;
+        let backing = if matches!(format, VIP_BUFFER_FORMAT_UINT8 | VIP_BUFFER_FORMAT_FP32) {
+            let stride = if input { 1 } else { size_of::<f32>() };
+            let bytes = elements
+                .checked_mul(stride)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0 && n % 64 == 0)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid stereo buffer size"))?;
+            let mut pages =
+                vec![Page([0; 4096]); (bytes as usize).div_ceil(4096)].into_boxed_slice();
+            // SAFETY: the page-aligned storage outlives the VIP buffer and is never resized.
+            check("bind stereo storage", unsafe {
+                (self.api.vip_create_buffer_from_handle)(
+                    &p,
+                    pages.as_mut_ptr().cast(),
+                    bytes,
+                    &mut handle,
+                )
+            })?;
+            Some(pages)
+        } else {
+            check("vip_create_buffer", unsafe {
+                self.api.vip_create_buffer(&mut p, 0, &mut handle)
+            })?;
+            None
+        };
         self.buffers.push(Buffer {
+            backing,
             handle,
             elements,
             scale,
             zero,
         });
         let available = unsafe { self.api.vip_get_buffer_size(handle) } as usize;
-        let bytes_per_element = match format {
-            VIP_BUFFER_FORMAT_FP32 => 4,
-            VIP_BUFFER_FORMAT_FP16 => 2,
-            _ => 1,
+        let bytes_per_element = if format == VIP_BUFFER_FORMAT_FP32 {
+            4
+        } else {
+            1
         };
         if elements == 0 || elements > available / bytes_per_element {
             return Err(Error::new(
@@ -416,26 +424,6 @@ impl Network {
                     .vip_flush_buffer(input.handle, VIP_BUFFER_OPER_TYPE_FLUSH),
             )?;
             check("vip_run_network", self.api.vip_run_network(self.network))?;
-        }
-        if self.candidates == 0 {
-            let buffer = &self.buffers[1];
-            unsafe {
-                check(
-                    "vip_invalidate_output",
-                    self.api
-                        .vip_flush_buffer(buffer.handle, VIP_BUFFER_OPER_TYPE_INVALIDATE),
-                )?;
-                let mapped = self.api.vip_map_buffer(buffer.handle).cast::<half::f16>();
-                if mapped.is_null() {
-                    return Err(Error::new(ErrorKind::Io, "Failed to map depth output"));
-                }
-                half::slice::HalfFloatSliceExt::convert_to_f32_slice(
-                    slice::from_raw_parts(mapped, buffer.elements),
-                    &mut self.output,
-                );
-                check("vip_unmap_output", self.api.vip_unmap_buffer(buffer.handle))?;
-            }
-            return Ok(&self.output);
         }
         let (boxes, scores) = self.output.split_at_mut(4 * self.candidates);
         for (buffer, out) in self.buffers[1..].iter().zip([boxes, scores]) {

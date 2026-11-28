@@ -161,7 +161,16 @@ impl Archive {
         };
         let row = PendingRow::from_iter(time, value.as_serialized_batches());
         let bytes = row.total_size_bytes();
-        let baseline = stamp.is_none() || name == "frames/odom" || self.voxels.contains_key(name);
+        let baseline = stamp.is_none()
+            || matches!(
+                name,
+                "frames/odom"
+                    | "cameras/left/image"
+                    | "cameras/right/image"
+                    | "cameras/down/image"
+                    | schema::LEFT_DEPTH
+            )
+            || self.voxels.contains_key(name);
         if baseline || bytes >= self.options.batch_bytes as u64 {
             if stamp.is_none() || !baseline {
                 self.flush_rows()?;
@@ -846,8 +855,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn rotation_keeps_standalone_baselines_and_exact_measurements() {
+    fn write_rotation_fixture() -> (PathBuf, PathBuf) {
         let (root, run) = test_run("keep_free_bytes = 0\nrrd_segment_bytes = 720000\n");
         let directory = run.path().join("rrd");
         let mut archive = Archive::in_run(
@@ -893,6 +901,12 @@ mod tests {
                 .unwrap();
         }
         archive.finish(None).unwrap();
+        (root, directory)
+    }
+
+    #[test]
+    fn rotation_keeps_standalone_baselines_and_exact_measurements() {
+        let (root, directory) = write_rotation_fixture();
         let mut files: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -901,6 +915,7 @@ mod tests {
         files.sort();
         assert!(files.len() > 1);
         let mut images = BTreeSet::new();
+        let mut last_image = None;
         let mut baseline_ids = BTreeMap::new();
         let mut recording_ids = BTreeSet::new();
         for path in files {
@@ -915,8 +930,14 @@ mod tests {
                     .any(re_log_types::StoreId::is_blueprint)
             );
             let mut baselines = BTreeMap::new();
+            let mut segment_images = Vec::new();
+            let mut active_layout = false;
             for msg in DecoderApp::decode_lazy(BufReader::new(file)) {
-                if let LogMsg::ArrowMsg(store, msg) = msg.unwrap()
+                let msg = msg.unwrap();
+                if let LogMsg::BlueprintActivationCommand(command) = &msg {
+                    active_layout = command.make_active && command.make_default;
+                }
+                if let LogMsg::ArrowMsg(store, msg) = msg
                     && store.is_recording()
                 {
                     recording_ids.insert(store);
@@ -927,11 +948,17 @@ mod tests {
                         | "/cameras/right" | "/cameras/down" => {
                             assert!(baselines.insert(name, id).is_none());
                         }
-                        "/cameras/down/image" => assert!(images.insert(id)),
+                        "/cameras/down/image" => segment_images.push(id),
                         _ => (),
                     }
                 }
             }
+            assert!(active_layout);
+            if let Some(previous) = last_image {
+                assert_eq!(segment_images.first(), Some(&previous));
+            }
+            last_image = segment_images.last().copied();
+            images.extend(segment_images);
             assert_eq!(baselines.len(), 6);
             if !baseline_ids.is_empty() {
                 assert_eq!(baseline_ids, baselines);

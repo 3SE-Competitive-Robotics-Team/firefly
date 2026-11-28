@@ -16,6 +16,7 @@ use firefly_map::depth::{DepthImage, DepthMapper, FrameStats, FrameUpdate};
 use firefly_odometry::{OdometryHistory, PoseBracket};
 use firefly_pubsub::{
     camera::{DEPTH_TOPIC, DepthImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH},
+    event::TopicListener,
     node::create_node,
     odom::OdomMessage,
     subscriber::Subscriber,
@@ -118,6 +119,7 @@ fn run_mapping(
     ready: &SyncSender<Result<()>>,
 ) -> Result<()> {
     let node = create_node()?;
+    let events = TopicListener::with_topic(&node, DEPTH_TOPIC)?;
     let subscriber = Subscriber::<DepthImageMessage>::with_topic(&node, DEPTH_TOPIC)?;
     let diagnostics = ScalarPublisher::new(&node)
         .inspect_err(|e| {
@@ -132,7 +134,19 @@ fn run_mapping(
     let mut last_stamp = None;
     let mut pending = VecDeque::new();
 
-    while !stop.load(Ordering::Relaxed) && node.wait(Duration::from_millis(2)).is_ok() {
+    while !stop.load(Ordering::Acquire) {
+        let maintenance_enabled =
+            fusion.options.fading_time > 0. || fusion.options.occupied_max_age.is_some();
+        let deadline = if maintenance_enabled {
+            next_occupancy.min(next_fading)
+        } else {
+            next_occupancy
+        };
+        match events.wait_for(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
         // The subscriber keeps one latest frame; bound ingress work before servicing timers.
         if let Some(message) = subscriber.receive()? {
             if !message.timestamp.is_finite() || message.timestamp < 0. {
@@ -180,9 +194,8 @@ fn run_mapping(
                 return Err(invalid("depth/pose fusion timed out; restart planner"));
             }
         }
-        let maintenance_due = (fusion.options.fading_time > 0.
-            || fusion.options.occupied_max_age.is_some())
-            && timer_due(&mut next_fading, FADING_PERIOD, now);
+        let maintenance_due =
+            maintenance_enabled && timer_due(&mut next_fading, FADING_PERIOD, now);
         if maintenance_due {
             let start = Instant::now();
             fusion.map.fade();

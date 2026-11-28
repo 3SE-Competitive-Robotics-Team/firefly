@@ -61,7 +61,7 @@ def _sensor_startup(*, fly: bool) -> None:
         time.sleep(2)
         check_alive()
         start("render", [str(ROOT / "target/release/render")])
-        start("depth", [str(ROOT / "target/release/depth"), "--simulation"])
+        start("depth", [str(ROOT / "target/release/depth")])
         start("firefly-rootslam", [str(ROOT / "target/release/firefly-rootslam")])
         start("pilot", [str(ROOT / "target/release/pilot"), "--simulation"])
         start("fc", [str(ROOT / "target/release/fc")])
@@ -110,7 +110,7 @@ main(["--no-trace"], publish_plant_state=False)
                 values = np.ctypeslib.as_array(msg.data)
                 assert (msg.width, msg.height) == (320, 240)
                 assert np.isfinite(values).all()
-                assert np.all(values > 0.)
+                assert np.all((values >= 0.) & (values <= 5.))
                 if previous_depth_timestamp is not None:
                     assert msg.timestamp > previous_depth_timestamp
                 previous_depth_timestamp = msg.timestamp

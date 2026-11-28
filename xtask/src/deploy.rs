@@ -27,8 +27,7 @@ mkdir -p /opt/firefly/logs/hil && (
 const BOARD_MODELS: &[&str] = &[
     "h-marker-yolo26n-cif-v1/viplite.json",
     "h-marker-yolo26n-cif-v1/h-marker.nb",
-    "yolo26n-depth/yolo26n-depth-320-int8.nb",
-    "zipdepth/relative-320-int8.nb",
+    "zipdepth/metric-center-fine4-320.nb",
 ];
 
 pub fn run(device: &str) -> Result<()> {

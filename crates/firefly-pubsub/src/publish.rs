@@ -125,10 +125,16 @@ impl<T: Debug + ZeroCopySend + 'static> Publisher<T> {
     /// # Errors
     /// 见 [`Publisher::with_topic`] 与 [`TopicNotifier::with_topic`]。
     pub fn with_topic_notify(node: &IpcNode, topic: &str) -> Result<Self, firefly_error::Error> {
-        let notifier = TopicNotifier::with_topic(node, topic)?;
-        let mut this = Self::with_topic(node, topic)?;
-        this.notifier = Some(notifier);
-        Ok(this)
+        Self::with_topic(node, topic)?.notify_on_send(node, topic)
+    }
+
+    pub(crate) fn notify_on_send(
+        mut self,
+        node: &IpcNode,
+        topic: &str,
+    ) -> Result<Self, firefly_error::Error> {
+        self.notifier = Some(TopicNotifier::with_topic(node, topic)?);
+        Ok(self)
     }
 
     /// 发布一条消息：**自动注入当前 fastrace 活动 span 的 trace 上下文**

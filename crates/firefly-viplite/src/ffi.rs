@@ -145,6 +145,12 @@ pub struct Vip {
         buffer: *mut vip_buffer,
     ) -> vip_status_e,
     pub vip_destroy_buffer: unsafe extern "C" fn(buffer: vip_buffer) -> vip_status_e,
+    pub vip_create_buffer_from_handle: unsafe extern "C" fn(
+        *const vip_buffer_create_params_t,
+        *mut ::core::ffi::c_void,
+        vip_uint32_t,
+        *mut vip_buffer,
+    ) -> vip_status_e,
     pub vip_map_buffer: unsafe extern "C" fn(buffer: vip_buffer) -> *mut ::core::ffi::c_void,
     pub vip_unmap_buffer: unsafe extern "C" fn(buffer: vip_buffer) -> vip_status_e,
     pub vip_get_buffer_size: unsafe extern "C" fn(buffer: vip_buffer) -> vip_uint32_t,
@@ -208,6 +214,7 @@ impl Vip {
         let vip_init = __library.get(b"vip_init\0").map(|sym| *sym)?;
         let vip_destroy = __library.get(b"vip_destroy\0").map(|sym| *sym)?;
         let vip_create_buffer = __library.get(b"vip_create_buffer\0").map(|sym| *sym)?;
+        let vip_create_buffer_from_handle = *__library.get(b"vip_create_buffer_from_handle\0")?;
         let vip_destroy_buffer = __library.get(b"vip_destroy_buffer\0").map(|sym| *sym)?;
         let vip_map_buffer = __library.get(b"vip_map_buffer\0").map(|sym| *sym)?;
         let vip_unmap_buffer = __library.get(b"vip_unmap_buffer\0").map(|sym| *sym)?;
@@ -230,6 +237,7 @@ impl Vip {
             vip_init,
             vip_destroy,
             vip_create_buffer,
+            vip_create_buffer_from_handle,
             vip_destroy_buffer,
             vip_map_buffer,
             vip_unmap_buffer,

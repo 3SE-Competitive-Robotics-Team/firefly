@@ -17,16 +17,18 @@ firefly-config.workspace = true
 firefly-observability.workspace = true
 firefly-pubsub.workspace = true
 iceoryx2-bb-posix.workspace = true
+iceoryx2.workspace = true
 log.workspace = true
-ort.workspace = true
 usage-rs.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ort.workspace = true
+
+[target.'cfg(all(target_os = "linux", not(target_arch = "aarch64")))'.dependencies]
 ort = { workspace = true, features = ["load-dynamic"] }
-firefly-viplite.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
-firefly-stereo-depth.workspace = true
+firefly-viplite.workspace = true
 
 [lints]
 workspace = true

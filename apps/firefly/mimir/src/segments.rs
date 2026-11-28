@@ -98,11 +98,7 @@ impl Active {
         for msg in
             DecoderApp::decode_lazy(include_bytes!("../../../../configs/firefly.rbl").as_slice())
         {
-            let mut msg = msg.map_err(io::Error::other)?;
-            if let LogMsg::BlueprintActivationCommand(command) = &mut msg {
-                command.make_active = false;
-                command.make_default = true;
-            }
+            let msg = msg.map_err(io::Error::other)?;
             self.bytes += self.encoder.append(&msg).map_err(encoding_error)?;
         }
         self.bytes += self

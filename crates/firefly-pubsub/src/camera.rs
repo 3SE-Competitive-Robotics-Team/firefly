@@ -141,6 +141,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gray_frame_notification_follows_complete_publication() {
+        use crate::{event::TopicListener, node::create_node, subscriber::Subscriber};
+        let node = create_node().unwrap();
+        let topic = format!("Firefly/Test/GrayEvents/{}", std::process::id());
+        let events = TopicListener::with_topic(&node, &topic).unwrap();
+        let subscriber = Subscriber::<GrayImageMessage>::with_topic(&node, &topic).unwrap();
+        let publisher = GrayImagePublisher::open(&node, &topic, None).unwrap();
+        assert!(publisher.publish_pixels(1., 0, []).is_err());
+        assert_eq!(events.drain().unwrap(), 0);
+        publisher
+            .publish_pixels(2., 0, std::iter::repeat_n(42, IMAGE_SIZE))
+            .unwrap();
+        assert_eq!(events.drain().unwrap(), 1);
+        let sample = subscriber.receive().unwrap().unwrap();
+        assert_eq!((sample.timestamp, sample.data[IMAGE_SIZE - 1]), (2., 42));
+    }
+
+    #[test]
     fn partial_depth_images_are_discarded_and_the_next_loan_is_complete() {
         use crate::{node::create_node, subscriber::Subscriber};
         let node = create_node().unwrap();
