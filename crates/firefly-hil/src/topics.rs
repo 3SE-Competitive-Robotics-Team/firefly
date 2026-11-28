@@ -59,7 +59,8 @@ impl Sequences {
         publisher: u128,
         maximum: usize,
     ) -> io::Result<()> {
-        let kind = message.kind().id();
+        let route = message.kind();
+        let kind = route.id();
         let Some(sequence) = sequence(message) else {
             return Ok(());
         };
@@ -67,7 +68,8 @@ impl Sequences {
         if let Some(previous) = self.sources.get(&key) {
             if *sequence != previous.wrapping_add(1) {
                 return Err(io::Error::other(format!(
-                    "HIL diagnostic sequence gap: {previous} -> {sequence}"
+                    "HIL {} sequence gap from publisher {publisher}: {previous} -> {sequence}",
+                    route.name()
                 )));
             }
         } else if self.sources.keys().filter(|(k, _)| *k == kind).count() >= maximum {

@@ -1,14 +1,14 @@
 //! USB 写端点阻塞时施加背压，不丢弃控制消息。
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use firefly_hil::frame::FrameWriter;
 use firefly_hil::gadget::endpoint_file_at;
-use firefly_hil::protocol::Kind;
+use firefly_hil::protocol::{HEADER_LEN, Kind, MAX_FRAGMENT};
 use firefly_hil::protocol::{Message, Stats};
 use firefly_hil::topics::TelemetrySubscribers as Ports;
 use firefly_pubsub::node::create_node;
@@ -47,7 +47,8 @@ fn forward(ports: &Ports, log_ipc: &firefly_observability::LogIpc) -> firefly_er
     let file = OpenOptions::new().write(true).open(&path)?;
     log::info!("HIL 执行器端点 {}", path.display());
 
-    let mut writer = FrameWriter::new(file);
+    // FrameWriter flushes each message. Submit its header and payload together to FunctionFS.
+    let mut writer = FrameWriter::new(BufWriter::with_capacity(HEADER_LEN + MAX_FRAGMENT, file));
     let dir = firefly_mission::runtime_dir();
     std::fs::create_dir_all(&dir)?;
     let socket = dir.join("hil-replies.sock");
@@ -140,7 +141,7 @@ fn drain_control<W: Write>(
 mod tests {
     use super::*;
     use firefly_hil::frame::FrameReader;
-    use firefly_hil::protocol::{HEADER_LEN, Kind, decode_header};
+    use firefly_hil::protocol::{Kind, decode_header};
     use firefly_pubsub::sticks::{STICKS_BUFFER_SIZE, SticksMessage};
     use firefly_pubsub::{log::LogMessage, publish::Publisher, viz::ScalarMessage};
 

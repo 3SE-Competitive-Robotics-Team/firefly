@@ -50,6 +50,10 @@ fn complete_scoring_rejects_an_evicted_or_unsealed_range_before_decoding() {
     fs::write(&unfinished, []).unwrap();
     assert!(rejection(run.path()).contains("segment"));
     fs::rename(&unfinished, directory.join("000002.rrd")).unwrap();
+    manifest["gaps"]["rrd"] = serde_json::json!({"detail":"voxel delta without baseline"});
+    save(&manifest);
+    assert!(rejection(run.path()).contains("voxel delta without baseline"));
+    manifest["gaps"] = serde_json::json!({});
     manifest["evicted"]["rrd"] = serde_json::json!({"first":1,"last":1});
     save(&manifest);
     assert!(rejection(&directory.join("000002.rrd")).contains("missing recording evidence"));

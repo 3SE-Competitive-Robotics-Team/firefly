@@ -173,6 +173,8 @@ Voxel scanning, coarsening, differencing and publication run on an independent d
 At most 10 map views per wall second are offered through one pending, unrendered view slot;
 a newer view replaces pending rendering work and preserves any full-resync request.
 Every produced full/delta update and chunk is retained under the existing voxel budgets.
+Planner counts blocked start and end searches during optimizer evaluations. When the solver
+collects the resulting constraint planes, one warning reports both counts if either is nonzero.
 Traj `tick_ms` excludes performance publication and log pumping. A zero FSM/sample/publish duration
 means that operation was not executed in the callback; reports of computation latency use executed operations.
 Reference publication timing ends when the local IPC send returns; it excludes FC consumption and USB transport.
@@ -208,7 +210,9 @@ Source production gates and cadences remain unchanged; wire encoding carries act
 The board uses the existing 256-message spatial and 32-message voxel IPC budgets, with at most
 10 spatial publisher slots and one voxel publisher. Stick commands are drained before each diagnostic message;
 a maximum-size voxel message occupies up to 196,732 payload bytes (13 USB fragments). The existing
-16 KiB fragment, 512 KiB message and bounded USB queue limits apply. Sequence validation covers
+16 KiB fragment, 512 KiB message and bounded USB queue limits apply. The board buffers one
+fragment plus its header and flushes at each message boundary. The Mac posts two USB reads
+so the endpoint can receive while the host decodes the preceding transfer. Sequence validation covers
 each source publisher; the host assigns one continuous sequence per forwarded topic.
 Log trace IDs and producer loss counts survive transport. A source gap or known producer loss
 fails the run. HIL traffic summaries

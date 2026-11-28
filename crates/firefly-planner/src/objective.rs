@@ -8,7 +8,7 @@ use firefly_optimize::Objective;
 use firefly_trajectory::{Endpoint, Minco, MincoBuilder, SolverOrder};
 use nalgebra::{DMatrix, DVector, Point3, Vector3};
 
-use crate::obstacles::{ObstacleScanner, constraint_sample_points};
+use crate::obstacles::{BlockedEndpoints, ObstacleScanner, constraint_sample_points};
 
 /// 虚拟时间 → 真实时间，对照官方 `poly_traj_optimizer.cpp:1200` `VirtualT2RealT`。
 #[inline]
@@ -44,6 +44,7 @@ pub(crate) fn d_real_d_virtual(vt: f64) -> f64 {
 /// 内循环碰撞检测(官方 `roughlyCheckConstraintPoints`):
 /// 持有平面池,检测到新穿入点即就地追加 {s,v} 平面。
 pub struct ReboundDetector<'a> {
+    blocked: BlockedEndpoints,
     map: &'a GridMap,
     samples_per_piece: usize,
     max_vel: f64,
@@ -70,6 +71,7 @@ impl<'a> ReboundDetector<'a> {
         gate_latched: bool,
     ) -> Self {
         Self {
+            blocked: BlockedEndpoints::default(),
             map,
             samples_per_piece,
             max_vel,
@@ -117,12 +119,26 @@ impl<'a> ReboundDetector<'a> {
                 return false;
             }
         }
-        scanner.roughly_check(&mut self.astar, points, &mut self.planes, self.touch_goal)
+        scanner.roughly_check(
+            &mut self.astar,
+            points,
+            &mut self.planes,
+            self.touch_goal,
+            &mut self.blocked,
+        )
     }
 
     /// 取走(含新追加平面的)完整平面池,供外层下一轮使用。
     #[must_use]
     pub fn take_planes(&mut self) -> Vec<Vec<Plane>> {
+        let blocked = std::mem::take(&mut self.blocked);
+        if blocked.start > 0 || blocked.end > 0 {
+            log::warn!(
+                "碰撞检查未找到自由端点：起点 {} 次，终点 {} 次",
+                blocked.start,
+                blocked.end
+            );
+        }
         std::mem::take(&mut self.planes)
     }
 }

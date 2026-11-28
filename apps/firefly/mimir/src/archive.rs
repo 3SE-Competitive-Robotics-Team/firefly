@@ -663,7 +663,15 @@ impl Archive {
                 || state.origin != msg.voxel_origin
                 || msg.timestamp < state.stamp
             {
-                return Err(invalid("voxel geometry or time changed"));
+                return Err(invalid(format!(
+                    "{name} voxel delta incompatible with baseline: size {:?} -> {:?}, origin {:?} -> {:?}, time {} -> {}",
+                    state.size,
+                    msg.voxel_size,
+                    state.origin,
+                    msg.voxel_origin,
+                    state.stamp,
+                    msg.timestamp
+                )));
             }
             for cell in pending.cells {
                 if msg.kind == kind::VOXELS_ADD {

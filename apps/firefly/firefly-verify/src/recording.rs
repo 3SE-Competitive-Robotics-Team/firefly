@@ -47,7 +47,8 @@ pub(super) fn read(path: &Path) -> Result<Evidence> {
         .filter(|dir| dir.ends_with("rrd"))
         .and_then(Path::parent)
         .filter(|dir| firefly_archive::manifest_path(dir).is_file());
-    let files = firefly_archive::reader::RecordingFiles::open(run.unwrap_or(path))?;
+    let files = firefly_archive::reader::RecordingFiles::open(run.unwrap_or(path))
+        .at_path("open recording segments", path)?;
     if run.is_some() && !files.paths().iter().any(|file| file == path) {
         return Err(invalid("requested file is not a sealed recording segment"));
     }

@@ -113,6 +113,7 @@ impl HostLink {
                     .with_context("endpoint", self.in_endpoint)
             })?
             .reader(read_buffer)
+            .with_num_transfers(2)
             .with_read_timeout(Duration::from_millis(100));
         Ok((writer, reader, self.device, self.interface))
     }

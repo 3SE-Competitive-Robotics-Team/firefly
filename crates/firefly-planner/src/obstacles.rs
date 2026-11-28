@@ -44,6 +44,13 @@ pub fn constraint_sample_points(traj: &Trajectory, k: usize) -> Vec<Vector3<f64>
 /// 碰撞段(官方 `segments` 一项):控制点下标闭区间 [in, out]。
 pub type CollisionSpan = (usize, usize);
 
+/// Endpoint searches that exhausted the constraint samples during one optimizer run.
+#[derive(Default)]
+pub(super) struct BlockedEndpoints {
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckResult {
     Free,
@@ -263,12 +270,13 @@ impl<'a> ObstacleScanner<'a> {
     }
 
     /// 检测未覆盖的穿入点并追加平面；返回是否有新障碍。
-    pub fn roughly_check(
+    pub(super) fn roughly_check(
         &self,
         astar: &mut Astar,
         points: &[Vector3<f64>],
         planes: &mut [Vec<Plane>],
         touch_goal: bool,
+        blocked: &mut BlockedEndpoints,
     ) -> bool {
         let cols = points.len();
         let i_end = two_thirds_id(cols, touch_goal);
@@ -298,7 +306,7 @@ impl<'a> ObstacleScanner<'a> {
                         break j;
                     }
                     if j == 0 {
-                        log::warn!("roughly check: 起点在障碍内(in 端无自由点)");
+                        blocked.start += 1;
                         break 0;
                     }
                 };
@@ -308,7 +316,7 @@ impl<'a> ObstacleScanner<'a> {
                 let mut j = i + 1;
                 let out_id = loop {
                     if j >= cols {
-                        log::warn!("roughly check: 终点在障碍内(out 端无自由点),放弃规划");
+                        blocked.end += 1;
                         return false;
                     }
                     if !self.map.is_occupied_inflated(points[j]) {
@@ -734,6 +742,20 @@ mod tests {
     }
 
     #[test]
+    fn repeated_blocked_endpoint_checks_accumulate_without_adding_planes() {
+        let (map, mut astar) = wall_map();
+        let scanner = ObstacleScanner::new(&map);
+        let points = [Vector3::new(4.55, 2.05, 1.05); 7];
+        let mut planes = vec![Vec::new(); points.len()];
+        let mut blocked = BlockedEndpoints::default();
+        for _ in 0..3 {
+            assert!(!scanner.roughly_check(&mut astar, &points, &mut planes, true, &mut blocked));
+        }
+        assert_eq!((blocked.start, blocked.end), (3, 3));
+        assert!(planes.iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn roughly_check_ignores_covered_points() {
         let (map, mut astar) = wall_map();
         let scanner = ObstacleScanner::new(&map).with_samples(5).with_max_vel(1.5);
@@ -749,7 +771,13 @@ mod tests {
                 planes[i].push(Plane::new(base, dir));
             }
         }
-        let new_obs = scanner.roughly_check(&mut astar, &points, &mut planes, false);
+        let new_obs = scanner.roughly_check(
+            &mut astar,
+            &points,
+            &mut planes,
+            false,
+            &mut BlockedEndpoints::default(),
+        );
         let all_covered = points
             .iter()
             .enumerate()

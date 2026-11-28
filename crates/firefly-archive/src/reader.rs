@@ -87,8 +87,20 @@ impl RecordingFiles {
         if manifest.format != 1 {
             return Err(io::Error::other("unknown run archive format"));
         }
-        if complete && (manifest.gaps.contains_key("rrd") || manifest.evicted.contains_key("rrd")) {
-            return Err(io::Error::other("run has missing recording evidence"));
+        if complete {
+            if let Some(gap) = manifest.gaps.get("rrd") {
+                let detail = gap["detail"].as_str().unwrap_or("RRD gap recorded");
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("run has missing recording evidence: {detail}"),
+                ));
+            }
+            if manifest.evicted.contains_key("rrd") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "run has missing recording evidence: RRD segments evicted",
+                ));
+            }
         }
         let mut segments = BTreeMap::new();
         for entry in fs::read_dir(path.join("rrd"))? {
