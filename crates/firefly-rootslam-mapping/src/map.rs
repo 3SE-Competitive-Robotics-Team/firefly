@@ -365,17 +365,35 @@ impl PersistentMap {
         self.cull_to_budget();
         self.rebuild_essential_graph();
     }
+    /// 每对关键帧共享的地标数，键为 `(a, b)` 且 `a < b`，按键升序返回。
+    ///
+    /// 调用方按权重排序选取边，因此结果用连续内存交付，不提供按键索引。
     #[must_use]
-    pub fn covisibility(&self) -> BTreeMap<(KeyframeId, KeyframeId), usize> {
-        let mut counts = BTreeMap::new();
+    pub fn covisibility(&self) -> Vec<((KeyframeId, KeyframeId), usize)> {
+        // 两块缓冲在整趟遍历里复用：先收集每个地标的关键帧，再展开成对。
+        let mut frames: Vec<KeyframeId> = Vec::new();
+        let mut pairs: Vec<(KeyframeId, KeyframeId)> = Vec::new();
         for point in self.snapshot.landmarks.values() {
-            let frames: BTreeSet<_> = point.observations.keys().map(|o| o.keyframe).collect();
-            let mut frames = frames.iter();
-            while let Some(&a) = frames.next() {
-                for &b in frames.clone() {
-                    *counts.entry((a, b)).or_insert(0) += 1;
+            frames.clear();
+            frames.extend(point.observations.keys().map(|o| o.keyframe));
+            frames.sort_unstable();
+            frames.dedup();
+            for (index, &a) in frames.iter().enumerate() {
+                for &b in &frames[index + 1..] {
+                    pairs.push((a, b));
                 }
             }
+        }
+        pairs.sort_unstable();
+        let mut counts = Vec::new();
+        let mut index = 0;
+        while index < pairs.len() {
+            let pair = pairs[index];
+            let first = index;
+            while index < pairs.len() && pairs[index] == pair {
+                index += 1;
+            }
+            counts.push((pair, index - first));
         }
         counts
     }
@@ -737,7 +755,7 @@ impl PersistentMap {
             .iter()
             .map(|e| (e.from.min(e.to), e.from.max(e.to)))
             .collect();
-        let mut links: Vec<_> = self.covisibility().into_iter().collect();
+        let mut links = self.covisibility();
         links.sort_by_key(|&(pair, weight)| (std::cmp::Reverse(weight), pair));
         let mut components: BTreeMap<_, _> =
             self.snapshot.keyframes.keys().map(|&id| (id, id)).collect();

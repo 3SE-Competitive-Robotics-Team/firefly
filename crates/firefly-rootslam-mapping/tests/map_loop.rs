@@ -144,7 +144,13 @@ fn hashbow_to_generalized_p3p_verifies_real_multicamera_loop() {
     for point in persistent.snapshot.landmarks.values() {
         assert_eq!(point.observations.len(), 4);
     }
-    assert_eq!(persistent.covisibility()[&(0, 3_000_000_000)], 20);
+    assert_eq!(
+        persistent
+            .covisibility()
+            .iter()
+            .find(|(pair, _)| *pair == (0, 3_000_000_000)),
+        Some(&((0, 3_000_000_000), 20))
+    );
 }
 #[test]
 fn stale_loop_geometry_is_revalidated_before_map_mutation() {
