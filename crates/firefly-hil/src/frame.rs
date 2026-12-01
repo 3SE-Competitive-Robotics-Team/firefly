@@ -1,6 +1,7 @@
 //! 接收端只在消息的全部分片到齐后解码；分片缺失、乱序或跨会话时丢弃整条消息并计数。
 
 use std::io::{self, Read, Write};
+use std::ops::Range;
 
 /// 两端驱动重试这些错误，保留 reader 中已收到的帧前缀。
 #[must_use]
@@ -157,7 +158,7 @@ struct Pending {
 pub struct FrameReader<R: Read> {
     inner: R,
     buffer: Vec<u8>,
-    unread: std::ops::Range<usize>,
+    unread: Range<usize>,
     pending: Option<Pending>,
     dropped: u64,
 }
@@ -198,9 +199,9 @@ impl<R: Read> FrameReader<R> {
             let header = decode_header(&raw)?;
             let frame_len = crate::protocol::HEADER_LEN + header.payload_len as usize;
             self.fill(frame_len)?;
-            let payload =
-                self.buffer[self.unread.clone()][crate::protocol::HEADER_LEN..frame_len].to_vec();
-            self.unread.start += frame_len;
+            let end = self.unread.start + frame_len;
+            let payload = self.unread.start + crate::protocol::HEADER_LEN..end;
+            self.unread.start = end;
             if let Some(result) = self.accept_raw(header, payload) {
                 return Ok(result);
             }
@@ -218,12 +219,13 @@ impl<R: Read> FrameReader<R> {
         Ok(Frame { header, message })
     }
 
-    fn accept_raw(&mut self, header: Header, payload: Vec<u8>) -> Option<(Header, Vec<u8>)> {
+    fn accept_raw(&mut self, header: Header, payload: Range<usize>) -> Option<(Header, Vec<u8>)> {
+        let payload = &self.buffer[payload];
         if header.fragment_count == 1 {
             if self.pending.take().is_some() {
                 self.dropped = self.dropped.saturating_add(1);
             }
-            return Some((header, payload));
+            return Some((header, payload.to_vec()));
         }
         if header.fragment_index == 0 {
             if self.pending.take().is_some() {
@@ -236,7 +238,7 @@ impl<R: Read> FrameReader<R> {
                 capture_time: header.capture_time,
                 fragment_count: header.fragment_count,
                 next_index: 1,
-                body: payload,
+                body: payload.to_vec(),
             });
             return None;
         }
@@ -259,7 +261,7 @@ impl<R: Read> FrameReader<R> {
             self.dropped = self.dropped.saturating_add(1);
             return None;
         }
-        pending.body.extend_from_slice(&payload);
+        pending.body.extend_from_slice(payload);
         pending.next_index = pending.next_index.saturating_add(1);
         if pending.next_index < pending.fragment_count {
             return None;
