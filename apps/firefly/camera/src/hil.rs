@@ -108,7 +108,7 @@ pub fn run() -> firefly_error::Result<()> {
                         log::warn!("HIL mission queue: {e}");
                     }
                 } else {
-                    imu_published += ingress.accept_raw(header.kind, body)? as u64;
+                    imu_published += ingress.accept_raw(header, &body)? as u64;
                 }
             }
             Err(error) if firefly_hil::frame::is_retryable(&error) => std::thread::sleep(POLL),

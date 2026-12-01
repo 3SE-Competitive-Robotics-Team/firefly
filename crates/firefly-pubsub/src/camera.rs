@@ -1,8 +1,9 @@
-//! 双目/深度使用 [`IMAGE_WIDTH`] × [`IMAGE_HEIGHT`]，下视使用
+//! 双目横向拼接为 [`STEREO_WIDTH`] × [`IMAGE_HEIGHT`]，单眼和深度使用
+//! [`IMAGE_WIDTH`] × [`IMAGE_HEIGHT`]，下视使用
 //! [`DOWN_WIDTH`] × [`DOWN_HEIGHT`]；订阅端按对应定长消息接收。
 
 mod publisher;
-pub use publisher::{DepthImagePublisher, DownImagePublisher, GrayImagePublisher};
+pub use publisher::{DepthImagePublisher, DownImagePublisher, StereoImagePublisher};
 
 use iceoryx2::prelude::*;
 
@@ -56,6 +57,53 @@ pub struct CameraRig {
 pub const IMAGE_WIDTH: usize = 320;
 pub const IMAGE_HEIGHT: usize = 240;
 pub const IMAGE_SIZE: usize = IMAGE_WIDTH * IMAGE_HEIGHT;
+pub const STEREO_WIDTH: usize = 2 * IMAGE_WIDTH;
+pub const STEREO_SIZE: usize = STEREO_WIDTH * IMAGE_HEIGHT;
+pub const CAMERA_STEREO_TOPIC: &str = "Firefly/CameraStereo";
+
+/// A complete stereo pair with a shared capture timestamp. Each row stores left then right.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, ZeroCopySend)]
+#[type_name("FireflyStereoImageMessage")]
+pub struct StereoImageMessage {
+    pub timestamp: f64,
+    pub data: [u8; STEREO_SIZE],
+}
+
+impl Default for StereoImageMessage {
+    #[expect(clippy::large_stack_arrays, reason = "fixed-size camera IPC layout")]
+    fn default() -> Self {
+        Self {
+            timestamp: 0.,
+            data: [0; STEREO_SIZE],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, ZeroCopySend)]
+#[type_name("FireflyStereoImageMessage")]
+struct StereoSlot {
+    timestamp: f64,
+    data: [std::mem::MaybeUninit<u8>; STEREO_SIZE],
+}
+
+impl StereoImageMessage {
+    /// Copy both eyes into contiguous 320 × 240 planes in row-major order.
+    pub fn copy_planes(&self, left: &mut [u8; IMAGE_SIZE], right: &mut [u8; IMAGE_SIZE]) {
+        let (left_rows, _) = left.as_chunks_mut::<IMAGE_WIDTH>();
+        let (right_rows, _) = right.as_chunks_mut::<IMAGE_WIDTH>();
+        for ((dst_left, dst_right), row) in left_rows
+            .iter_mut()
+            .zip(right_rows)
+            .zip(self.data.as_chunks::<STEREO_WIDTH>().0)
+        {
+            let (src_left, src_right) = row.split_at(IMAGE_WIDTH);
+            dst_left.copy_from_slice(src_left);
+            dst_right.copy_from_slice(src_right);
+        }
+    }
+}
 
 pub const DOWN_WIDTH: usize = 352;
 pub const DOWN_HEIGHT: usize = 288;
@@ -86,33 +134,7 @@ impl Default for DownImageMessage {
     }
 }
 
-/// 左目灰度话题（`sensor_id = 0`）。
-pub const CAMERA_LEFT_TOPIC: &str = "Firefly/CameraLeft";
-/// 右目灰度话题（`sensor_id = 1`）。
-pub const CAMERA_RIGHT_TOPIC: &str = "Firefly/CameraRight";
 pub const DEPTH_TOPIC: &str = "Firefly/Depth";
-
-image_message!(
-    /// Row-major stereo pixels with a sensor-clock timestamp and left (0) or right (1) ID.
-    GrayImageMessage,
-    GraySlot,
-    "FireflyGrayImageMessage",
-    u8,
-    IMAGE_SIZE
-);
-
-impl Default for GrayImageMessage {
-    #[allow(clippy::large_stack_arrays)]
-    fn default() -> Self {
-        Self {
-            timestamp: -1.0,
-            sensor_id: 0,
-            width: 0,
-            height: 0,
-            data: [0u8; IMAGE_SIZE],
-        }
-    }
-}
 
 image_message!(
     /// Axial depth in metres, in row-major left-camera pixel order.
@@ -141,21 +163,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gray_frame_notification_follows_complete_publication() {
+    fn stereo_publications_deliver_one_complete_row_major_image_and_notification() {
         use crate::{event::TopicListener, node::create_node, subscriber::Subscriber};
         let node = create_node().unwrap();
-        let topic = format!("Firefly/Test/GrayEvents/{}", std::process::id());
+        let topic = format!("Firefly/Test/StereoEvents/{}", std::process::id());
         let events = TopicListener::with_topic(&node, &topic).unwrap();
-        let subscriber = Subscriber::<GrayImageMessage>::with_topic(&node, &topic).unwrap();
-        let publisher = GrayImagePublisher::open(&node, &topic, None).unwrap();
-        assert!(publisher.publish_pixels(1., 0, []).is_err());
+        let subscriber = Subscriber::<StereoImageMessage>::with_topic(&node, &topic).unwrap();
+        let publisher = StereoImagePublisher::open(&node, &topic, None).unwrap();
         assert_eq!(events.drain().unwrap(), 0);
+        let left: Vec<_> = (0..IMAGE_SIZE)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let right: Vec<_> = (0..IMAGE_SIZE)
+            .map(|i| 255 - u8::try_from(i % 241).unwrap())
+            .collect();
         publisher
-            .publish_pixels(2., 0, std::iter::repeat_n(42, IMAGE_SIZE))
+            .publish_planes(
+                1.,
+                left.as_slice().try_into().unwrap(),
+                right.as_slice().try_into().unwrap(),
+            )
             .unwrap();
         assert_eq!(events.drain().unwrap(), 1);
-        let sample = subscriber.receive().unwrap().unwrap();
-        assert_eq!((sample.timestamp, sample.data[IMAGE_SIZE - 1]), (2., 42));
+        let pair = subscriber.receive().unwrap().unwrap();
+        let mut packed = Box::<StereoImageMessage>::default();
+        packed.data.copy_from_slice(&pair.data);
+        assert_eq!(pair.timestamp, 1.);
+        for (y, row) in packed.data.as_chunks::<STEREO_WIDTH>().0.iter().enumerate() {
+            let range = y * IMAGE_WIDTH..(y + 1) * IMAGE_WIDTH;
+            assert_eq!(&row[..IMAGE_WIDTH], &left[range.clone()]);
+            assert_eq!(&row[IMAGE_WIDTH..], &right[range]);
+        }
+        drop(pair);
+        assert!(subscriber.receive().unwrap().is_none());
+
+        publisher.publish_packed(2., &packed.data).unwrap();
+        assert_eq!(events.drain().unwrap(), 1);
+        let pair = subscriber.receive().unwrap().unwrap();
+        assert_eq!(pair.timestamp, 2.);
+        let mut copied_left = vec![0; IMAGE_SIZE];
+        let mut copied_right = vec![0; IMAGE_SIZE];
+        pair.copy_planes(
+            copied_left.as_mut_slice().try_into().unwrap(),
+            copied_right.as_mut_slice().try_into().unwrap(),
+        );
+        assert_eq!(copied_left, left);
+        assert_eq!(copied_right, right);
+        assert!(subscriber.receive().unwrap().is_none());
+        assert_eq!(std::mem::size_of::<StereoImageMessage>(), 153_608);
+        assert_eq!(std::mem::offset_of!(StereoImageMessage, data), 8);
+        assert_eq!(std::mem::size_of::<StereoSlot>(), 153_608);
+        assert_eq!(std::mem::offset_of!(StereoSlot, data), 8);
     }
 
     #[test]
@@ -190,16 +248,16 @@ mod tests {
     }
 
     #[test]
-    fn depth_rows_reach_the_subscriber_in_image_order() {
+    fn mapped_depth_reaches_the_subscriber_in_image_order() {
         use crate::{node::create_node, subscriber::Subscriber};
         let node = create_node().unwrap();
-        let topic = format!("Firefly/Test/DepthRows/{}", std::process::id());
+        let topic = format!("Firefly/Test/MappedDepth/{}", std::process::id());
         let subscriber = Subscriber::<DepthImageMessage>::with_topic(&node, &topic).unwrap();
         let publisher = DepthImagePublisher::open(&node, &topic, None).unwrap();
+        let pixels: Vec<_> = (0..IMAGE_SIZE).map(|index| index as f32).collect();
+        let source = pixels.as_slice().try_into().unwrap();
         publisher
-            .publish_rows(3., 0, |y| {
-                std::array::from_fn(|x| (y * IMAGE_WIDTH + x) as f32)
-            })
+            .publish_mapped(3., 0, source, |pixel| pixel + 1.)
             .unwrap();
         let sample = subscriber.receive().unwrap().unwrap();
         assert_eq!(
@@ -211,7 +269,13 @@ mod tests {
             ),
             (3., 0, IMAGE_WIDTH as u32, IMAGE_HEIGHT as u32)
         );
-        assert!(sample.data.iter().enumerate().all(|(i, v)| *v == i as f32));
+        assert!(
+            sample
+                .data
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v == i as f32 + 1.)
+        );
     }
 
     #[test]
@@ -224,14 +288,6 @@ mod tests {
             (352, 288, 3)
         );
         assert_eq!(message.data.len(), 101_376);
-    }
-
-    #[test]
-    fn gray_image_is_plain_old_data() {
-        let m = GrayImageMessage::default();
-        assert_eq!(std::mem::size_of::<GrayImageMessage>(), 76824);
-        assert!((m.timestamp + 1.0).abs() < 1e-9);
-        assert_eq!(m.data.len(), IMAGE_SIZE);
     }
 
     #[test]

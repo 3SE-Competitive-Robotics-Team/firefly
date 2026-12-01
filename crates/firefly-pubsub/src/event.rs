@@ -14,9 +14,6 @@ use crate::node::IpcNode;
 /// 事件 id：「该话题有新样本」（当前唯一事件类型）。
 pub const EVENT_ID_SENT_SAMPLE: usize = 0;
 
-/// 左右目图像都发布后，生产者用此事件唤醒一次订阅者。图像由各自的数据话题传输。
-pub const CAMERA_PAIR_TOPIC: &str = "Firefly/CameraPair";
-
 fn open_event(
     node: &IpcNode,
     topic: &str,

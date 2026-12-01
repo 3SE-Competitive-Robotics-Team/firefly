@@ -13,7 +13,7 @@ use firefly_calibration::image::image::ManagedImage;
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_imu_initialization::GravityEstimate;
 use firefly_pubsub::{
-    camera::{CAMERA_LEFT_TOPIC, CAMERA_RIGHT_TOPIC, GrayImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH},
+    camera::{CAMERA_STEREO_TOPIC, IMAGE_HEIGHT, IMAGE_WIDTH, STEREO_WIDTH, StereoImageMessage},
     node::IpcNode,
     node::create_node,
     subscriber::{Subscriber, SubscriberOptions},
@@ -47,99 +47,63 @@ impl Drop for StopOnDrop<'_> {
 }
 
 #[derive(Default)]
-struct Pairing {
-    left: BTreeMap<i64, Arc<ManagedImage<u16>>>,
-    right: BTreeMap<i64, Arc<ManagedImage<u16>>>,
+struct StereoQueue {
+    frames: BTreeMap<i64, Vec<ImageData>>,
     emitted: Option<i64>,
 }
 
-impl Pairing {
-    fn insert(&mut self, packet: &GrayImageMessage, camera: usize) -> Result<()> {
-        if packet.width as usize != IMAGE_WIDTH
-            || packet.height as usize != IMAGE_HEIGHT
-            || packet.sensor_id != camera as i32
-            || !packet.timestamp.is_finite()
-            || packet.timestamp < 0.0
-        {
-            return Err(error(
-                "Camera message does not match the calibrated stereo stream",
-            ));
+impl StereoQueue {
+    fn insert(&mut self, packet: &StereoImageMessage) -> Result<()> {
+        if !packet.timestamp.is_finite() || packet.timestamp < 0.0 {
+            return Err(error("Invalid stereo image timestamp"));
         }
         let stamp = (packet.timestamp * 1e9).round() as i64;
         if self.emitted.is_some_and(|last| stamp <= last) {
             return Ok(());
         }
-        let mut image = ManagedImage::new(IMAGE_WIDTH, IMAGE_HEIGHT);
-        for (destination, source) in image.data_mut().iter_mut().zip(packet.data.iter().copied()) {
-            *destination = u16::from(source) << 8;
+        let mut left = ManagedImage::new(IMAGE_WIDTH, IMAGE_HEIGHT);
+        let mut right = ManagedImage::new(IMAGE_WIDTH, IMAGE_HEIGHT);
+        let left_rows = left.data_mut().as_chunks_mut::<IMAGE_WIDTH>().0;
+        let right_rows = right.data_mut().as_chunks_mut::<IMAGE_WIDTH>().0;
+        for ((left, right), row) in left_rows
+            .iter_mut()
+            .zip(right_rows)
+            .zip(packet.data.as_chunks::<STEREO_WIDTH>().0)
+        {
+            let (left_pixels, right_pixels) = row.split_at(IMAGE_WIDTH);
+            for (destination, &source) in left.iter_mut().zip(left_pixels) {
+                *destination = u16::from(source) << 8;
+            }
+            for (destination, &source) in right.iter_mut().zip(right_pixels) {
+                *destination = u16::from(source) << 8;
+            }
         }
-        let queue = if camera == 0 {
-            &mut self.left
-        } else {
-            &mut self.right
-        };
-        queue.insert(stamp, Arc::new(image));
-        while queue.len() > 8 {
-            queue.pop_first();
+        let images = [left, right]
+            .into_iter()
+            .map(|image| ImageData {
+                img: Some(Arc::new(image)),
+                exposure: 0.,
+            })
+            .collect();
+        self.frames.insert(stamp, images);
+        while self.frames.len() > 8 {
+            self.frames.pop_first();
         }
         Ok(())
     }
 
     fn next(&mut self, watermark: i64) -> Option<(i64, Vec<ImageData>)> {
-        loop {
-            let (&left_time, _) = self.left.first_key_value()?;
-            let (&right_time, _) = self.right.first_key_value()?;
-            if (left_time - right_time).unsigned_abs() > 1_000_000 {
-                if left_time < right_time {
-                    self.left.pop_first();
-                } else {
-                    self.right.pop_first();
-                }
-                continue;
-            }
-            let time = left_time.max(right_time);
-            if self.emitted.is_some_and(|last| time <= last) {
-                self.left.pop_first();
-                self.right.pop_first();
-                continue;
-            }
-            if watermark < time {
-                return None;
-            }
-            let left = self.left.pop_first()?.1;
-            let right = self.right.pop_first()?.1;
-            self.emitted = Some(time);
-            return Some((
-                time,
-                vec![
-                    ImageData {
-                        img: Some(left),
-                        exposure: 0.,
-                    },
-                    ImageData {
-                        img: Some(right),
-                        exposure: 0.,
-                    },
-                ],
-            ));
+        let (&time, _) = self.frames.first_key_value()?;
+        if time > watermark {
+            return None;
         }
+        let frame = self.frames.pop_first()?;
+        self.emitted = Some(time);
+        Some(frame)
     }
 
     fn discard_before(&mut self, timestamp: i64) {
-        while self
-            .left
-            .first_key_value()
-            .is_some_and(|(&time, _)| time < timestamp)
-        {
-            self.left.pop_first();
-        }
-        while self
-            .right
-            .first_key_value()
-            .is_some_and(|(&time, _)| time < timestamp)
-        {
-            self.right.pop_first();
-        }
+        self.frames.retain(|&time, _| time >= timestamp);
     }
 }
 
@@ -158,8 +122,7 @@ pub fn run(
 struct LiveSession {
     model: SensorModel,
     node: IpcNode,
-    left: Subscriber<GrayImageMessage>,
-    right: Subscriber<GrayImageMessage>,
+    stereo: Subscriber<StereoImageMessage>,
     viz: VizPublisher,
     estimator: VioEstimatorBase,
     flow: OpticalFlowBase,
@@ -170,7 +133,7 @@ struct LiveSession {
     flow_tx: std::sync::mpsc::SyncSender<Option<Arc<OpticalFlowInput>>>,
     diagnostics_rx: mpsc::Receiver<VioFrameDiagnostics>,
     stats_directory: Option<PathBuf>,
-    pairing: Pairing,
+    stereo_queue: StereoQueue,
     imu_watermark: ImuWatermark,
     first_image: Arc<OnceLock<i64>>,
     startup: Startup,
@@ -200,12 +163,14 @@ impl LiveSession {
         let node = create_node()?;
         let image_options = SubscriberOptions {
             buffer_size: 2,
-            ..Default::default()
+            service_max_buffer_size: Some(2),
+            max_publishers: Some(2),
         };
-        let left =
-            Subscriber::<GrayImageMessage>::with_options(&node, CAMERA_LEFT_TOPIC, image_options)?;
-        let right =
-            Subscriber::<GrayImageMessage>::with_options(&node, CAMERA_RIGHT_TOPIC, image_options)?;
+        let stereo = Subscriber::<StereoImageMessage>::with_options(
+            &node,
+            CAMERA_STEREO_TOPIC,
+            image_options,
+        )?;
         let viz = VizPublisher::new(&node)?;
         let mut estimator = VioEstimatorFactory::create(
             &vio,
@@ -261,8 +226,7 @@ impl LiveSession {
                 gravity: model.gravity,
             },
             node,
-            left,
-            right,
+            stereo,
             viz,
             estimator,
             flow,
@@ -273,7 +237,7 @@ impl LiveSession {
             flow_tx,
             diagnostics_rx,
             stats_directory: options.stats_directory.clone(),
-            pairing: Pairing::default(),
+            stereo_queue: StereoQueue::default(),
             imu_watermark,
             first_image,
             startup: Startup::WaitingGravity,
@@ -332,25 +296,19 @@ impl LiveSession {
 
     fn receive_images(&mut self) -> Result<()> {
         for _ in 0..4 {
-            let Some(packet) = self.left.receive()? else {
+            let Some(packet) = self.stereo.receive()? else {
                 break;
             };
-            self.pairing.insert(&packet, 0)?;
-        }
-        for _ in 0..4 {
-            let Some(packet) = self.right.receive()? else {
-                break;
-            };
-            self.pairing.insert(&packet, 1)?;
+            self.stereo_queue.insert(&packet)?;
         }
         Ok(())
     }
 
     fn enqueue_stereo(&mut self) -> Result<()> {
         while let Some((t_ns, img_data)) = self.startup.gravity().and_then(|estimate| {
-            self.pairing
+            self.stereo_queue
                 .discard_before(i64::try_from(estimate.end_ns).ok()?);
-            self.pairing
+            self.stereo_queue
                 .next(i64::try_from(self.imu_watermark.load()?.as_nanosecond()).ok()?)
         }) {
             if let Startup::WaitingStereo(estimate) = self.startup {
@@ -570,27 +528,46 @@ mod config_tests {
     use firefly_basalt::utils::vio_config::VioConfig;
 
     #[test]
+    #[allow(clippy::large_stack_arrays)] // This test constructs one fixed-size IPC message.
     fn stereo_waits_for_imu_and_never_replays_consumed_frames() {
-        let mut pairing = Pairing::default();
-        let mut packet = GrayImageMessage {
-            width: IMAGE_WIDTH as _,
-            height: IMAGE_HEIGHT as _,
-            ..Default::default()
-        };
+        let mut queue = StereoQueue::default();
+        let mut packet = Box::new(StereoImageMessage {
+            timestamp: 0.,
+            data: [0; firefly_pubsub::camera::STEREO_SIZE],
+        });
+        for (y, row) in packet
+            .data
+            .as_chunks_mut::<STEREO_WIDTH>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (left, right) = row.split_at_mut(IMAGE_WIDTH);
+            left.fill(u8::try_from(y).unwrap());
+            right.fill(u8::MAX - u8::try_from(y).unwrap());
+        }
         for stamp in [1., 1., 0.9, 2.] {
             packet.timestamp = stamp;
-            for camera in 0..2 {
-                packet.sensor_id = camera as _;
-                pairing.insert(&packet, camera).unwrap();
-            }
-            if stamp == 1. && pairing.emitted.is_none() {
-                assert!(pairing.next(999_999_999).is_none());
-                assert_eq!(pairing.next(1_000_000_000).unwrap().0, 1_000_000_000);
+            queue.insert(&packet).unwrap();
+            if stamp == 1. && queue.emitted.is_none() {
+                assert!(queue.next(999_999_999).is_none());
+                let (time, images) = queue.next(1_000_000_000).unwrap();
+                assert_eq!(time, 1_000_000_000);
+                for (camera, image) in images.into_iter().enumerate() {
+                    let image = image.img.unwrap();
+                    for (y, row) in image.data().as_chunks::<IMAGE_WIDTH>().0.iter().enumerate() {
+                        let value = if camera == 0 { y } else { 255 - y };
+                        assert!(
+                            row.iter()
+                                .all(|&pixel| pixel == u16::try_from(value).unwrap() << 8)
+                        );
+                    }
+                }
             } else if stamp <= 1. {
-                assert!(pairing.next(i64::MAX).is_none());
-                assert!(pairing.left.is_empty() && pairing.right.is_empty());
+                assert!(queue.next(i64::MAX).is_none());
+                assert!(queue.frames.is_empty());
             } else {
-                assert_eq!(pairing.next(i64::MAX).unwrap().0, 2_000_000_000);
+                assert_eq!(queue.next(i64::MAX).unwrap().0, 2_000_000_000);
             }
         }
     }

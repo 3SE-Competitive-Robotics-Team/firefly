@@ -17,9 +17,9 @@ from rerun.encodings import ChannelDatatype
 from firefly_workspace.process import ManagedProcess, isolated_run
 from firefly_workspace.recording import recording_chunks, recording_files
 from firefly_ipc.messages import (
-    CAMERA_RIG_TOPIC, CameraRig, VIO_PREDICTION_TOPIC, VIO_PREDICTION_BUFFER_SIZE, VioPrediction,
+    CAMERA_RIG_TOPIC, CAMERA_STEREO_TOPIC, CameraRig, VIO_PREDICTION_TOPIC, VIO_PREDICTION_BUFFER_SIZE, VioPrediction,
     FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage,
-    SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS, DepthImageMessage, DownImageMessage, GrayImageMessage,
+    SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS, DepthImageMessage, DownImageMessage, StereoImageMessage,
     LandingTargetMessage, LogMessage, NavigationMessage, OdomMessage,
     ScalarMessage, TraceContext, VizMessage,
 )
@@ -232,11 +232,10 @@ def test_ipc_recording_retains_every_sample(rate, repeat):
         iox2.set_log_level(iox2.LogLevel.Error)
         process, path = recording()
         node = port = events = camera_port = navigation_port = None
-        cameras = []
         try:
             node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
             port = publisher(node, "Firefly/VizScalars", ScalarMessage, SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS)
-            cameras = [publisher(node, "Firefly/Camera" + side, GrayImageMessage) for side in ("Left", "Right")]
+            camera_port = publisher(node, CAMERA_STEREO_TOPIC, StereoImageMessage, 2, 2)
             events = publisher(node, "Firefly/Log", LogMessage, 256, 10)
             navigation_port = publisher(node, "Firefly/Navigation", NavigationMessage)
             event(events, 0, f"rate={rate} repeat={repeat} cpu_percent={psutil.cpu_percent(interval=.1)} "
@@ -255,10 +254,9 @@ def test_ipc_recording_retains_every_sample(rate, repeat):
                 navigation.rotation[:] = (0., 0., 0., 1.)
                 navigation_port.loan_uninit().write_payload(navigation).send()
                 if first % (rate // 10) == 0:
-                    for camera, camera_port in enumerate(cameras):
-                        frame = GrayImageMessage(timestamp=first / rate, sensor_id=camera, width=320, height=240)
-                        frame.data[:] = bytes((pixel + first + camera) % 256 for pixel in range(len(frame.data)))
-                        camera_port.loan_uninit().write_payload(frame).send()
+                    frame = StereoImageMessage(timestamp=first / rate)
+                    frame.data[:] = bytes((pixel + first) % 256 for pixel in range(len(frame.data)))
+                    camera_port.loan_uninit().write_payload(frame).send()
                 for index in range(first, first + 5):
                     name = names[index % 5]
                     # Each entity gets repeated timestamps, which must remain distinct rows.
@@ -270,7 +268,6 @@ def test_ipc_recording_retains_every_sample(rate, repeat):
             event(events, 1, f"samples={samples} cpu_percent={psutil.cpu_percent(interval=.1)}")
         finally:
             code = process.stop()
-            cameras.clear()
             node = port = events = camera_port = navigation_port = None
             assert code == 0, list(process.tail)
         actual, logs = read(path)
@@ -370,7 +367,7 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
     with isolated_run(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
-        images = [publisher(node, "Firefly/Camera" + side, GrayImageMessage) for side in ("Left", "Right")]
+        stereo = publisher(node, CAMERA_STEREO_TOPIC, StereoImageMessage, 2, 2)
         geometry = publisher(node, "Firefly/Viz", VizMessage, 256, 8)
         down = publisher(node,"Firefly/CameraDown",DownImageMessage)
         depth = publisher(node, "Firefly/Depth", DepthImageMessage)
@@ -388,10 +385,11 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
             observation.body_from_h_xyzw[:] = [0., 0., .6, .8]
             observation.h_pose_reprojection_px = .4
             target.loan_uninit().write_payload(observation).send()
-            for camera, port in enumerate(images):
-                msg = GrayImageMessage(timestamp=2., sensor_id=camera, width=320, height=240)
-                msg.data[:] = bytes([30 + camera]) * len(msg.data)
-                port.loan_uninit().write_payload(msg).send()
+            left_rows = [bytes([(y + 30) % 256]) * 320 for y in range(240)]
+            right_rows = [bytes([(y + 31) % 256]) * 320 for y in range(240)]
+            msg = StereoImageMessage(timestamp=2.)
+            msg.data[:] = b"".join(left + right for left, right in zip(left_rows, right_rows))
+            stereo.loan_uninit().write_payload(msg).send()
             time.sleep(.05)
             for camera in range(2):
                 msg = VizMessage(kind=10, timestamp=2., sequence=camera, scalar_count=3, point_count=2)
@@ -425,7 +423,8 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
             for camera, side in enumerate(("left", "right")):
                 if chunk.entity_path == f"/cameras/{side}/image":
                     assert batch.column("sim_time").cast("int64").to_pylist() == [2_000_000_000]
-                    assert bytes(batch.column("Image:buffer")[0].as_py()[0]) == bytes([30 + camera]) * (320 * 240)
+                    expected = b"".join((left_rows, right_rows)[camera])
+                    assert bytes(batch.column("Image:buffer")[0].as_py()[0]) == expected
                     found_images.add(side)
                 if chunk.entity_path == f"/cameras/{side}/points" and "track_id" in batch.schema.names:
                     assert batch.column("track_id").to_pylist() == [[42., 43.]]

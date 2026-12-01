@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use firefly_hal::pixel::FrameFormat;
 use firefly_pubsub::camera::FrameCadence;
 use firefly_pubsub::camera::{
-    CAMERA_DOWN_TOPIC, CAMERA_LEFT_TOPIC, CAMERA_RIGHT_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID,
-    DOWN_WIDTH, DownImagePublisher, GrayImagePublisher, IMAGE_HEIGHT, IMAGE_WIDTH,
+    CAMERA_DOWN_TOPIC, CAMERA_STEREO_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH,
+    DownImagePublisher, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH, StereoImagePublisher,
 };
 use firefly_pubsub::node::create_node;
 use iceoryx2_bb_posix::clock::{ClockType, Time};
@@ -243,7 +243,7 @@ fn validate(config: &Config) -> firefly_error::Result<()> {
     Ok(())
 }
 
-/// 采集主循环：左、右目各取一帧发布（下视由独立线程采集），直到收到 `SIGINT`/`SIGTERM`。
+/// 采集主循环。左右目共用一次发布，下视由独立线程采集。
 pub fn run(config_path: &Path) -> Result<()> {
     let config: Config =
         firefly_config::startup(config_path, firefly_observability::init, validate)?;
@@ -261,8 +261,7 @@ pub fn run(config_path: &Path) -> Result<()> {
     let node = create_node()?;
     let log_ipc = firefly_observability::init_ipc(&node, "camera");
     let down = config.down.as_ref().map(start_down).transpose()?;
-    let left_pub = GrayImagePublisher::open(&node, CAMERA_LEFT_TOPIC, None)?;
-    let right_pub = GrayImagePublisher::open(&node, CAMERA_RIGHT_TOPIC, None)?;
+    let stereo = StereoImagePublisher::open(&node, CAMERA_STEREO_TOPIC, Some(2))?;
     log::info!(
         "相机源：左目 {} / 右目 {}（{width}×{height}）",
         config.left.device,
@@ -274,7 +273,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             .with_operation("open camera")
             .with_context("device", &config.left.device)
     })?;
-    configure(&left_dev, config.left.format, width, height)?;
+    let left_stride = configure(&left_dev, config.left.format, width, height)?;
     let mut left_stream =
         MmapStream::with_buffers(&left_dev, Type::VideoCapture, config.left.buffers)?;
 
@@ -283,33 +282,27 @@ pub fn run(config_path: &Path) -> Result<()> {
             .with_operation("open camera")
             .with_context("device", &config.right.device)
     })?;
-    configure(&right_dev, config.right.format, width, height)?;
+    let right_stride = configure(&right_dev, config.right.format, width, height)?;
     let mut right_stream =
         MmapStream::with_buffers(&right_dev, Type::VideoCapture, config.right.buffers)?;
 
     left_stream.set_timeout(std::time::Duration::from_millis(100));
     right_stream.set_timeout(std::time::Duration::from_millis(100));
+    let mut left_gray = Vec::new();
+    let mut right_gray = Vec::new();
 
     while RUNNING.load(Ordering::Relaxed) {
         let stamp = monotonic_seconds()?;
-        pump_gray(
-            &mut left_stream,
-            &left_pub,
-            &config.left,
-            width,
-            height,
-            0,
-            stamp,
-        )?;
-        pump_gray(
+        let left = read_gray(&mut left_stream, &config.left, left_stride, &mut left_gray)?;
+        let right = read_gray(
             &mut right_stream,
-            &right_pub,
             &config.right,
-            width,
-            height,
-            1,
-            stamp,
+            right_stride,
+            &mut right_gray,
         )?;
+        if let (Some(left), Some(right)) = (left, right) {
+            stereo.publish_planes(stamp, left, right)?;
+        }
         firefly_observability::pump_log_ipc(&log_ipc);
     }
     if let Some(down) = down {
@@ -323,7 +316,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 }
 
 /// 按目标格式协商设备像素格式；驱动必须原样接受，否则说明内核不支持该组合。
-fn configure(device: &Device, format: FrameFormat, width: usize, height: usize) -> Result<()> {
+fn configure(device: &Device, format: FrameFormat, width: usize, height: usize) -> Result<usize> {
     let requested = Format::new(width as u32, height as u32, fourcc(format));
     let actual = device.set_format(&requested)?;
     if actual.width != requested.width
@@ -338,7 +331,7 @@ fn configure(device: &Device, format: FrameFormat, width: usize, height: usize) 
             ),
         ));
     }
-    Ok(())
+    Ok((actual.stride as usize).max(width * format.bytes_per_pixel()))
 }
 
 fn fourcc(format: FrameFormat) -> FourCC {
@@ -349,17 +342,14 @@ fn fourcc(format: FrameFormat) -> FourCC {
     }
 }
 
-/// 取一帧灰度并发布；帧长不足协商格式时丢帧并告警。
-fn pump_gray(
-    stream: &mut MmapStream<'_>,
-    publisher: &GrayImagePublisher,
+/// 返回本次采集的灰度平面。YUYV 的亮度写入可复用的缓冲。
+fn read_gray<'a>(
+    stream: &'a mut MmapStream<'_>,
     source: &Source,
-    width: usize,
-    height: usize,
-    sensor_id: i32,
-    stamp: f64,
-) -> Result<()> {
-    let (bytes, _meta) = match stream.next() {
+    row_stride: usize,
+    gray: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8; IMAGE_SIZE]>> {
+    let (bytes, meta) = match stream.next() {
         Ok(frame) => frame,
         Err(error)
             if matches!(
@@ -367,28 +357,30 @@ fn pump_gray(
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             ) =>
         {
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(error.into()),
     };
-    let expected = width * height * source.format.bytes_per_pixel();
-    if bytes.len() < expected {
+    let pixel_stride = source.format.bytes_per_pixel();
+    let row_bytes = IMAGE_WIDTH * pixel_stride;
+    let expected = (IMAGE_HEIGHT - 1) * row_stride + row_bytes;
+    let available = bytes.len().min(meta.bytesused as usize);
+    if available < expected {
         log::warn!(
-            "{} 帧长 {} < 期望 {expected}（{}×{} {:?}），丢帧",
+            "{} 帧长 {available} < 期望 {expected}（{IMAGE_WIDTH}×{IMAGE_HEIGHT} {:?}），丢帧",
             source.device,
-            bytes.len(),
-            width,
-            height,
             source.format
         );
-        return Ok(());
+        return Ok(None);
     }
-    let gray = bytes[..expected]
-        .iter()
-        .step_by(source.format.bytes_per_pixel())
-        .copied();
-    publisher.publish_pixels(stamp, sensor_id, gray)?;
-    Ok(())
+    if row_stride == IMAGE_WIDTH && pixel_stride == 1 {
+        return Ok(bytes.first_chunk());
+    }
+    gray.clear();
+    for row in bytes[..expected].chunks(row_stride) {
+        gray.extend(row[..row_bytes].iter().step_by(pixel_stride).copied());
+    }
+    Ok(gray.first_chunk())
 }
 
 /// `CLOCK_MONOTONIC` 秒：板载各进程共用的时间基准。

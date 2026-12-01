@@ -12,9 +12,9 @@ use firefly_error::{Error, ErrorKind, Result};
 use firefly_pubsub::{
     attitude::{ATTITUDE_TOPIC, AttitudeMessage},
     camera::{
-        CAMERA_DOWN_TOPIC, CAMERA_LEFT_TOPIC, CAMERA_RIG_TOPIC, CAMERA_RIGHT_TOPIC, CameraRig,
-        DEPTH_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DepthImageMessage, DownImageMessage,
-        GrayImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH,
+        CAMERA_DOWN_TOPIC, CAMERA_RIG_TOPIC, CAMERA_STEREO_TOPIC, CameraRig, DEPTH_TOPIC,
+        DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DepthImageMessage, DownImageMessage, IMAGE_HEIGHT,
+        IMAGE_SIZE, IMAGE_WIDTH, STEREO_WIDTH, StereoImageMessage,
     },
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
     landing::{LANDING_TARGET_TOPIC, LandingTargetMessage},
@@ -64,9 +64,27 @@ enum Event {
         resolution: [u32; 2],
         pixels: Vec<u8>,
     },
+    Stereo {
+        timestamp: f64,
+        eyes: [Vec<u8>; 2],
+    },
 }
 
 impl Event {
+    fn stereo(sample: &StereoImageMessage) -> Self {
+        let mut left = Vec::with_capacity(IMAGE_SIZE);
+        let mut right = Vec::with_capacity(IMAGE_SIZE);
+        for row in sample.data.as_chunks::<STEREO_WIDTH>().0 {
+            let (left_row, right_row) = row.split_at(IMAGE_WIDTH);
+            left.extend_from_slice(left_row);
+            right.extend_from_slice(right_row);
+        }
+        Self::Stereo {
+            timestamp: sample.timestamp,
+            eyes: [left, right],
+        }
+    }
+
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + match self {
@@ -75,6 +93,7 @@ impl Event {
                 Self::Log(_) => size_of::<LogMessage>(),
                 Self::Rig(_) => size_of::<CameraRig>(),
                 Self::Image { pixels, .. } | Self::Depth { pixels, .. } => pixels.capacity(),
+                Self::Stereo { eyes, .. } => eyes.iter().map(Vec::capacity).sum(),
                 Self::Navigation(_) => size_of::<NavigationMessage>(),
                 _ => 0,
             }
@@ -173,6 +192,13 @@ impl Event {
                 resolution,
                 pixels,
             } => archive.image(camera, timestamp, &rr::Image::from_l8(pixels, resolution)),
+            Self::Stereo { timestamp, eyes } => {
+                for (camera, pixels) in eyes.into_iter().enumerate() {
+                    let resolution = [IMAGE_WIDTH as u32, IMAGE_HEIGHT as u32];
+                    archive.image(camera, timestamp, &rr::Image::from_l8(pixels, resolution))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -269,14 +295,20 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
     let navigation = Subscriber::<NavigationMessage>::with_topic(&node, NAVIGATION_TOPIC)?;
     let landing = Subscriber::<LandingTargetMessage>::with_topic(&node, LANDING_TARGET_TOPIC)?;
     let attitude = Subscriber::<AttitudeMessage>::with_topic(&node, ATTITUDE_TOPIC)?;
-    let cameras = if options.images {
-        vec![
-            Subscriber::<GrayImageMessage>::with_topic(&node, CAMERA_LEFT_TOPIC)?,
-            Subscriber::<GrayImageMessage>::with_topic(&node, CAMERA_RIGHT_TOPIC)?,
-        ]
-    } else {
-        Vec::new()
-    };
+    let stereo = options
+        .images
+        .then(|| {
+            Subscriber::<StereoImageMessage>::with_options(
+                &node,
+                CAMERA_STEREO_TOPIC,
+                SubscriberOptions {
+                    buffer_size: 1,
+                    service_max_buffer_size: Some(2),
+                    max_publishers: Some(2),
+                },
+            )
+        })
+        .transpose()?;
     let down = if options.images {
         Some(Subscriber::<DownImageMessage>::with_topic(
             &node,
@@ -406,18 +438,10 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
         if let Some(sample) = landing.receive()? {
             sender.send(Event::Landing(*sample))?;
         }
-        for subscriber in &cameras {
-            if let Some(sample) = subscriber.receive()? {
-                if sample.width as usize != IMAGE_WIDTH || sample.height as usize != IMAGE_HEIGHT {
-                    return Err(invalid("camera dimensions"));
-                }
-                sender.send(Event::Image {
-                    camera: usize::try_from(sample.sensor_id).map_err(|_| invalid("camera id"))?,
-                    timestamp: sample.timestamp,
-                    resolution: [sample.width, sample.height],
-                    pixels: sample.data.to_vec(),
-                })?;
-            }
+        if let Some(subscriber) = &stereo
+            && let Some(sample) = subscriber.receive()?
+        {
+            sender.send(Event::stereo(&sample))?;
         }
         if let Some(subscriber) = &down
             && let Some(sample) = subscriber.receive()?
@@ -565,6 +589,49 @@ mod tests {
             pixels,
         };
         assert_eq!(event.bytes(), expected);
+    }
+
+    #[test]
+    #[allow(clippy::large_stack_arrays)] // This test constructs one fixed-size IPC message.
+    fn stereo_queue_charges_both_eyes_and_preserves_their_rows() {
+        let mut sample = Box::new(StereoImageMessage {
+            timestamp: 1.25,
+            data: [0; firefly_pubsub::camera::STEREO_SIZE],
+        });
+        for (y, row) in sample
+            .data
+            .as_chunks_mut::<STEREO_WIDTH>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (left, right) = row.split_at_mut(IMAGE_WIDTH);
+            let value = u8::try_from(y).unwrap();
+            left.fill(value);
+            right.fill(u8::MAX - value);
+        }
+        let event = Event::stereo(&sample);
+        assert_eq!(event.bytes(), size_of::<Event>() + 2 * IMAGE_SIZE);
+        let Event::Stereo {
+            timestamp,
+            eyes: [left, right],
+        } = event
+        else {
+            panic!("expected a paired queue event");
+        };
+        assert_eq!(timestamp, 1.25);
+        assert_eq!(left.len(), IMAGE_SIZE);
+        assert_eq!(right.len(), IMAGE_SIZE);
+        for ((left, right), y) in left
+            .as_chunks::<IMAGE_WIDTH>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<IMAGE_WIDTH>().0)
+            .zip(0..u8::try_from(IMAGE_HEIGHT).unwrap())
+        {
+            assert!(left.iter().all(|&pixel| pixel == y));
+            assert!(right.iter().all(|&pixel| pixel == u8::MAX - y));
+        }
     }
 
     #[test]

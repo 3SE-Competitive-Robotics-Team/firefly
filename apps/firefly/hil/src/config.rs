@@ -46,7 +46,7 @@ pub struct Link {
     pub write_buffer: usize,
     #[serde(default = "default_imu_batch")]
     pub imu_batch: usize,
-    /// 待发图像预算（至少两张）；队列按整对双目或单张下视图像入队。
+    /// 按单眼图像计的待发预算。每两个预算单位提供一个整对双目或单张下视队列槽。
     #[serde(default = "default_image_queue")]
     pub image_queue: usize,
     /// 双目节流周期（秒）；下视使用独立的 `down_rate_hz`。
@@ -149,7 +149,7 @@ impl Config {
         if self.link.image_queue < 2 {
             return Err(firefly_error::Error::new(
                 firefly_error::ErrorKind::InvalidArgument,
-                "image_queue must hold at least two stereo images",
+                "image_queue must reserve two eye images for one stereo pair",
             ));
         }
         Ok(())

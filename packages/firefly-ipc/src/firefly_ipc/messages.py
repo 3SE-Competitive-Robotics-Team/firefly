@@ -29,6 +29,7 @@ AIRFRAME_SERVICE_MAX = 4
 CONTROL_SERVICE_MAX = 32
 
 CAMERA_RIG_TOPIC = "Firefly/CameraRig"
+CAMERA_STEREO_TOPIC = "Firefly/CameraStereo"
 VIO_PREDICTION_TOPIC = "Firefly/VioPrediction"
 VIO_PREDICTION_BUFFER_SIZE = 16
 
@@ -99,6 +100,8 @@ class FcStatusMessage(ctypes.Structure):
 IMAGE_WIDTH = 320
 IMAGE_HEIGHT = 240
 IMAGE_SIZE = IMAGE_WIDTH * IMAGE_HEIGHT
+STEREO_WIDTH = 2 * IMAGE_WIDTH
+STEREO_SIZE = STEREO_WIDTH * IMAGE_HEIGHT
 DOWN_WIDTH = 352
 DOWN_HEIGHT = 288
 DOWN_SIZE = DOWN_WIDTH * DOWN_HEIGHT
@@ -143,20 +146,17 @@ class ImuMessage(ctypes.Structure):
         return "FireflyImuMessage"
 
 
-class GrayImageMessage(ctypes.Structure):
-    """灰度图：与 Rust `GrayImageMessage`（`FireflyGrayImageMessage`）一致。"""
+class StereoImageMessage(ctypes.Structure):
+    """640×240 row-major grayscale image with the left eye first in each row."""
 
     _fields_ = [
         ("timestamp", ctypes.c_double),
-        ("sensor_id", ctypes.c_int32),
-        ("width", ctypes.c_uint32),
-        ("height", ctypes.c_uint32),
-        ("data", ctypes.c_uint8 * IMAGE_SIZE),
+        ("data", ctypes.c_uint8 * STEREO_SIZE),
     ]
 
     @staticmethod
     def type_name() -> str:
-        return "FireflyGrayImageMessage"
+        return "FireflyStereoImageMessage"
 
 
 class ActivityMessage(ctypes.Structure):
@@ -460,7 +460,8 @@ def _self_check() -> None:
     """布局自检：与 Rust 侧测试一致（改布局时同步更新两侧断言）。"""
     assert ctypes.sizeof(TraceContext) == 56, ctypes.sizeof(TraceContext)
     assert ctypes.sizeof(ImuMessage) == 56
-    assert ctypes.sizeof(GrayImageMessage) == 76824
+    assert ctypes.sizeof(StereoImageMessage) == 153608
+    assert StereoImageMessage.data.offset == 8
     assert ctypes.sizeof(DepthImageMessage) == 307224
     assert ctypes.sizeof(ReferenceMessage) == 168
     assert ctypes.sizeof(OdomMessage) == 96

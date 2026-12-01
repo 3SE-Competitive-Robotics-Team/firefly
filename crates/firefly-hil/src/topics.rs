@@ -3,8 +3,8 @@ use firefly_pubsub::{
     activity::ActivityMessage,
     attitude::{AttitudeMessage, FC_ATTITUDE_BUFFER_SIZE, FC_ATTITUDE_TOPIC, FcAttitudeMessage},
     camera::{
-        DEPTH_TOPIC, DepthImageMessage, DownImageMessage, DownImagePublisher, GrayImageMessage,
-        GrayImagePublisher,
+        CAMERA_STEREO_TOPIC, DEPTH_TOPIC, DepthImageMessage, DownImageMessage, DownImagePublisher,
+        StereoImageMessage, StereoImagePublisher,
     },
     command::CommandMessage,
     event::TopicNotifier,
@@ -182,8 +182,7 @@ pub struct SensorSubscribers {
     pub requests: RequestsSubscribers,
     pub imu: Subscriber<ImuMessage>,
     pub fc_attitude: Subscriber<FcAttitudeMessage>,
-    pub left: Subscriber<GrayImageMessage>,
-    pub right: Subscriber<GrayImageMessage>,
+    pub stereo: Subscriber<StereoImageMessage>,
     pub down: Subscriber<DownImageMessage>,
 }
 impl SensorSubscribers {
@@ -213,15 +212,9 @@ impl SensorSubscribers {
                 },
             )
             .map_err(io::Error::other)?,
-            left: Subscriber::with_options(
+            stereo: Subscriber::with_options(
                 node,
-                &topic(prefix, firefly_pubsub::camera::CAMERA_LEFT_TOPIC),
-                options(2, 2),
-            )
-            .map_err(io::Error::other)?,
-            right: Subscriber::with_options(
-                node,
-                &topic(prefix, firefly_pubsub::camera::CAMERA_RIGHT_TOPIC),
+                &topic(prefix, CAMERA_STEREO_TOPIC),
                 options(2, 2),
             )
             .map_err(io::Error::other)?,
@@ -240,8 +233,7 @@ pub struct SensorPublishers {
     pub imu: Publisher<ImuMessage>,
     pub imu_notify: TopicNotifier,
     pub fc_attitude: Publisher<FcAttitudeMessage>,
-    pub left: GrayImagePublisher,
-    pub right: GrayImagePublisher,
+    pub stereo: StereoImagePublisher,
     pub down: DownImagePublisher,
 }
 impl SensorPublishers {
@@ -268,18 +260,8 @@ impl SensorPublishers {
                 Some(1),
             )
             .map_err(io::Error::other)?,
-            left: GrayImagePublisher::open(
-                node,
-                &topic(prefix, firefly_pubsub::camera::CAMERA_LEFT_TOPIC),
-                Some(2),
-            )
-            .map_err(io::Error::other)?,
-            right: GrayImagePublisher::open(
-                node,
-                &topic(prefix, firefly_pubsub::camera::CAMERA_RIGHT_TOPIC),
-                Some(2),
-            )
-            .map_err(io::Error::other)?,
+            stereo: StereoImagePublisher::open(node, &topic(prefix, CAMERA_STEREO_TOPIC), Some(2))
+                .map_err(io::Error::other)?,
             down: DownImagePublisher::open(
                 node,
                 &topic(prefix, firefly_pubsub::camera::CAMERA_DOWN_TOPIC),

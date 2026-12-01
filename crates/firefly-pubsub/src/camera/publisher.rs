@@ -1,4 +1,7 @@
-use super::{DOWN_HEIGHT, DOWN_WIDTH, DepthSlot, DownSlot, GraySlot, IMAGE_HEIGHT, IMAGE_WIDTH};
+use super::{
+    DOWN_HEIGHT, DOWN_WIDTH, DepthSlot, DownSlot, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH,
+    STEREO_SIZE, STEREO_WIDTH, StereoSlot,
+};
 use crate::{node::IpcNode, publish::Publisher, trace::TraceContext};
 use firefly_error::{Error, ErrorKind, Result};
 use std::mem::MaybeUninit;
@@ -62,14 +65,6 @@ macro_rules! image_publisher {
     };
 }
 image_publisher!(
-    GrayImagePublisher,
-    GraySlot,
-    u8,
-    IMAGE_WIDTH,
-    IMAGE_HEIGHT,
-    true
-);
-image_publisher!(
     DownImagePublisher,
     DownSlot,
     u8,
@@ -87,26 +82,84 @@ image_publisher!(
 );
 
 impl DepthImagePublisher {
-    /// Fill a shared camera-sized depth image with one complete row per call.
+    /// Transform a complete depth image directly into its shared-memory loan.
     /// # Errors
     /// Propagates IPC loan and publication failures.
-    pub fn publish_rows(
+    pub fn publish_mapped(
         &self,
         timestamp: f64,
         sensor_id: i32,
-        mut row: impl FnMut(usize) -> [f32; IMAGE_WIDTH],
+        source: &[f32; IMAGE_SIZE],
+        transform: impl Fn(f32) -> f32,
     ) -> Result<TraceContext> {
         self.0.try_publish_with(|sample| {
             sample.timestamp = timestamp;
             sample.sensor_id = sensor_id;
-            for (y, dst) in sample
-                .data
-                .as_chunks_mut::<IMAGE_WIDTH>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                dst.write_copy_of_slice(&row(y));
+            for (dst, &pixel) in sample.data.iter_mut().zip(source) {
+                dst.write(transform(pixel));
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Default for StereoSlot {
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "fixed IPC layout with uninitialized pixel storage"
+    )]
+    fn default() -> Self {
+        Self {
+            timestamp: 0.,
+            data: [MaybeUninit::uninit(); STEREO_SIZE],
+        }
+    }
+}
+
+/// Publishes a complete stereo pair in a single loan and then signals the topic.
+pub struct StereoImagePublisher(Publisher<StereoSlot>);
+
+impl StereoImagePublisher {
+    /// # Errors
+    /// Returns IPC service or publisher creation errors.
+    pub fn open(node: &IpcNode, topic: &str, buffer: Option<usize>) -> Result<Self> {
+        let publisher = Publisher::with_topic_buffer_publishers(node, topic, buffer, Some(2))?;
+        Ok(Self(publisher.notify_on_send(node, topic)?))
+    }
+
+    /// Publish an already packed 640 × 240 image.
+    /// # Errors
+    /// Propagates IPC loan and publication failures.
+    pub fn publish_packed(
+        &self,
+        timestamp: f64,
+        pixels: &[u8; STEREO_SIZE],
+    ) -> Result<TraceContext> {
+        self.0.try_publish_with(|sample| {
+            sample.timestamp = timestamp;
+            sample.data.write_copy_of_slice(pixels);
+            Ok(())
+        })
+    }
+
+    /// Pack the left and right 320 × 240 planes directly into the shared-memory loan.
+    /// # Errors
+    /// Propagates IPC loan and publication failures.
+    pub fn publish_planes(
+        &self,
+        timestamp: f64,
+        left: &[u8; IMAGE_SIZE],
+        right: &[u8; IMAGE_SIZE],
+    ) -> Result<TraceContext> {
+        self.0.try_publish_with(|sample| {
+            sample.timestamp = timestamp;
+            let (left_rows, _) = left.as_chunks::<IMAGE_WIDTH>();
+            let (right_rows, _) = right.as_chunks::<IMAGE_WIDTH>();
+            let (output, _) = sample.data.as_chunks_mut::<STEREO_WIDTH>();
+            for ((left, right), row) in left_rows.iter().zip(right_rows).zip(output) {
+                let (dst_left, dst_right) = row.split_at_mut(IMAGE_WIDTH);
+                dst_left.write_copy_of_slice(left);
+                dst_right.write_copy_of_slice(right);
             }
             Ok(())
         })

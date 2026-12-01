@@ -1,7 +1,9 @@
 use firefly_hil::{
-    FrameReader, FrameWriter, Message,
+    FrameReader, FrameWriter, Header, Message,
     ingress::SensorIngress,
-    protocol::{IMAGE_CHUNK_DATA_MAX, ImageChunk, ImageChunkHeader, Kind, Link},
+    protocol::{
+        IMAGE_CHUNK_DATA_MAX, ImageChunk, ImageChunkHeader, Kind, Link, STEREO_CHUNK_SENSOR,
+    },
     topics::{
         RequestsPublishers, RequestsSubscribers, SensorPublishers, SensorSubscribers,
         TelemetryPublishers, TelemetrySubscribers,
@@ -10,7 +12,10 @@ use firefly_hil::{
 use firefly_pubsub::{
     activity::{ActivityMessage, LANDING},
     attitude::{AttitudeMessage, FC_ATTITUDE_BUFFER_SIZE, FcAttitudeMessage},
-    camera::{DOWN_SIZE, DownImageMessage},
+    camera::{
+        DOWN_SIZE, DownImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH, STEREO_SIZE, STEREO_WIDTH,
+        StereoImageMessage,
+    },
     command::CommandMessage,
     event::TopicListener,
     goal::GoalMessage,
@@ -55,8 +60,12 @@ fn mission_frames_preserve_request_identity_and_bound_the_payload() {
 }
 
 fn ingest(ingress: &mut SensorIngress, messages: &[Message]) -> usize {
+    ingest_session(ingress, 73, messages)
+}
+
+fn ingest_session(ingress: &mut SensorIngress, session: u64, messages: &[Message]) -> usize {
     let mut writer = FrameWriter::new(Vec::new());
-    writer.set_session(73);
+    writer.set_session(session);
     for message in messages {
         writer.write_message(message).unwrap();
     }
@@ -64,7 +73,7 @@ fn ingest(ingress: &mut SensorIngress, messages: &[Message]) -> usize {
     let mut reader = FrameReader::new(bytes.as_slice());
     let mut imu = 0;
     while let Ok((header, body)) = reader.read_raw() {
-        imu += ingress.accept_raw(header.kind, body).unwrap();
+        imu += ingress.accept_raw(header, &body).unwrap();
     }
     imu
 }
@@ -122,16 +131,21 @@ fn downlink_requests_use_the_same_native_ipc_contract() {
         mask: 4,
         lease_ms: 2000,
     });
+    let header = |kind| Header {
+        kind,
+        session: 73,
+        seq: 0,
+        capture_time: 3.,
+        fragment_index: 0,
+        fragment_count: 1,
+        payload_len: 0,
+    };
     assert!(
         ingress
-            .accept_raw(invalid.kind(), invalid.encode())
+            .accept_raw(header(invalid.kind()), &invalid.encode())
             .is_err()
     );
-    assert!(
-        ingress
-            .accept_raw(firefly_hil::Kind::Sticks, vec![])
-            .is_err()
-    );
+    assert!(ingress.accept_raw(header(Kind::Sticks), &[]).is_err());
 }
 
 #[test]
@@ -188,9 +202,9 @@ fn native_and_hil_request_ports_can_each_create_the_service_first() {
 fn image_ports_allow_native_consumers_to_start_before_the_bridge() {
     let node = create_node().unwrap();
     let prefix = prefix("startup");
-    let _left = Subscriber::<firefly_pubsub::camera::GrayImageMessage>::with_topic_and_buffer(
+    let _stereo = Subscriber::<StereoImageMessage>::with_topic_and_buffer(
         &node,
-        &format!("{prefix}/CameraLeft"),
+        &format!("{prefix}/CameraStereo"),
         2,
     )
     .unwrap();
@@ -261,6 +275,99 @@ fn cif_chunks_preserve_pixels_and_interleaved_imu_wakes_consumers() {
     );
     assert_eq!(frame.data.as_slice(), pixels);
     assert!(down.receive().unwrap().is_none());
+}
+
+#[test]
+fn stereo_chunks_preserve_both_eyes_and_wake_once_after_the_complete_pair() {
+    let node = create_node().unwrap();
+    let prefix = prefix("stereo");
+    let stereo_topic = format!("{prefix}/CameraStereo");
+    let stereo =
+        Subscriber::<StereoImageMessage>::with_topic_and_buffer(&node, &stereo_topic, 2).unwrap();
+    let notifier = TopicListener::with_topic(&node, &stereo_topic).unwrap();
+    let checksums = Subscriber::<ScalarMessage>::with_options(
+        &node,
+        &format!("{prefix}/VizScalars"),
+        SubscriberOptions {
+            buffer_size: viz::SCALAR_BUFFER_SIZE,
+            service_max_buffer_size: Some(viz::SCALAR_BUFFER_SIZE),
+            max_publishers: Some(viz::VIZ_MAX_PUBLISHERS),
+        },
+    )
+    .unwrap();
+    let mut ingress = SensorIngress::open(&node, &prefix).unwrap();
+    let pixels: Vec<u8> = (0..STEREO_SIZE)
+        .map(|i| {
+            if i % STEREO_WIDTH < IMAGE_WIDTH {
+                (i / STEREO_WIDTH % 127) as u8
+            } else {
+                128 + (i / STEREO_WIDTH % 127) as u8
+            }
+        })
+        .collect();
+    let stereo_chunks = |id: u32| {
+        pixels
+            .chunks(IMAGE_CHUNK_DATA_MAX)
+            .enumerate()
+            .map(|(index, data)| {
+                Message::ImageChunk(ImageChunk {
+                    header: ImageChunkHeader {
+                        timestamp: 8.5,
+                        sensor_id: STEREO_CHUNK_SENSOR,
+                        image_id: id,
+                        chunk_index: index as u16,
+                        chunk_count: pixels.len().div_ceil(IMAGE_CHUNK_DATA_MAX) as u16,
+                    },
+                    data: data.to_vec(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let chunks = stereo_chunks(11);
+    ingest(&mut ingress, &chunks[..2]);
+    assert!(stereo.receive().unwrap().is_none());
+    assert_eq!(notifier.drain().unwrap(), 0);
+    // Losing a middle chunk discards the entire image, even if the missing chunk arrives later.
+    ingest(&mut ingress, &chunks[3..]);
+    ingest(&mut ingress, &chunks[2..3]);
+    assert!(stereo.receive().unwrap().is_none());
+    // Chunks with the same image ID in a different session cannot complete an old pair.
+    ingest(&mut ingress, &chunks[..2]);
+    ingest_session(&mut ingress, 74, &chunks[2..]);
+    assert!(stereo.receive().unwrap().is_none());
+    ingest(&mut ingress, &chunks[2..]);
+    assert!(stereo.receive().unwrap().is_none());
+    assert_eq!(notifier.drain().unwrap(), 0);
+    let next = stereo_chunks(12);
+    ingest_session(&mut ingress, 74, &next[..2]);
+    ingest_session(
+        &mut ingress,
+        74,
+        &[Message::Imu(vec![ImuMessage {
+            timestamp: 8.51,
+            ..Default::default()
+        }])],
+    );
+    ingest_session(&mut ingress, 74, &next[2..]);
+    let frame = stereo.receive().unwrap().expect("complete stereo pair");
+    assert_eq!(frame.timestamp, 8.5);
+    assert_eq!(frame.data.as_slice(), pixels);
+    assert_eq!(frame.data.len(), STEREO_WIDTH * IMAGE_HEIGHT);
+    assert_eq!(notifier.drain().unwrap(), 1);
+    assert!(stereo.receive().unwrap().is_none());
+    for (entity, offset) in [("hil/camera/left", 0), ("hil/camera/right", 128)] {
+        let sum: usize = (0..IMAGE_HEIGHT)
+            .map(|y| (y % 127 + offset) * IMAGE_WIDTH)
+            .sum();
+        let scalar = checksums.receive().unwrap().expect("per-eye checksum");
+        assert_eq!(
+            &scalar.entity[..scalar.entity_len as usize],
+            entity.as_bytes()
+        );
+        assert_eq!(scalar.scalar_count, 4);
+        assert_eq!(scalar.scalars, [8.5, sum as f64, 320., 240.]);
+    }
+    assert!(checksums.receive().unwrap().is_none());
 }
 
 #[test]

@@ -16,20 +16,19 @@ pub use backend::Model;
 
 /// A stereo depth network loaded from its packaged model.
 ///
-/// Implementations own the device session and accept one left/right grey pair per call. The
+/// Implementations own the device session and accept one packed stereo frame per call. The
 /// `impl FnOnce` parameter keeps the trait statically dispatched, so each build has one backend.
 pub trait DepthModel: Sized {
     /// Load the packaged model for this backend.
     fn open() -> Result<Self>;
 
-    /// Run one pair of `IMAGE_SIZE` grey planes and pass the metric depth map to `consume`.
+    /// Fill the bound 640 × 240 UINT8 input, then pass the metric depth map to `consume`.
     ///
     /// The map holds `IMAGE_HEIGHT * IMAGE_WIDTH` left-camera axial metres in row-major order.
     /// `consume` runs while the backend buffer is live, so it cannot outlive the call.
     fn run<T>(
         &mut self,
-        left: &[u8],
-        right: &[u8],
+        write_input: impl FnOnce(&mut [u8]),
         consume: impl FnOnce(&[f32]) -> Result<T>,
     ) -> Result<T>;
 }

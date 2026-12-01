@@ -7,11 +7,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use firefly_hil::frame::{FrameReader, FrameWriter};
+use firefly_hil::ingress::stereo_checksums;
 use firefly_hil::protocol::{
-    Hello, IMAGE_CHUNK_DATA_MAX, ImageChunkHeader, Kind, Message, ROLE_HOST, VERSION,
+    Hello, IMAGE_CHUNK_DATA_MAX, ImageChunkHeader, Kind, Message, ROLE_HOST, STEREO_CHUNK_SENSOR,
+    VERSION,
 };
 use firefly_hil::topics::{SensorSubscribers as Downlink, TelemetryPublishers as Uplink};
-use firefly_pubsub::camera::{DownImageMessage, GrayImageMessage};
+use firefly_pubsub::camera::{DownImageMessage, StereoImageMessage};
 use firefly_pubsub::imu::ImuMessage;
 use firefly_pubsub::node::{IpcNode, create_node};
 use firefly_pubsub::viz::ScalarMessage;
@@ -25,11 +27,8 @@ const UPLINK_QUEUE: usize = 1024;
 /// IPC 轮询间隔。
 const POLL: Duration = Duration::from_millis(1);
 const STATS_PERIOD: Duration = Duration::from_secs(1);
-/// 双目配对的采集时间容差（秒）。
-const STEREO_TOLERANCE_S: f64 = 0.001;
-
 enum ImageBatch {
-    Stereo(Box<GrayImageMessage>, Box<GrayImageMessage>),
+    Stereo(Box<StereoImageMessage>),
     Down(Box<DownImageMessage>),
 }
 
@@ -61,7 +60,7 @@ pub fn run(config: &Config) -> Result<()> {
             .map_err(|error| Error::from(error).with_operation("register signal"))?;
     }
     let (priority_tx, priority_rx) = sync_channel(DOWNLINK_QUEUE);
-    // Each entry owns at most two images, preserving the configured image budget.
+    // Reserve two eye images for each queued stereo pair or down-looking sample.
     let (image_tx, image_rx) = sync_channel(config.link.image_queue / 2);
     let (up_tx, up_rx) = sync_channel(UPLINK_QUEUE);
     let writer_stop = Arc::clone(&stop);
@@ -164,20 +163,15 @@ fn write_image(
     stop: &AtomicBool,
 ) -> Result<()> {
     match message {
-        ImageBatch::Stereo(left, right) => {
-            for (sensor, image) in [(0, left), (1, right)] {
-                write_chunks(
-                    writer,
-                    priority,
-                    image.timestamp,
-                    sensor,
-                    &image.data,
-                    next_image_id,
-                    stop,
-                )?;
-            }
-            Ok(())
-        }
+        ImageBatch::Stereo(image) => write_chunks(
+            writer,
+            priority,
+            image.timestamp,
+            STEREO_CHUNK_SENSOR,
+            &image.data,
+            next_image_id,
+            stop,
+        ),
         ImageBatch::Down(image) => write_chunks(
             writer,
             priority,
@@ -263,8 +257,7 @@ fn ipc_loop(
 ) -> Result<()> {
     let image_period = Duration::from_secs_f64(options.image_period_s);
     let mut image_deadline = Instant::now() + image_period;
-    let mut pending_left = None;
-    let mut pending_right = None;
+    let mut pending_stereo = None;
     let mut pending_down = None;
     let mut down_deadline = Instant::now();
     let mut last_imu_stamp = f64::NAN;
@@ -309,13 +302,8 @@ fn ipc_loop(
             activity = true;
         }
         // 图像按周期节流：板端 VIO 处理不过来的帧在主机侧丢弃，不排队进 USB。
-        // 双目必须成对发送，缺右目会让 VIO 无法初始化。
-        while let Ok(Some(sample)) = down.left.receive() {
-            pending_left = Some(sample);
-            activity = true;
-        }
-        while let Ok(Some(sample)) = down.right.receive() {
-            pending_right = Some(sample);
+        while let Ok(Some(sample)) = down.stereo.receive() {
+            pending_stereo = Some(sample);
             activity = true;
         }
         while let Ok(Some(sample)) = down.down.receive() {
@@ -336,22 +324,12 @@ fn ipc_loop(
                 Duration::from_secs_f64(1. / f64::from(options.down_rate_hz)),
             );
         }
-        if let (Some(left), Some(right)) = (&pending_left, &pending_right) {
-            // 双目必须同帧：时间戳不一致的旧帧直接丢弃，不能凑成一对。
-            if (left.timestamp - right.timestamp).abs() > crate::bridge::STEREO_TOLERANCE_S {
-                if left.timestamp < right.timestamp {
-                    pending_left = None;
-                } else {
-                    pending_right = None;
-                }
-                stats.dropped_images += 1;
-            } else if Instant::now() >= image_deadline {
-                let left = pending_left.take().expect("已检查非空");
-                let right = pending_right.take().expect("已检查非空");
-                last_image_stamp = left.timestamp;
-                enqueue_stereo(image_tx, Box::new(*left), Box::new(*right), &mut stats)?;
-                image_deadline = next_image_deadline(image_deadline, Instant::now(), image_period);
-            }
+        if Instant::now() >= image_deadline
+            && let Some(image) = pending_stereo.take()
+        {
+            last_image_stamp = image.timestamp;
+            enqueue_stereo(image_tx, Box::new(*image), &mut stats)?;
+            image_deadline = next_image_deadline(image_deadline, Instant::now(), image_period);
         }
         if last_heartbeat.elapsed() >= Duration::from_millis(500) {
             // 主机在线但暂无 IMU 时也要让板端心跳新鲜，避免看门狗误恢复 adb。
@@ -451,19 +429,13 @@ fn check_image_checksum(stats: &mut StatsCounters, scalar: &ScalarMessage) {
 
 fn enqueue_stereo(
     tx: &SyncSender<ImageBatch>,
-    left: Box<GrayImageMessage>,
-    right: Box<GrayImageMessage>,
+    image: Box<StereoImageMessage>,
     stats: &mut StatsCounters,
 ) -> Result<()> {
-    let checksums = [&left, &right].map(|image| {
-        (
-            u8::from(image.sensor_id != 0),
-            image.timestamp,
-            image.data.iter().map(|&pixel| u64::from(pixel)).sum(),
-        )
-    });
-    if try_image(tx, ImageBatch::Stereo(left, right), stats)? {
-        for (side, stamp, sum) in checksums {
+    let stamp = image.timestamp;
+    let checksums = stereo_checksums(&image.data);
+    if try_image(tx, ImageBatch::Stereo(image), stats)? {
+        for (side, sum) in [0, 1].into_iter().zip(checksums) {
             record_checksum(stats, side, stamp, sum);
         }
     }
@@ -666,34 +638,27 @@ mod tests {
     fn stereo_admission_never_leaves_half_a_pair() {
         let (tx, rx) = sync_channel(1);
         let mut stats = StatsCounters::default();
-        let left = GrayImageMessage {
+        let stereo = StereoImageMessage {
             timestamp: 1.,
-            sensor_id: 0,
             ..Default::default()
         };
-        let right = GrayImageMessage {
-            timestamp: 1.,
-            sensor_id: 1,
-            ..Default::default()
-        };
-        enqueue_stereo(&tx, Box::new(left), Box::new(right), &mut stats).unwrap();
-        enqueue_stereo(&tx, Box::new(left), Box::new(right), &mut stats).unwrap();
+        enqueue_stereo(&tx, Box::new(stereo), &mut stats).unwrap();
+        enqueue_stereo(&tx, Box::new(stereo), &mut stats).unwrap();
         assert_eq!(stats.dropped_images, 2);
         assert_eq!(
             stats.sent_images.len(),
             2,
             "only admitted images await checksums"
         );
-        let ImageBatch::Stereo(left, right) = rx.try_recv().unwrap() else {
+        let ImageBatch::Stereo(image) = rx.try_recv().unwrap() else {
             panic!("expected stereo")
         };
-        assert_eq!((left.sensor_id, right.sensor_id), (0, 1));
-        assert_eq!(left.timestamp, right.timestamp);
+        assert_eq!(image.timestamp, 1.);
         assert!(rx.try_recv().is_err());
-        enqueue_stereo(&tx, left.clone(), right.clone(), &mut stats).unwrap();
+        enqueue_stereo(&tx, Box::new(stereo), &mut stats).unwrap();
         assert!(matches!(rx.try_recv(), Ok(ImageBatch::Stereo(..))));
         drop(rx);
-        assert!(enqueue_stereo(&tx, left, right, &mut stats).is_err());
+        assert!(enqueue_stereo(&tx, image, &mut stats).is_err());
     }
 
     #[test]

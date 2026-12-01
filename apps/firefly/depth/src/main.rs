@@ -3,10 +3,11 @@ mod model;
 
 use model::DepthModel;
 
+use firefly_error::{Error, ErrorKind};
 use firefly_pubsub::{
     camera::{
-        CAMERA_LEFT_TOPIC, CAMERA_RIGHT_TOPIC, DEPTH_TOPIC, DepthImagePublisher, GrayImageMessage,
-        IMAGE_HEIGHT, IMAGE_WIDTH,
+        CAMERA_STEREO_TOPIC, DEPTH_TOPIC, DepthImagePublisher, IMAGE_HEIGHT, IMAGE_SIZE,
+        IMAGE_WIDTH, StereoImageMessage,
     },
     node::create_node,
     subscriber::{Received, Subscriber, SubscriberOptions},
@@ -19,28 +20,24 @@ const STEREO_DEPTH_HZ: u32 = 15;
 #[usage(bin = "depth")]
 struct Arguments {}
 
-type Image = Received<GrayImageMessage>;
-
 /// Publish left-camera axial depths in (0, 5] metres and report the published centre pixel.
 fn publish_depth(
     output: &DepthImagePublisher,
     stamp: f64,
-    row: impl Fn(usize) -> [f32; IMAGE_WIDTH],
+    metres: &[f32],
 ) -> firefly_error::Result<f32> {
-    let mut center = 0.;
-    output.publish_rows(stamp, 0, |y| {
-        let pixels = row(y).map(|m| if m > 0. && m <= 5. { m } else { 0. });
-        if y == IMAGE_HEIGHT / 2 {
-            center = pixels[IMAGE_WIDTH / 2];
-        }
-        pixels
+    let pixels: &[f32; IMAGE_SIZE] = metres.try_into().map_err(|error| {
+        Error::caused_by(ErrorKind::InvalidData, "unexpected depth image size", error)
     })?;
-    Ok(center)
+    let valid_depth = |m| if m > 0. && m <= 5. { m } else { 0. };
+    output.publish_mapped(stamp, 0, pixels, valid_depth)?;
+    Ok(valid_depth(
+        pixels[IMAGE_HEIGHT / 2 * IMAGE_WIDTH + IMAGE_WIDTH / 2],
+    ))
 }
 
-struct Cameras {
-    eyes: [Subscriber<GrayImageMessage>; 2],
-    pending: [Option<Image>; 2],
+struct StereoCamera {
+    subscriber: Subscriber<StereoImageMessage>,
     cadence: DepthCadence,
 }
 
@@ -65,68 +62,29 @@ impl DepthCadence {
         true
     }
 }
-impl Cameras {
+impl StereoCamera {
     fn open(node: &firefly_pubsub::node::IpcNode) -> firefly_error::Result<Self> {
-        let subscribe = |topic| {
-            Subscriber::<GrayImageMessage>::with_options(
+        Ok(Self {
+            subscriber: Subscriber::with_options(
                 node,
-                topic,
+                CAMERA_STEREO_TOPIC,
                 SubscriberOptions {
-                    // Stereo arrivals can straddle the previous pair's inference.
                     buffer_size: 2,
                     service_max_buffer_size: Some(2),
                     max_publishers: Some(2),
                 },
-            )
-        };
-        Ok(Self {
-            eyes: [
-                subscribe(CAMERA_LEFT_TOPIC)?,
-                subscribe(CAMERA_RIGHT_TOPIC)?,
-            ],
-            pending: [None, None],
+            )?,
             cadence: DepthCadence::default(),
         })
     }
-    fn next(&mut self) -> firefly_error::Result<Option<(Image, Image)>> {
-        loop {
-            for (eye, receiver) in self.eyes.iter().enumerate() {
-                while self.pending[eye].is_none() {
-                    let Some(sample) = receiver.receive()? else {
-                        break;
-                    };
-                    self.pending[eye] = Some(sample).filter(|s| {
-                        let f = s.payload();
-                        f.sensor_id == i32::from(eye != 0)
-                            && f.width as usize == IMAGE_WIDTH
-                            && f.height as usize == IMAGE_HEIGHT
-                            && f.timestamp.is_finite()
-                            && f.timestamp >= 0.
-                    });
-                }
+    fn next(&mut self) -> firefly_error::Result<Option<Received<StereoImageMessage>>> {
+        while let Some(sample) = self.subscriber.receive()? {
+            let stamp = sample.timestamp;
+            if stamp.is_finite() && stamp >= 0. && self.cadence.admit(stamp) {
+                return Ok(Some(sample));
             }
-            let [Some(l), Some(r)] = &self.pending else {
-                return Ok(None);
-            };
-            let stamp = l.payload().timestamp;
-            match stamp.total_cmp(&r.payload().timestamp) {
-                std::cmp::Ordering::Less => {
-                    self.pending[0] = None;
-                    continue;
-                }
-                std::cmp::Ordering::Greater => {
-                    self.pending[1] = None;
-                    continue;
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-            if !self.cadence.admit(stamp) {
-                self.pending = [None, None];
-                continue;
-            }
-            let [left, right] = std::mem::take(&mut self.pending);
-            return Ok(left.zip(right));
         }
+        Ok(None)
     }
 }
 
@@ -144,30 +102,29 @@ fn infer(port: &events::Worker) -> firefly_error::Result<()> {
     let node = create_node()?;
     let logs = firefly_observability::init_ipc(&node, "depth");
     let mut model = model::Model::open()?;
-    let mut cameras = Cameras::open(&node)?;
+    let mut camera = StereoCamera::open(&node)?;
     let output = DepthImagePublisher::open(&node, DEPTH_TOPIC, None)?;
     let diagnostics = VizPublisher::new(&node)?;
     let mut next_report = Instant::now();
     let mut count = 0_u64;
-    log::info!("Depth ready: metric stereo ZipDepth, 320x240");
+    log::info!("Depth ready: packed stereo ZipDepth, 640x240 input, 320x240 output");
     while port.ready()? {
-        let Some(mut pair) = cameras.next()? else {
+        let Some(mut sample) = camera.next()? else {
             continue;
         };
-        while let Some(newer) = cameras.next()? {
-            pair = newer;
+        while let Some(newer) = camera.next()? {
+            sample = newer;
         }
-        let (sample, right) = pair;
         let frame = sample.payload();
         let span = sample.user_header().continue_span("depth-inference");
         let _parent = span.as_ref().map(fastrace::Span::set_local_parent);
         let started = Instant::now();
         let stamp = frame.timestamp;
         firefly_observability::set_sim_time(stamp);
-        let center_depth = model.run(&frame.data, &right.payload().data, |metres| {
-            let (rows, _) = metres.as_chunks::<IMAGE_WIDTH>();
-            publish_depth(&output, stamp, |y| rows[y])
-        })?;
+        let center_depth = model.run(
+            move |input| input.copy_from_slice(&sample.data),
+            |metres| publish_depth(&output, stamp, metres),
+        )?;
         count += 1;
         if Instant::now() >= next_report {
             let mut report = ScalarMessage::base(stamp, "depth/inference");
@@ -217,23 +174,21 @@ mod tests {
             5.0_f32.next_up(),
         ];
         let expected = [0., 0., 0., 0., 0., 0.125, 5., 0.];
+        let error = publish_depth(&output, 1.25, &input).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(subscriber.receive().unwrap().is_none());
+        let mut pixels = vec![6.; IMAGE_SIZE];
+        for row in pixels.as_chunks_mut::<IMAGE_WIDTH>().0 {
+            row[..input.len()].copy_from_slice(&input);
+        }
+        let center_index = IMAGE_HEIGHT / 2 * IMAGE_WIDTH + IMAGE_WIDTH / 2;
         for (center_input, center_expected) in [(5., 5.), (6., 0.)] {
-            let center = publish_depth(&output, 1.25, |y| {
-                let mut row = [6.; IMAGE_WIDTH];
-                row[..input.len()].copy_from_slice(&input);
-                if y == IMAGE_HEIGHT / 2 {
-                    row[IMAGE_WIDTH / 2] = center_input;
-                }
-                row
-            })
-            .unwrap();
+            pixels[center_index] = center_input;
+            let center = publish_depth(&output, 1.25, &pixels).unwrap();
             let sample = subscriber.receive().unwrap().unwrap();
             assert_eq!(sample.timestamp, 1.25);
             assert_eq!(center, center_expected);
-            assert_eq!(
-                sample.data[IMAGE_WIDTH * (IMAGE_HEIGHT / 2) + IMAGE_WIDTH / 2],
-                center
-            );
+            assert_eq!(sample.data[center_index], center);
             for row in sample.data.as_chunks::<IMAGE_WIDTH>().0 {
                 assert_eq!(row[..expected.len()], expected);
             }

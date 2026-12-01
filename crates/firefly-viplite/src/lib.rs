@@ -64,7 +64,7 @@ enum ModelKind {
     Stereo,
 }
 
-/// Raw planar stereo input with a camera-sized FP32 metric depth head.
+/// Packed stereo input with a camera-sized FP32 metric depth head.
 pub struct StereoNetwork(Network);
 
 impl StereoNetwork {
@@ -72,27 +72,20 @@ impl StereoNetwork {
         Network::create(model, width, height, ModelKind::Stereo).map(Self)
     }
 
-    /// Return left-camera axial metres from the bound FP32 output.
-    pub fn run(&mut self, left: &[u8], right: &[u8]) -> Result<&[f32]> {
+    /// Fill the bound packed UINT8 input, then return left-camera axial metres.
+    pub fn run(&mut self, write_input: impl FnOnce(&mut [u8])) -> Result<&[f32]> {
         let net = &mut self.0;
         let input = &mut net.buffers[0];
-        if left.len() != input.elements / 2 || right.len() != left.len() {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "Stereo image dimensions differ from NBG",
-            ));
-        }
         let bytes = input
             .backing
             .as_mut()
             .expect("bound stereo input")
             .as_mut_ptr()
             .cast::<u8>();
-        // SAFETY: the page allocation covers both validated planes. The previous run completed
-        // before this mutable borrow; input is flushed before device ownership begins.
+        // SAFETY: the pages cover input.elements bytes and the preceding run has completed.
+        write_input(unsafe { slice::from_raw_parts_mut(bytes, input.elements) });
+        // SAFETY: the input write has ended and the bound handles stay live through completion.
         unsafe {
-            ptr::copy_nonoverlapping(left.as_ptr(), bytes, left.len());
-            ptr::copy_nonoverlapping(right.as_ptr(), bytes.add(left.len()), right.len());
             check(
                 "flush stereo input",
                 net.api
@@ -201,7 +194,15 @@ impl Network {
                 VIP_BUFFER_FORMAT_INT8
             },
         )?;
-        if input != [width, height, if stereo { 2 } else { 3 }, 1] {
+        let expected_input = if stereo {
+            let packed_width = width.checked_mul(2).ok_or_else(|| {
+                Error::new(ErrorKind::OutOfRange, "packed stereo input width overflow")
+            })?;
+            [packed_width, height, 1, 1]
+        } else {
+            [width, height, 3, 1]
+        };
+        if input != expected_input {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!("Unexpected NBG input {input:?}"),

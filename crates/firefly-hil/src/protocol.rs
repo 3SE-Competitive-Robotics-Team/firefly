@@ -7,7 +7,7 @@ use std::io;
 use firefly_pubsub::activity::ActivityMessage;
 use firefly_pubsub::attitude::{AttitudeMessage, FcAttitudeMessage};
 use firefly_pubsub::camera::{
-    DOWN_SIZE, DepthImageMessage, GrayImageMessage, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH,
+    DOWN_SIZE, DepthImageMessage, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH, STEREO_SIZE,
 };
 use firefly_pubsub::command::CommandMessage;
 use firefly_pubsub::fc_status::FcStatusMessage;
@@ -28,7 +28,7 @@ use firefly_pubsub::viz::{
 
 pub const MAGIC: [u8; 4] = *b"FHL1";
 /// 当前协议版本；接收端拒绝版本不一致的帧，主机与板端同步部署。
-pub const VERSION: u16 = 19;
+pub const VERSION: u16 = 20;
 pub const HEADER_LEN: usize = 48;
 /// Maximum serialized JSON request or reply, excluding its 8-byte correlation ID.
 pub const MISSION_BODY_MAX: usize = 8192;
@@ -40,6 +40,7 @@ pub const MAX_IMU_BATCH: usize = 64;
 /// 图像分块头长度：时间戳 8 + 传感器 1 + 图像号 4 + 块下标 2 + 块总数 2。
 pub const IMAGE_CHUNK_HEADER_LEN: usize = 17;
 pub const IMAGE_CHUNK_DATA_MAX: usize = MAX_FRAGMENT - 64;
+pub const STEREO_CHUNK_SENSOR: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -57,8 +58,6 @@ pub enum Kind {
     /// 板端握手应答：板端会话号、运行时长与端点状态。
     HelloAck = 2,
     Imu = 3,
-    GrayLeft = 4,
-    GrayRight = 5,
     Depth = 6,
     Airframe = 7,
     Sticks = 8,
@@ -103,8 +102,6 @@ impl Kind {
             1 => Self::Hello,
             2 => Self::HelloAck,
             3 => Self::Imu,
-            4 => Self::GrayLeft,
-            5 => Self::GrayRight,
             6 => Self::Depth,
             7 => Self::Airframe,
             8 => Self::Sticks,
@@ -142,8 +139,6 @@ impl Kind {
         match self {
             Self::Imu
             | Self::FcAttitude
-            | Self::GrayLeft
-            | Self::GrayRight
             | Self::ImageChunk
             | Self::Airframe
             | Self::Hello
@@ -191,8 +186,6 @@ impl Kind {
             Self::Voxels => "voxels",
             Self::Imu => "imu",
             Self::FcAttitude => "fc_attitude",
-            Self::GrayLeft => "gray_left",
-            Self::GrayRight => "gray_right",
             Self::Depth => "depth",
             Self::ImageChunk => "image_chunk",
             Self::Airframe => "airframe",
@@ -251,7 +244,7 @@ pub struct Stats {
 pub struct ImageChunkHeader {
     /// 图像采集时间（秒）。
     pub timestamp: f64,
-    /// 传感器：0 左目、1 右目、2 深度。
+    /// 传感器：2 深度、3 下视、4 双目。
     pub sensor_id: u8,
     /// 图像号；新图号到达即丢弃未完成的旧图。
     pub image_id: u32,
@@ -289,19 +282,21 @@ impl ImageChunkHeader {
             chunk_index: u16::from_le_bytes(raw[13..15].try_into().unwrap_or_default()),
             chunk_count: u16::from_le_bytes(raw[15..17].try_into().unwrap_or_default()),
         };
-        if header.chunk_count == 0
+        if !header.timestamp.is_finite()
+            || header.timestamp < 0.
+            || header.chunk_count == 0
             || header.chunk_index >= header.chunk_count
-            || header.sensor_id > 3
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "image chunk header",
             ));
         }
-        let image_bytes = if header.sensor_id == 3 {
-            DOWN_SIZE
-        } else {
-            IMAGE_SIZE * if header.sensor_id == 2 { 4 } else { 1 }
+        let image_bytes = match header.sensor_id {
+            2 => IMAGE_SIZE * 4,
+            3 => DOWN_SIZE,
+            STEREO_CHUNK_SENSOR => STEREO_SIZE,
+            _ => return Err(invalid("image chunk sensor")),
         };
         if usize::from(header.chunk_count) > image_bytes.div_ceil(IMAGE_CHUNK_DATA_MAX)
             || body.len() - Self::LEN > IMAGE_CHUNK_DATA_MAX
@@ -347,7 +342,6 @@ pub enum Message {
     Imu(Vec<ImuMessage>),
     FcAttitude(FcAttitudeMessage),
     /// 灰度图（装箱，避免 300KiB 消息按值搬移撑爆线程栈）。
-    Gray(Box<GrayImageMessage>),
     Depth(Box<DepthImageMessage>),
     ImageChunk(ImageChunk),
     Airframe(AirframeMessage),
@@ -415,13 +409,6 @@ impl Message {
             Self::HelloAck(_) => Kind::HelloAck,
             Self::Imu(_) => Kind::Imu,
             Self::FcAttitude(_) => Kind::FcAttitude,
-            Self::Gray(message) => {
-                if message.sensor_id == 0 {
-                    Kind::GrayLeft
-                } else {
-                    Kind::GrayRight
-                }
-            }
             Self::Depth(_) => Kind::Depth,
             Self::ImageChunk(_) => Kind::ImageChunk,
             Self::Airframe(_) => Kind::Airframe,
@@ -457,7 +444,6 @@ impl Message {
         match self {
             Self::Imu(samples) => samples.first().map_or(-1.0, |m| m.timestamp),
             Self::FcAttitude(m) => m.timestamp,
-            Self::Gray(m) => m.timestamp,
             Self::Depth(m) => m.timestamp,
             Self::ImageChunk(m) => m.header.timestamp,
             Self::Airframe(m) => m.timestamp,
@@ -497,7 +483,6 @@ impl Message {
             Self::HelloAck(message) => message.encode_body(&mut out),
             Self::Imu(samples) => samples.encode_body(&mut out),
             Self::FcAttitude(message) => message.encode_body(&mut out),
-            Self::Gray(message) => message.encode_body(&mut out),
             Self::Depth(message) => message.encode_body(&mut out),
             Self::ImageChunk(message) => message.encode_body(&mut out),
             Self::Airframe(message) => message.encode_body(&mut out),
@@ -538,9 +523,6 @@ impl Message {
             Kind::HelloAck => Self::HelloAck(HelloAck::decode_body(kind, &mut input)?),
             Kind::Imu => Self::Imu(Vec::<ImuMessage>::decode_body(kind, &mut input)?),
             Kind::FcAttitude => Self::FcAttitude(FcAttitudeMessage::decode_body(kind, &mut input)?),
-            Kind::GrayLeft | Kind::GrayRight => {
-                Self::Gray(Box::<GrayImageMessage>::decode_body(kind, &mut input)?)
-            }
             Kind::Depth => Self::Depth(Box::<DepthImageMessage>::decode_body(kind, &mut input)?),
             Kind::ImageChunk => Self::ImageChunk(ImageChunk::decode_body(kind, &mut input)?),
             Kind::Airframe => Self::Airframe(AirframeMessage::decode_body(kind, &mut input)?),
@@ -687,42 +669,6 @@ impl Wire for Vec<ImuMessage> {
             });
         }
         Ok(samples)
-    }
-}
-
-impl Wire for Box<GrayImageMessage> {
-    fn encode_body(&self, out: &mut Output) {
-        put_u16(out, u16::try_from(self.width).unwrap_or(0));
-        put_u16(out, u16::try_from(self.height).unwrap_or(0));
-        out.push(u8::try_from(self.sensor_id).unwrap_or(0));
-        out.push(0);
-        put_f64(out, self.timestamp);
-        out.extend_from_slice(&self.data);
-    }
-
-    fn decode_body(kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
-        let width = input.u16()?;
-        let height = input.u16()?;
-        let sensor_id = i32::from(input.u8()?);
-        let _reserved = input.u8()?;
-        if usize::from(width) != IMAGE_WIDTH || usize::from(height) != IMAGE_HEIGHT {
-            return Err(invalid("gray image size"));
-        }
-        if (sensor_id == 0) != (kind == Kind::GrayLeft) {
-            return Err(invalid("gray image sensor id"));
-        }
-        let timestamp = input.f64()?;
-        let data: [u8; IMAGE_SIZE] = input
-            .bytes(IMAGE_SIZE)?
-            .try_into()
-            .map_err(|_| invalid("gray image payload"))?;
-        Ok(Box::new(GrayImageMessage {
-            timestamp,
-            sensor_id,
-            width: u32::from(width),
-            height: u32::from(height),
-            data,
-        }))
     }
 }
 
@@ -1775,13 +1721,12 @@ mod image_chunk_tests {
     }
 
     #[test]
-    fn typed_image_chunks_roundtrip_at_gray_and_depth_boundaries() {
-        for sensor in 0..=3 {
-            let size = if sensor == 3 {
-                DOWN_SIZE
-            } else {
-                IMAGE_SIZE * if sensor == 2 { 4 } else { 1 }
-            };
+    fn typed_image_chunks_roundtrip_at_each_image_boundary() {
+        for (sensor, size) in [
+            (2, IMAGE_SIZE * 4),
+            (3, DOWN_SIZE),
+            (STEREO_CHUNK_SENSOR, STEREO_SIZE),
+        ] {
             let chunks = size.div_ceil(IMAGE_CHUNK_DATA_MAX) as u16;
             for index in 0..chunks {
                 let len =
@@ -1797,12 +1742,11 @@ mod image_chunk_tests {
 
     #[test]
     fn raw_image_chunk_decoder_enforces_reassembly_memory_bounds() {
-        for sensor in 0..=3 {
-            let size = if sensor == 3 {
-                DOWN_SIZE
-            } else {
-                IMAGE_SIZE * if sensor == 2 { 4 } else { 1 }
-            };
+        for (sensor, size) in [
+            (2, IMAGE_SIZE * 4),
+            (3, DOWN_SIZE),
+            (STEREO_CHUNK_SENSOR, STEREO_SIZE),
+        ] {
             let chunks = size.div_ceil(IMAGE_CHUNK_DATA_MAX) as u16;
             for (count, len) in [
                 (u16::MAX, 1),

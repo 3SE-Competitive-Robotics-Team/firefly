@@ -11,10 +11,9 @@ use bevy::prelude::*;
 use fastrace::prelude::*;
 use firefly_pubsub::camera::FrameCadence;
 use firefly_pubsub::camera::{
-    CAMERA_DOWN_TOPIC, CAMERA_LEFT_TOPIC, CAMERA_RIGHT_TOPIC, DEPTH_TOPIC, DOWN_SENSOR_ID,
-    DepthImagePublisher, DownImagePublisher, GrayImagePublisher,
+    CAMERA_DOWN_TOPIC, CAMERA_STEREO_TOPIC, DEPTH_TOPIC, DOWN_SENSOR_ID, DepthImagePublisher,
+    DownImagePublisher, StereoImagePublisher,
 };
-use firefly_pubsub::event::{CAMERA_PAIR_TOPIC, TopicNotifier};
 use firefly_pubsub::node::{IpcNode, create_node};
 use firefly_pubsub::odom::{GROUND_TRUTH_TOPIC, OdomMessage};
 use firefly_pubsub::publish::Publisher;
@@ -62,11 +61,9 @@ pub fn open_ports(offline: bool) -> Result<IpcPorts, firefly_error::Error> {
 
 /// 传感器发布端口只在像素工作线程构造和使用，节点最后释放。
 struct SensorPublishers {
-    left_pub: GrayImagePublisher,
-    right_pub: GrayImagePublisher,
+    stereo_pub: StereoImagePublisher,
     depth_pub: Option<DepthImagePublisher>,
     down_pub: DownImagePublisher,
-    pair_notify: TopicNotifier,
     viz_pub: VizPublisher,
     _node: IpcNode,
 }
@@ -82,13 +79,11 @@ impl SensorPublishers {
             }
         };
         Ok(Self {
-            left_pub: GrayImagePublisher::open(&node, &topic(CAMERA_LEFT_TOPIC), None)?,
-            right_pub: GrayImagePublisher::open(&node, &topic(CAMERA_RIGHT_TOPIC), None)?,
+            stereo_pub: StereoImagePublisher::open(&node, &topic(CAMERA_STEREO_TOPIC), Some(2))?,
             depth_pub: offline
                 .then(|| DepthImagePublisher::open(&node, &topic(DEPTH_TOPIC), None))
                 .transpose()?,
             down_pub: DownImagePublisher::open(&node, &topic(CAMERA_DOWN_TOPIC), None)?,
-            pair_notify: TopicNotifier::with_topic(&node, &topic(CAMERA_PAIR_TOPIC))?,
             viz_pub: VizPublisher::new(&node)?,
             _node: node,
         })
@@ -398,8 +393,17 @@ fn publish(ports: &SensorPublishers, result: &ProcessedCapture) {
         .unwrap_or_else(|| Span::root("render-sensors", SpanContext::random().sampled(false)));
     let _guard = root.set_local_parent();
 
-    publish_gray(&ports.left_pub, &result.left_gray, result.stamp, 0);
-    publish_gray(&ports.right_pub, &result.right_gray, result.stamp, 1);
+    match (
+        (&result.left_gray[..]).try_into(),
+        (&result.right_gray[..]).try_into(),
+    ) {
+        (Ok(left), Ok(right)) => {
+            if let Err(error) = ports.stereo_pub.publish_planes(result.stamp, left, right) {
+                log::warn!("双目发布失败：{error}");
+            }
+        }
+        _ => log::warn!("双目发布失败：图像尺寸错误"),
+    }
     if let Some(labels) = &ports.depth_pub {
         publish_depth(labels, result.depth, result.stamp);
     }
@@ -411,7 +415,6 @@ fn publish(ports: &SensorPublishers, result: &ProcessedCapture) {
     {
         log::error!("down image publication: {error}");
     }
-    ports.pair_notify.notify_sent_sample();
     let t = result.timing;
     for (entity, values) in [
         (
@@ -439,18 +442,7 @@ fn publish(ports: &SensorPublishers, result: &ProcessedCapture) {
         message.scalar_count = values.len() as u32;
         let _ = ports.viz_pub.publish(message);
     }
-    log::debug!(
-        "发布 seq={} t={:.3}（左/右 + pair 事件）",
-        result.seq,
-        result.stamp
-    );
-}
-
-/// 灰度发布（行主序，`sensor_id` 左右目区分）。
-fn publish_gray(publisher: &GrayImagePublisher, gray: &[u8], stamp: f64, sensor_id: i32) {
-    if let Err(e) = publisher.publish_pixels(stamp, sensor_id, gray.iter().copied()) {
-        log::warn!("灰度发布失败（id={sensor_id}）：{e:?}");
-    }
+    log::debug!("发布 seq={} t={:.3}（双目）", result.seq, result.stamp);
 }
 
 /// 深度发布（米制 f32，行主序；离线几何标签）。

@@ -321,7 +321,7 @@ fn decode_error(kind: Kind, error: &io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use firefly_pubsub::camera::{GrayImageMessage, IMAGE_SIZE};
+    use firefly_pubsub::camera::DepthImageMessage;
     use firefly_pubsub::sticks::SticksMessage;
 
     fn roundtrip(message: &Message, session: u64) -> Message {
@@ -467,15 +467,14 @@ mod tests {
 
     #[test]
     fn retryable_errors_preserve_pending_fragments() {
-        let mut image = Box::new(GrayImageMessage {
+        let mut image = Box::new(DepthImageMessage {
             timestamp: 3.25,
-            sensor_id: 1,
             width: 320,
             height: 240,
-            ..GrayImageMessage::default()
+            ..DepthImageMessage::default()
         });
-        image.data.fill(17);
-        let message = Message::Gray(image);
+        image.data.fill(17.);
+        let message = Message::Depth(image);
         retry_after_pause(&message, crate::protocol::HEADER_LEN * 2 + MAX_FRAGMENT + 3);
     }
 
@@ -531,18 +530,17 @@ mod tests {
     }
 
     #[test]
-    fn large_gray_image_is_fragmented_and_reassembled() {
-        let mut image = GrayImageMessage {
+    fn depth_image_is_fragmented_and_reassembled() {
+        let mut image = Box::new(DepthImageMessage {
             timestamp: 3.25,
-            sensor_id: 1,
             width: 320,
             height: 240,
-            ..GrayImageMessage::default()
-        };
+            ..DepthImageMessage::default()
+        });
         for (index, pixel) in image.data.iter_mut().enumerate() {
-            *pixel = (index % 251) as u8;
+            *pixel = f32::from((index % 251) as u8);
         }
-        let message = Message::Gray(Box::new(image));
+        let message = Message::Depth(image);
         let mut bytes = Vec::new();
         let mut writer = FrameWriter::new(&mut bytes);
         writer.set_session(9);
@@ -551,7 +549,6 @@ mod tests {
             .len()
             .div_ceil(MAX_FRAGMENT + crate::protocol::HEADER_LEN);
         assert!(frames > 1, "image should span multiple fragments");
-        assert!(Message::Gray(Box::new(image)).encode().len() > IMAGE_SIZE);
 
         let mut reader = FrameReader::new(bytes.as_slice());
         let frame = reader.read_frame().unwrap();
@@ -631,7 +628,7 @@ mod tests {
     fn image_chunk_roundtrip_preserves_bytes() {
         let header = crate::protocol::ImageChunkHeader {
             timestamp: 3.5,
-            sensor_id: 1,
+            sensor_id: crate::protocol::STEREO_CHUNK_SENSOR,
             image_id: 9,
             chunk_index: 1,
             chunk_count: 3,
