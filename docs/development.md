@@ -61,7 +61,7 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 
 任务回放从归档中的起飞阶段事件计时。1.5 秒内未确认 H、跟踪后超过 0.25 秒没有连续有效观测，或 6 秒内未形成接管候选，进入相应的中止状态。导航、精降、恢复和取消关闭窗口，下一项任务重新确认。即使图像断流，回放也会在截止时刻输出一次 `kind=timeout`。
 
-在线 Pad 起飞使用 `pad_takeoff` 阶段和 FC `TRACK` 模式。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](../plan/pad-flight-state-machine.md)
+在线 Pad 起飞使用 `pad_takeoff` 阶段和 FC `TRACK` 模式。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)
 
 #### USB 看门狗
 

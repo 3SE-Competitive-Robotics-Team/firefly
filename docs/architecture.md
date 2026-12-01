@@ -108,7 +108,7 @@ RootSLAM 在静止窗口中估计重力方向，首帧航向确定 `odom` 的水
 
 交接高度与任务目标高度分开。计划用 `pad_hold = [x, y, z]` 设置 Pad 悬停点。水平偏移范数至多 0.5 m，高度为 0.8～2.0 m。VIO 需要连续 1 s 健康。Depth 以 15 Hz 为标称输出。daemon 用格式正确的新帧数量和时序判断 Depth 就绪，要求新帧连续覆盖至少 1 s，最近 1 s 至少 10 帧。像素处理归下游深度消费者。两路感知就绪后，daemon 以时间差至多 50 ms 的 H 和 VIO 位姿确定固定的 `pad ← odom` 快照。规划器用该快照绑定场地固定层，航点坐标沿 odom 轴定义。
 
-daemon 在两次交接中比较同一变换下的位置、速度和航向参考。交接 A 的 `FcStatus` 确认 Pilot 已用匹配代次的 odom 参考生成杆量。交接 B 确认 Pilot 选择了当前 Pad 指令。返场阶段先沿 odom 到计划返场点，再由 traj 进入 H 中心上方的接管高度。H 与映射后的 VIO 测高在接管前独立互校，差值小于 20 cm。具体门限见 [Pad 飞行状态机](../plan/pad-flight-state-machine.md)。
+daemon 在两次交接中比较同一变换下的位置、速度和航向参考。交接 A 的 `FcStatus` 确认 Pilot 已用匹配代次的 odom 参考生成杆量。交接 B 确认 Pilot 选择了当前 Pad 指令。返场阶段先沿 odom 到计划返场点，再由 traj 进入 H 中心上方的接管高度。H 与映射后的 VIO 测高在接管前独立互校，差值小于 20 cm。具体门限见 [Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)。
 
 H 的观测契约为 `T_body_H`。平移单位为米，机体系为 FLU，四元数按 xyzw 排列。H 的 X 轴横跨两根竖划，Y 轴沿竖划，Z 轴朝坪面上方。原图四个轮廓端点提供透视信息。外接矩形另用于重力辅助估高。landing 用 H 的平移和飞控航向估算 pad 位置。起飞监视将飞控观测航向与解锁时锁存的航向比较。
 
