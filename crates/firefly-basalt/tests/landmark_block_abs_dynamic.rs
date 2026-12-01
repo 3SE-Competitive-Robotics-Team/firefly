@@ -192,6 +192,14 @@ fn check_sparse_accumulation<S: BasaltScalar>(
     let mut b = DVector::repeat(51, S::from_f64_lossy(-0.5));
     block.add_dense_h_b(&mut h, &mut b);
     block.add_dense_h_b(&mut h, &mut b);
+    let mut reference_h = DMatrix::from_fn(51, 51, initial_h);
+    let mut reference_b = DVector::repeat(51, S::from_f64_lossy(-0.5));
+    for _ in 0..2 {
+        reference_h.gemm_tr(S::one(), &jacobian, &jacobian, S::one());
+        reference_b.gemm_tr(S::one(), &jacobian, &residual, S::one());
+    }
+    assert_eq!(h, reference_h);
+    assert_eq!(b, reference_b);
     let operations = (2 * jacobian.nrows() + 4) as f64;
     let unit_roundoff = S::default_epsilon().as_f64() / 2.;
     let gamma = operations * unit_roundoff / (1. - operations * unit_roundoff);

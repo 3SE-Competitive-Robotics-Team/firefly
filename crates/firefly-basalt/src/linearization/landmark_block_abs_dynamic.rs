@@ -12,7 +12,6 @@ use firefly_calibration::observation::TimeCamId;
 use firefly_calibration::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, SMatrix, Vector2, Vector3};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::AddAssign;
 
 #[derive(Clone, Debug)]
 struct Observation {
@@ -403,36 +402,19 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
     pub fn add_dense_h_b(&self, hessian: &mut DMatrix<S>, rhs: &mut DVector<S>) {
         let rows = self.num_q2_rows();
         let jacobian = self.storage.view((3, 0), (rows, self.padding_index));
-        let residual = self.storage.view((3, self.residual_index), (rows, 1));
-        // QR mixes rows, so only columns belonging to observed poses can become
-        // nonzero. Accumulate those blocks directly into the caller's buffers;
-        // velocity, bias and unrelated pose columns remain untouched.
-        for &column in self.residuals_by_pose.keys() {
-            let right = jacobian.columns(column, POSE_SIZE);
-            rhs.rows_mut(column, POSE_SIZE)
-                .gemm_tr(S::one(), &right, &residual, S::one());
-            for (&row, _) in self.residuals_by_pose.range(column..) {
-                if row == column {
-                    hessian
-                        .view_mut((row, column), (POSE_SIZE, POSE_SIZE))
-                        .gemm_tr(S::one(), &right, &right, S::one());
-                } else {
-                    // One stack-sized product serves both symmetric blocks.
-                    // Add each contribution so existing asymmetric contents survive.
-                    let mut product = SMatrix::<S, POSE_SIZE, POSE_SIZE>::zeros();
-                    product.gemm_tr(
-                        S::one(),
-                        &jacobian.columns(row, POSE_SIZE),
-                        &right,
-                        S::zero(),
-                    );
-                    hessian
-                        .view_mut((row, column), (POSE_SIZE, POSE_SIZE))
-                        .add_assign(&product);
-                    hessian
-                        .view_mut((column, row), (POSE_SIZE, POSE_SIZE))
-                        .add_assign(product.transpose());
-                }
+        let residual_column = self.storage.column(self.residual_index);
+        let residual = residual_column.rows(3, rows);
+        let pose_columns = &self.nonzero_columns[..self.nonzero_columns.len() - 4];
+        for (index, &column) in pose_columns.iter().enumerate() {
+            let right = jacobian.column(column);
+            rhs[column] += right.dot(&residual);
+            hessian[(column, column)] += right.dot(&right);
+            // Reuse each Q₂ᵀJ column dot for both entries of the Gram matrix.
+            // Accumulate independently so asymmetric input buffers are preserved.
+            for &row in &pose_columns[index + 1..] {
+                let contribution = jacobian.column(row).dot(&right);
+                hessian[(row, column)] += contribution;
+                hessian[(column, row)] += contribution;
             }
         }
     }
