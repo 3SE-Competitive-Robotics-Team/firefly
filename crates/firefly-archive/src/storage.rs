@@ -128,6 +128,11 @@ fn usage(path: &Path) -> io::Result<Usage> {
                 continue;
             }
             let length = entry.metadata()?.len();
+            // A recorder holds credit on the .partial file. Sealing renames only the data.
+            if kind == "rrd" && data.extension().is_some_and(|ext| ext == "rrd") {
+                total.charged = total.charged.saturating_add(length);
+                continue;
+            }
             let mut end = length;
             let claim = claim_path(&data);
             match File::open(&claim) {
