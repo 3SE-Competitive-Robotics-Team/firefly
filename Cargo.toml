@@ -57,7 +57,7 @@ rand = "0.10.4"
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
-usage-rs = "7.4.1"
+usage-rs = "7.5.0"
 v4l = "0.14.0"
 zstd = "0.14.5"
 firefly-cost = { path = "crates/firefly-cost" }
