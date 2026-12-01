@@ -428,10 +428,11 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
                 if chunk.entity_path == f"/cameras/stereo/{side}_points":
                     if "track_id" in batch.schema.names:
                         assert batch["track_id"].to_pylist() == [[42., 43.]]
-                        found_points.add(side)
-                    if "Points2D:positions" in batch.schema.names:
+                        assert batch["detected_count"].to_pylist() == [[2.]]
+                        assert batch["sim_time"].cast("int64").to_pylist() == [2_000_000_000]
                         off = 320 * camera
                         assert batch["Points2D:positions"].to_pylist() == [[[4.5 + off, 6.5], [8.5 + off, 10.5]]]
+                        found_points.add(side)
         assert found_images == {"stereo", "down", "depth"}
         assert found_points == {"left","right"}
 

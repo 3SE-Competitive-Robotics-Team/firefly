@@ -37,7 +37,7 @@ Every observation change must include these steps in the same review:
 | Process events | `logs/<app>` TextLog | `sim_time` if available, otherwise `wall_time` |
 | Camera images | `cameras/{stereo,down}/image` Image | Lossless grayscale at capture time. Mimir copies the packed 640×240 stereo pixels into one owned buffer and retains the shared capture timestamp. |
 | Inferred depth | `cameras/left/depth` DepthImage | Left-camera axial metres at capture time, recorded with the camera images when `images` is enabled. |
-| Keypoints | `cameras/stereo/{left_points,right_points}` Points2D and `track_id` | Original image timestamp, IDs and detected count retained; display coordinates add half a pixel and right-eye x includes the 320-pixel left image |
+| Keypoints | `cameras/stereo/{left_points,right_points}` Points2D, `track_id` and `detected_count` | One row per eye observation carries positions, IDs and detected count at the original image timestamp. Display coordinates add half a pixel and right-eye x includes the 320-pixel left image. |
 | Configuration and calibration | `mimir/config`, static camera components | Only data constant for the recording is static |
 
 Numeric state codes remain available for scoring; labels and enum meanings come from the producer definitions

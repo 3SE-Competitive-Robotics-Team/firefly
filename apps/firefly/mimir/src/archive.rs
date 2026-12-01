@@ -418,24 +418,18 @@ impl Archive {
                     .iter()
                     .map(|p| [p[0] as f32 + x_offset + 0.5, p[1] as f32 + 0.5]);
                 self.point_times.insert(output.to_owned(), msg.timestamp);
-                self.write(
-                    output,
-                    stamp,
-                    &rr::Points2D::new(pixels).with_colors([msg.color]),
-                )?;
-                self.write(
-                    output,
-                    stamp,
-                    &re_sdk_types::AnyValues::default()
-                        .with_component::<re_sdk_types::components::Scalar>(
-                            "track_id",
-                            points.iter().map(|p| p[2]),
-                        )
-                        .with_component::<re_sdk_types::components::Scalar>(
-                            "detected_count",
-                            [*detected],
-                        ),
-                )
+                let positions = rr::Points2D::new(pixels).with_colors([msg.color]);
+                let metadata = re_sdk_types::AnyValues::default()
+                    .with_component::<re_sdk_types::components::Scalar>(
+                        "track_id",
+                        points.iter().map(|p| p[2]),
+                    )
+                    .with_component::<re_sdk_types::components::Scalar>(
+                        "detected_count",
+                        [*detected],
+                    );
+                let components: [&dyn AsComponents; 2] = [&positions, &metadata];
+                self.write(output, stamp, &components)
             }
             GeometryData::Arrows { origins, vectors } => self.spatial(
                 name,
