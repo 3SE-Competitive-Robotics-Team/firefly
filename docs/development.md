@@ -21,6 +21,8 @@ Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给
 
 ## 运行
 
+在实际运行仿真的 Mac 上解锁本地控制台，再执行 `cargo xtask sil` 或 `cargo xtask hil`。两条命令在创建归档、启动进程或检查 HIL USB 之前读取该 Mac 的 IORegistry。控制台锁屏时本次运行跳过。没有本地 GUI 会话或无法确定锁屏状态时，命令报告原因并退出。格式检查、Clippy、构建和无图形单元测试可在锁屏时运行。
+
 ### Mac 软件在环（SIL）
 
 准备 GPU 图形会话、[场地资产](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/packages/firefly-cad/README.md)和任务所需模型。从一次悬停任务开始。
@@ -29,7 +31,9 @@ Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给
 cargo xtask sil configs/mission/hover.toml
 ```
 
-可在同一次调用中依次验收多个计划，例如 `cargo xtask sil configs/mission/square.toml configs/mission/cuboid.toml`。各架次共享一个 VIO 坐标系。每次落稳上锁后，xtask 再提交下一项任务。若已有飞行进程占用 IPC，用 `cargo xtask processes .` 查看 PID。
+SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终参与 Pad 起降。RootSLAM 和 depth 在感知初始化阶段启动。任务文件用 `pad_hold = [0.0, 0.0, 1.0]` 设置悬停点，单位为米。验收器用该高度评分实际起飞，`altitude` 继续定义返场高度。
+
+可在同一次调用中依次验收多个计划，例如 `cargo xtask sil configs/mission/square.toml configs/mission/cuboid.toml`。各架次在感知初始化阶段建立自己的 odom 坐标系。每次落稳上锁后，xtask 再提交下一项任务。若已有飞行进程占用 IPC，用 `cargo xtask processes .` 查看 PID。
 
 `configs/mission/` 存放任务计划。棒棒糖形水平圈使用 `circle.toml`，绕机体前后轴的竖圈使用 `vertical-circle.toml`，平面和三维李萨如分别使用 `lissajous.toml` 和 `lissajous-3d.toml`。三维李萨如的最高航点是 3.2 m，复现该 HIL 任务时，板端规划器使用试飞时的 3.7 m 高度上界。
 
@@ -42,7 +46,7 @@ cargo xtask deploy-hil
 cargo xtask hil configs/mission/square.toml
 ```
 
-#### 回放 H 坪起飞观测
+#### 离线回放历史 TAKEOFF 观测
 
 选取已封口归档和采集时钟上的起止秒数。窗口可以跨多趟任务。导出器复制下视原图，配对各帧之前的传感器样本，并提取截至窗口结束的任务 home、阶段事件。回放按开机、任务 ID、估计会话归属观测。一次旧版帧列表仍可作为单架次实验输入。
 
@@ -51,11 +55,13 @@ uv run python scripts/export_takeoff_replay.py logs/runs/log_0161 1.3 7 logs/alg
 cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launch-1/frames.json
 ```
 
-同一个目录可复制到 Orange Pi，用板端 `landing --takeoff-replay <目录>/frames.json` 回放。每行 JSON 输出一帧的时间、H 坪坐标系下的机体位置（米）、状态和首次接管候选的坐标变换。坐标原点是停机坪中心处的触地机体原点，竖直轴向上，水平朝向取自独立 IMU。H 高度使用已标定的 H 尺寸、相机内外参和独立姿态。归档中的该姿态约 1 Hz，适于评估平缓直升。
+同一个目录可复制到 Orange Pi，用板端 `landing --takeoff-replay <目录>/frames.json` 回放。每行 JSON 输出一帧的时间、H 坪坐标系下的机体位置（米）、状态和首次接管候选的坐标变换。坐标原点是停机坪中心处的触地机体原点，竖直轴向上，水平朝向取自归档中的飞控姿态。H 高度使用已标定的 H 尺寸、相机内外参和飞控姿态。归档中的该姿态约 10 Hz，适于评估平缓直升。
 
-任务进入 TAKEOFF 后，须收到本阶段起点之后、年龄至多 0.25 秒的飞控 TAKEOFF 回报；此后 TAKEOFF 和 HOLD 均可维持窗口。连续三帧确认 H。H 高度进入 0.9～1.1 米、VIO 后验年龄在 150 ms 内、至少 8 个双目匹配和 6 个地标、估计速度至多 0.25 m/s 时开始比较。窗口开始时固定 VIO 到局部水平系的变换和 H 在 VIO 系中的位姿。连续 0.5 秒内，位置差须在 6 cm 内，完整三维旋转差须在 5° 内，按 H 的半周对称性比较。纯视觉法向与独立重力夹角超过 25° 时暂停交接。JSON 分别给出原始视觉和重力辅助的机体 ← H 变换；其中平移是机体系米数，旋转是 xyzw 四元数。当前飞行控制仍执行普通起飞。
+历史回放窗口需要阶段开始后收到新鲜的 FC `TAKEOFF` 回报，年龄至多 0.25 秒。此后 `TAKEOFF` 和 `HOLD` 均可维持窗口。连续三帧确认 H。H 高度进入 0.9～1.1 米、VIO 后验年龄在 150 ms 内、至少 8 个双目匹配和 6 个地标、估计速度至多 0.25 m/s 时开始比较。窗口开始时固定 VIO 到局部水平系的变换和 H 在 VIO 系中的位姿。连续 0.5 秒内，位置差须在 6 cm 内，完整三维旋转差须在 5° 内，按 H 的半周对称性比较。纯视觉法向与独立重力夹角超过 25° 时暂停交接。JSON 给出原始视觉和重力辅助的机体 ← H 变换。平移以米计，旋转为 xyzw 四元数。
 
-任务感知回放从持久回执中的 TAKEOFF 阶段事件计时。1.5 秒内未确认 H、跟踪后超过 0.25 秒没有连续有效观测，或 6 秒内未形成接管候选，进入相应的中止状态。导航、精降、恢复和取消关闭本次交接窗口，新的任务重新确认。回放按独立截止时刻输出一次 kind=timeout，即使窗口结束前所有图像均已断流。在线飞控接入时由单调时钟驱动同一判据。
+任务回放从归档中的起飞阶段事件计时。1.5 秒内未确认 H、跟踪后超过 0.25 秒没有连续有效观测，或 6 秒内未形成接管候选，进入相应的中止状态。导航、精降、恢复和取消关闭窗口，下一项任务重新确认。即使图像断流，回放也会在截止时刻输出一次 `kind=timeout`。
+
+在线 Pad 起飞使用 `pad_takeoff` 阶段和 FC `TRACK` 模式。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](../plan/pad-flight-state-machine.md)
 
 #### USB 看门狗
 
@@ -65,10 +71,14 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 
 | 板端状态 | 看门狗动作 |
 |---|---|
-| HIL 已配置 | 进入 HIL 或看门狗重新启动后有 60 秒宽限。观察到新的主机心跳后重新计时。连续 60 秒没有更新，恢复实机进程清单和 ADB。 |
+| HIL 已配置 | 进入 HIL 或看门狗重新启动后有 60 秒宽限。观察到新的主机心跳后重新计时。连续 60 秒没有更新，结束本次仿真并恢复实机进程清单和 ADB。 |
 | 本次开机的显式切换中断 | 取得锁后观察 60 秒，仍有未完成标记就执行同一恢复流程。 |
 | 唯一配置仅链接 `ffs.adb`，`ep1` 和 `ep2` 就绪，`UDC` 明确为空，唯一控制器报告 `not attached` 或 `configured` | 将控制器名称写入 `UDC`，回读确认。A733 在解绑后可能保留上次的 `configured` 链路状态。飞行进程和 `adbd` 持续运行。 |
 | ADB 仍绑定、USB 挂起、配置混合、读取失败或端点未就绪 | 保持现状。ADB 可以长期空闲。 |
+
+USB 切换先确认旧服务已停止，再装载完整的仿真 HIL 清单，并在 `/run` 登记本次 HIL 会话。看门狗在切换锁内用同一会话请求结束仿真。只有启动时已读到该会话、当前仍使用出厂 HIL 清单的 daemon 才接收该请求。Mac 消失后，板端可以将仿真任务记为中断并退出，无需等待 Mac 的 FC 回报。
+
+恢复时每次等待 systemctl 客户端最多 20 秒。普通任务的停机保护仍由 daemon 和 systemd 执行。如果无法确认服务已经停止，看门狗报告错误并释放切换锁，等下一轮。成功停止后才恢复清单、重建并绑定 ADB，再启动正常服务。桌面 SIL 的清理期限属于该次启动器创建的本地仿真进程。
 
 SIL 和 HIL 都在录制结束后逐架次评分。要重新评分，向 `target/release/firefly-verify --transport sil` 或 `--transport hil` 传入对应的运行目录。评分器将 JSON 写到标准输出，通过时返回 0。[运行归档与回放](mimir.md#录制与读取)
 
@@ -76,13 +86,15 @@ SIL 和 HIL 都在录制结束后逐架次评分。要重新评分，向 `target
 
 用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json`和板端双目深度模型 `zipdepth/metric-center-fine4-320.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#板端模型)
 
+先确认机体已上锁，再停止或更新任务服务。Pad 任务仍在空中时，正常停止会等待飞控持续确认上锁。期间可用 `systemctl status firefly-daemon` 查看停机状态。
+
 ```bash
 container system start
 cargo xtask deploy --device firefly-0001
 adb -s firefly-0001 shell
 ```
 
-在 Orange Pi 上运行 `ffctl process status` 检查 `pilot` 和 `firefly-rootslam`，用 `ffctl mission status` 查询任务服务。实机尚缺任务所需的机体参数和飞控解锁状态反馈。HIL 提供这些反馈，可以用 `ffctl mission submit inspection-001 configs/mission/square.toml` 提交计划，再用 `ffctl mission status inspection-001` 查询回执。相同 ID 和计划可重试，取消用 `ffctl mission cancel inspection-001`。[任务阶段和回执](architecture.md#系统运行架次和任务)
+在 Orange Pi 上运行 `ffctl process status` 检查 `pilot` 和 `firefly-rootslam`，用 `ffctl mission status` 查询任务服务。HIL 提供任务所需的机体参数和飞控状态反馈。用 `ffctl mission submit inspection-001 configs/mission/square.toml` 提交计划，再用 `ffctl mission status inspection-001` 查询回执。相同 ID 和计划可重试。飞行中用 `ffctl mission return inspection-001` 请求返航，用 `ffctl mission cancel inspection-001` 取消任务并执行 pad 收尾。[任务阶段和回执](architecture.md#系统运行架次和任务)
 
 进程启用项、命令和 CPU 亲和性以[实机清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes.toml)和 [HIL 清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes-hil.toml)为准。装好相机后用 `ffctl process enable camera` 启用。板端需要 RRD 时手动启动 `firefly-mimir.service`，HIL 由 Mac 录制。
 
@@ -134,6 +146,8 @@ cargo test --all-targets
 uv run --all-packages --extra test pytest -q -p no:cacheprovider
 cargo test -p firefly-pubsub --test python_interop -- --ignored
 ```
+
+用 `cargo test -p firefly-daemon depth_readiness` 检查 Depth 启动门禁。用例覆盖帧尺寸、重复和过期帧、连续时间窗，以及像素内容变化时的帧计数。
 
 常规 pytest 收集单元测试。已有桌面 release 后，可运行 `uv run pytest tests/system/test_matrix_pilot.py -q`，用伪终端检查 USB 握手、心跳、有效杆量和过期杆量。系统验收按 `tests/system` 下的文件或用例名显式运行。
 有场地资产和图形会话时，先退出其他仿真进程。以下两项分别验证传感器启动和仿真起飞、悬停、降落：

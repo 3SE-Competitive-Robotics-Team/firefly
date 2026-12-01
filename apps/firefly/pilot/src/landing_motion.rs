@@ -11,7 +11,7 @@ struct Anchor {
     visual_time: f64,
     imu_time: f64,
     velocity: Vector3<f32>,
-    odom_from_standby: UnitQuaternion<f32>,
+    odom_from_fc: UnitQuaternion<f32>,
     impulse: Vector3<f64>,
     acceleration_error: Vector3<f64>,
     vertical: VerticalEstimate,
@@ -28,6 +28,7 @@ pub(super) struct VerticalEstimate {
 pub(super) struct Observer {
     anchor: Option<Anchor>,
     calibration: Calibration,
+    motion_epoch: u64,
 }
 
 #[derive(Default)]
@@ -45,16 +46,16 @@ struct MotionSample {
 
 impl Calibration {
     // The difference of two velocity changes isolates acceleration error, including
-    // gravity leakage from standby tilt. Actual approach braking is present in both.
+    // gravity leakage from FC tilt. Actual approach braking is present in both.
     fn observe(
         &mut self,
         now: MotionSample,
-        standby_from_odom: UnitQuaternion<f32>,
+        fc_from_odom: UnitQuaternion<f32>,
     ) -> Option<Vector3<f64>> {
         let start = *self.start.get_or_insert(now);
         let dt = now.time - start.time;
         if dt >= 1. {
-            let measured = standby_from_odom * (now.velocity - start.velocity);
+            let measured = fc_from_odom * (now.velocity - start.velocity);
             let error = (now.impulse - start.impulse - measured.cast::<f64>()) / dt;
             self.fit = (dt <= 1.15 && error.norm() <= 0.15).then_some((now.time, error));
             self.start = Some(now);
@@ -76,49 +77,60 @@ impl Observer {
         landing_height: Option<f32>,
     ) -> LandingHorizontalMotion {
         use LandingHorizontalMotion::{InertialSpeed, Odometry, Unavailable};
-        let (Some(imu), Some(odom), Some(vio)) =
-            (inputs.attitude, inputs.estimate, inputs.primary.latest)
-        else {
+        let sensors = inputs.sensors;
+        let imu_time = inputs.imu_time();
+        if self.motion_epoch != sensors.motion_epoch {
+            *self = Self {
+                motion_epoch: sensors.motion_epoch,
+                ..Self::default()
+            };
+        }
+        let (Some(imu), Some(odom), Some(vio), Some(odom_from_fc)) = (
+            sensors.imu,
+            inputs.estimate,
+            inputs.vio.fresh(imu_time),
+            inputs.level_from_fc,
+        ) else {
             *self = Self::default();
             return Unavailable;
         };
         if landing_height.is_none()
-            || !inputs.primary.fresh(imu.timestamp)
+            || sensors.attitude.fresh(imu_time).is_none()
+            || !sensors.attitude.session_ok()
             || !imu.ready
             || imu.received.elapsed() > IMU_STALE_LIMIT
             || !odom.initialized
             || odom.received_at.elapsed() > IMU_STALE_LIMIT
-            || (odom.timestamp - imu.timestamp).abs() > IMU_STALE_LIMIT.as_secs_f64()
-            || (odom.timestamp - vio.message.timestamp).abs() > IMU_STALE_LIMIT.as_secs_f64()
+            || (odom.timestamp - imu_time).abs() > IMU_STALE_LIMIT.as_secs_f64()
+            || (odom.timestamp - vio.timestamp).abs() > IMU_STALE_LIMIT.as_secs_f64()
         {
             *self = Self::default();
             return Unavailable;
         }
-        let posterior = vio.message.posterior_time;
-        if vio.message.stereo_landmarks >= MIN_STEREO_LANDMARKS {
-            if (imu.timestamp - posterior).abs() > MAX_VISUAL_AGE_S {
+        if vio.stereo_landmarks >= MIN_STEREO_LANDMARKS {
+            if (imu_time - vio.posterior_time).abs() > MAX_VISUAL_AGE_S {
                 *self = Self::default();
                 return Unavailable;
             }
             let error = self.calibration.observe(
                 MotionSample {
-                    time: imu.timestamp,
-                    impulse: imu.impulse,
+                    time: imu_time,
+                    impulse: sensors.impulse,
                     velocity: odom.velocity,
                 },
-                imu.rotation / vio.rotation,
+                odom_from_fc.inverse(),
             );
             self.anchor = error
                 .filter(|_| landing_height.is_some_and(|h| h.abs() <= 0.3))
                 .map(|acceleration_error| Anchor {
-                    visual_time: posterior,
-                    imu_time: imu.timestamp,
+                    visual_time: vio.posterior_time,
+                    imu_time,
                     acceleration_error,
                     velocity: odom.velocity,
-                    odom_from_standby: vio.rotation / imu.rotation,
-                    impulse: imu.impulse,
+                    odom_from_fc,
+                    impulse: sensors.impulse,
                     vertical: VerticalEstimate {
-                        time: imu.timestamp,
+                        time: imu_time,
                         z: odom.position.z,
                         vz: odom.velocity.z,
                     },
@@ -129,17 +141,17 @@ impl Observer {
         let Some(anchor) = &mut self.anchor else {
             return Unavailable;
         };
-        if !(0.0..=MAX_INERTIAL_INTERVAL_S).contains(&(imu.timestamp - anchor.visual_time)) {
+        if !(0.0..=MAX_INERTIAL_INTERVAL_S).contains(&(imu_time - anchor.visual_time)) {
             return Unavailable;
         }
-        let dv = imu.impulse
+        let dv = sensors.impulse
             - anchor.impulse
-            - anchor.acceleration_error * (imu.timestamp - anchor.imu_time);
-        let velocity = anchor.velocity + anchor.odom_from_standby * dv.cast::<f32>();
+            - anchor.acceleration_error * (imu_time - anchor.imu_time);
+        let velocity = anchor.velocity + anchor.odom_from_fc * dv.cast::<f32>();
         let vz = velocity.z;
-        let dt = (imu.timestamp - anchor.vertical.time) as f32;
+        let dt = (imu_time - anchor.vertical.time) as f32;
         anchor.vertical.z += anchor.vertical.vz.midpoint(vz) * dt;
-        anchor.vertical.time = imu.timestamp;
+        anchor.vertical.time = imu_time;
         anchor.vertical.vz = vz;
         InertialSpeed(velocity.xy().norm())
     }

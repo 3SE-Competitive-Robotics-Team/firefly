@@ -3574,6 +3574,7 @@ dependencies = [
  "firefly-odometry",
  "firefly-pubsub",
  "iceoryx2",
+ "nalgebra",
  "nix 0.32.0",
  "sd-notify",
  "serde",
@@ -4588,6 +4589,7 @@ version = "0.1.0"
 dependencies = [
  "firefly-error",
  "firefly-hil",
+ "firefly-mission",
  "usage-rs",
 ]
 

@@ -54,9 +54,8 @@ def mission_events(run, end):
 def export(run, start, end, output):
     output.mkdir(parents=True, exist_ok=False)
     scalar = ["Scalars:scalars"]
-    attitude = samples(run, "/fc/standby_eskf/quaternion_xyzw", scalar)
-    ready = samples(run, "/fc/standby_eskf/health", scalar)
-    imu_age = samples(run, "/fc/standby_eskf/imu_age_s", scalar)
+    attitude = samples(run, "/fc/imu/quaternion_xyzw", scalar)
+    health = samples(run, "/fc/imu/health", scalar)
     odom = samples(run, "/vio/odom", ["Transform3D:translation", "Transform3D:quaternion"])
     tracks = samples(run, "/vio/diagnostics/tracks", scalar)
     age = samples(run, "/vio/prediction/posterior_age_s", scalar)
@@ -70,10 +69,13 @@ def export(run, start, end, output):
         for stamp, buf in zip(batch["sim_time"].cast("int64").to_pylist(), batch["Image:buffer"], strict=True):
             if stamp is None or not start <= stamp * 1e-9 <= end or stamp in frames:
                 continue
-            # The standby ESKF diagnostic is archived at 1 Hz.
-            att, health, imu_delay = (read(stamp, 1.2) for read in (attitude, ready, imu_age))
+            # FC attitude is archived at 10 Hz; its 1 Hz health row carries availability.
+            att, fc_health = (
+                read(stamp, max_age)
+                for read, max_age in ((attitude, 0.15), (health, 1.2))
+            )
             imu = None
-            if att and health and imu_delay and health[1][0][0] == 1 and imu_delay[1][0][0] <= 0.1:
+            if att and fc_health and fc_health[1][0][0] == 1 and fc_health[1][0][1] == 1:
                 imu = att[1][0]
             pose, support, posterior, speed = (read(stamp, 0.15) for read in (odom, tracks, age, velocity))
             vio = None

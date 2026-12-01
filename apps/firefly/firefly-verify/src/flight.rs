@@ -180,6 +180,11 @@ impl Track<'_> {
     }
     fn route(&self, timeline: &Timeline, approach: f64, report: &mut Report) {
         let ret = &timeline.phases["return"];
+        let approach = timeline
+            .phases
+            .get("pad_approach")
+            .filter(|p| p.timestamp > ret.timestamp)
+            .map_or(approach, |p| p.timestamp);
         report.check(
             window(self.modes, ret.timestamp, approach, |s| s.0)
                 .iter()
@@ -327,15 +332,19 @@ impl Track<'_> {
             timeline.end(),
             |s| s.0,
         );
-        let land = modes.iter().position(|s| s.1[0] == 5.);
+        let pad = timeline.phases.contains_key("pad_approach");
+        let descent_mode = if pad { 4. } else { 5. };
+        let land = modes.iter().position(|s| s.1[0] == descent_mode);
         report.check(
             land.is_some() && modes.last().is_some_and(|s| s.1[0] == 0.),
-            "LAND must finish in DISARMED",
+            "controlled descent must finish in DISARMED",
         );
         if let Some(i) = land {
             report.check(
-                modes[i..].iter().all(|s| matches!(s.1[0], 0. | 5.)),
-                "FC left LAND before completion",
+                modes[i..]
+                    .iter()
+                    .all(|s| s.1[0] == 0. || s.1[0] == descent_mode),
+                "FC left the descent mode before completion",
             );
         }
         if let Some(i) = modes.iter().position(|s| s.1[0] == 0.) {
@@ -397,13 +406,24 @@ fn height_envelope(
     report: &mut Report,
 ) {
     let altitude = number(&timeline.settings["altitude"]);
+    let pad_height = timeline.phases.get("sensing").map(|_| {
+        timeline
+            .settings
+            .get("pad_hold")
+            .map_or(1., |hold| number(&hold[2]))
+    });
+    let takeoff_height = pad_height.unwrap_or(altitude);
+    let takeoff_end = timeline
+        .phases
+        .get("sensing")
+        .map_or(flight_start, |p| p.timestamp);
     let max_height = poses
         .iter()
         .map(|s| s.1.z - home.z)
         .fold(f64::NEG_INFINITY, f64::max);
     let takeoff_peak = poses
         .iter()
-        .take_while(|s| s.0 <= flight_start)
+        .take_while(|s| s.0 <= takeoff_end)
         .map(|s| s.1.z - home.z)
         .fold(f64::NEG_INFINITY, f64::max);
     let ceiling = timeline
@@ -411,18 +431,18 @@ fn height_envelope(
         .iter()
         .filter_map(|l| l.travel.goal)
         .map(|g| g.z - number(&timeline.home["position"][2]))
-        .fold(altitude, f64::max);
+        .fold(altitude.max(takeoff_height), f64::max);
     report.check(
-        takeoff_peak >= altitude - 0.2,
+        takeoff_peak >= takeoff_height - 0.2,
         "takeoff height was not reached",
     );
     report.check(
         max_height <= ceiling + 0.4,
         "flight exceeded the altitude envelope",
     );
-    if ceiling > altitude + 1e-6 {
+    if pad_height.is_some() || ceiling > altitude + 1e-6 {
         report.check(
-            takeoff_peak <= altitude + 0.4,
+            takeoff_peak <= takeoff_height + 0.4,
             "takeoff exceeded the altitude envelope",
         );
     }
@@ -465,6 +485,42 @@ fn check_coverage(poses: &[Pose], modes: &[Scalar], start: f64, end: f64, report
     );
 }
 
+fn pad_takeoff_and_hover(poses: &[Pose], timeline: &Timeline, report: &mut Report) {
+    let begin = timeline.phases["takeoff"].timestamp;
+    let sensing = timeline.phases["sensing"].timestamp;
+    let initial = attitude(poses, begin);
+    let max_yaw_error = window(poses, begin, sensing, |s| s.0)
+        .iter()
+        .map(|s| yaw_diff(rotation(s.2), initial))
+        .fold(0., f64::max);
+    let mut deviation_since = None;
+    let sustained_deviation = window(poses, begin, sensing, |s| s.0).iter().any(|sample| {
+        if yaw_diff(rotation(sample.2), initial) <= 10. {
+            deviation_since = None;
+            return false;
+        }
+        sample.0 - *deviation_since.get_or_insert(sample.0) >= 1.
+    });
+    report.check(
+        !sustained_deviation,
+        "pad takeoff yaw exceeded 10 degrees for one second",
+    );
+    report.check(
+        yaw_diff(attitude(poses, sensing), initial) <= 3.,
+        "pad takeoff arrival yaw error exceeds 3 degrees",
+    );
+    report
+        .metrics
+        .insert("takeoff_actual_yaw_change_deg".into(), json!(max_yaw_error));
+    if let Some(hover) = timeline.phases.get("flight") {
+        report.check(
+            timeline.phases["pad_approach"].timestamp - hover.timestamp
+                >= number(&timeline.settings["hover_seconds"]) - 0.15,
+            "pad hover duration too short",
+        );
+    }
+}
+
 pub(super) fn grade(
     data: &FlightEvidence<'_>,
     frame: Option<Frame>,
@@ -475,6 +531,7 @@ pub(super) fn grade(
         return Ok(report);
     };
     let precision = timeline.settings["precision_land"] == true;
+    let pad_flight = timeline.phases.contains_key("pad_approach");
     if precision {
         resources::images(data, &timeline, &mut report);
     }
@@ -496,14 +553,25 @@ pub(super) fn grade(
         return Ok(report);
     }
     let frame = frame
+        .filter(|_| !pad_flight)
         .or_else(|| align(poses, start, &timeline.home))
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid home anchor"))?;
     let home = position(poses, start);
-    let approach = timeline.phases[if precision { "acquire" } else { "land" }].timestamp;
-    let flight_start = timeline
-        .legs
-        .first()
-        .map_or(approach, |leg| leg.travel.timestamp);
+    let approach = timeline.phases[if precision && !pad_flight {
+        "acquire"
+    } else {
+        "land"
+    }]
+    .timestamp;
+    let flight_start = timeline.legs.first().map_or_else(
+        || {
+            timeline
+                .phases
+                .get("sensing")
+                .map_or(approach, |phase| phase.timestamp)
+        },
+        |leg| leg.travel.timestamp,
+    );
     report.check(
         window(
             modes,
@@ -512,8 +580,8 @@ pub(super) fn grade(
             |s| s.0,
         )
         .iter()
-        .any(|s| s.1[0] == 2.),
-        "TAKEOFF state not observed",
+        .any(|s| s.1[0] == if pad_flight { 4. } else { 2. }),
+        "takeoff control mode was not observed",
     );
     let pads: Value = serde_json::from_str(include_str!(
         "../../../../packages/firefly-mujoco/src/firefly_mujoco/hangars.json"
@@ -537,7 +605,11 @@ pub(super) fn grade(
         "mission did not start on the configured team pad",
     );
     height_envelope(poses, home, &timeline, flight_start, &mut report);
-    takeoff(data, poses, modes, &timeline, &frame, home, &mut report);
+    if pad_flight {
+        pad_takeoff_and_hover(poses, &timeline, &mut report);
+    } else {
+        takeoff(data, poses, modes, &timeline, &frame, home, &mut report);
+    }
     let track = Track {
         poses,
         modes,
@@ -549,9 +621,9 @@ pub(super) fn grade(
     if !timeline.legs.is_empty() {
         track.route(&timeline, approach, &mut report);
     }
-    if precision {
+    if precision && !pad_flight {
         resources::precision(data, &timeline, &mut report);
     }
-    track.land(&timeline, precision, &mut report);
+    track.land(&timeline, precision || pad_flight, &mut report);
     Ok(report)
 }

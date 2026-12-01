@@ -17,6 +17,7 @@ use firefly_odometry::{OdometryReceiver, Snapshot, StateInput};
 use firefly_planner::worker::{MapVersion, PlanningWorker, WorkerStats};
 use firefly_planner::{ManagerOptions, PlannerConfig, PlannerManager, ReplanFsm, State};
 use firefly_pubsub::goal::{GOAL_TOPIC, GoalMessage, PASS};
+use firefly_pubsub::landing::{PAD_ALIGNMENT_TOPIC, PadAlignmentMessage};
 use firefly_pubsub::node::create_node;
 use firefly_pubsub::publish::Publisher;
 use firefly_pubsub::request::MissionRequest;
@@ -123,6 +124,11 @@ struct App {
     depth: depth_mapping::DepthReceiver,
     map_input: map_input::MapInput,
     goal_sub: Option<Subscriber<GoalMessage>>,
+    /// 交接 A 的 `pad ← odom`：绑定场地固定层。
+    nav_sub: Option<Subscriber<PadAlignmentMessage>>,
+    pending_alignment: Option<PadAlignmentMessage>,
+    field: Option<firefly_map::MapFile>,
+    alignment_stamp: f64,
     /// 强制停止订阅（对照官方 `mandatory_stop` topic；单进程仿真下由外部
     /// 工具经 `planner --mandatory-stop` 注入）。
     stop_sub: Option<Subscriber<MandatoryStopMessage>>,
@@ -155,7 +161,7 @@ impl App {
         manager_options: ManagerOptions,
         initial_goal: Option<[f64; 3]>,
     ) -> Result<Self> {
-        let mut grid = mapping.build(config.obstacle_clearance)?;
+        let (mut grid, field) = mapping.build_with_field(config.obstacle_clearance)?;
         let [fx, _, cx, _] = mapping.depth.intrinsics;
         let view_half_angle =
             (cx.min(firefly_pubsub::camera::IMAGE_WIDTH as f64 - 1. - cx) / fx).atan();
@@ -184,6 +190,12 @@ impl App {
             GOAL_TOPIC,
             "已订阅目标话题（`ffctl planner goal X Y Z` 发布）",
             "目标订阅不可用",
+        );
+        let nav_sub = log_subscription(
+            Subscriber::<PadAlignmentMessage>::with_topic_and_buffer(&node, PAD_ALIGNMENT_TOPIC, 2),
+            PAD_ALIGNMENT_TOPIC,
+            "已订阅交接对齐话题",
+            "交接对齐订阅不可用",
         );
         let stop_sub = log_subscription(
             Subscriber::<MandatoryStopMessage>::with_topic(&node, MANDATORY_STOP_TOPIC),
@@ -225,6 +237,10 @@ impl App {
             depth,
             map_input: map_input::MapInput::default(),
             goal_sub,
+            nav_sub,
+            pending_alignment: None,
+            field,
+            alignment_stamp: f64::NEG_INFINITY,
             stop_sub,
             pending_goal: None,
             passage: Passage::Inactive,
@@ -283,7 +299,35 @@ impl App {
                 self.pending_mandatory_stop = true;
             }
         }
+        if let Some(sub) = &self.nav_sub {
+            while let Some(sample) = sub.receive()? {
+                if sample.timestamp.is_finite() && sample.timestamp > self.alignment_stamp {
+                    self.alignment_stamp = sample.timestamp;
+                    self.pending_alignment = Some(*sample);
+                }
+            }
+        }
         log_slow_stage("sensors", started);
+        Ok(())
+    }
+
+    /// 交接 A：把固定场地层从 `pad ← odom` 重新绑定到当前 odom 局部图。
+    fn apply_alignment(&mut self) -> Result<()> {
+        let Some(nav) = self.pending_alignment.take() else {
+            return Ok(());
+        };
+        let Some(field) = &self.field else {
+            return Ok(());
+        };
+        let pad_from_odom = firefly_base::RigidTransform::from_parts(
+            firefly_base::FrameId::MAP,
+            firefly_base::FrameId::ODOM,
+            nav.translation,
+            nav.rotation,
+        )?;
+        let odom_from_field = pad_from_odom.inverse();
+        field.install_fixed(self.fsm.manager_mut().map_mut(), odom_from_field.isometry())?;
+        log::info!("场地固定层已绑定 pad←odom");
         Ok(())
     }
 
@@ -371,6 +415,7 @@ impl App {
         self.state_fresh = false;
         self.output.heartbeat()?;
         self.poll_sensors()?;
+        self.apply_alignment()?;
         let now = self.t_sim;
         if self.pending_mandatory_stop {
             self.pending_mandatory_stop = false;

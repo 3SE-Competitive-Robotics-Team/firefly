@@ -1,42 +1,73 @@
 use std::time::{Duration, Instant};
 
-use crate::bus::{Bus, nanos, speed};
+use crate::{
+    bus::{Bus, nanos, speed},
+    events,
+    sensing::Sensing,
+    supervisor::{Action, Supervisor},
+};
 use firefly_flight::FlightState as Mode;
 use firefly_mission::{Arrival, Phase, Plan};
 use firefly_pubsub::{
     command::kind,
     fc_status::FcStatusMessage,
     goal::{GoalMessage, PASS, STOP},
+    landing::{LandingCommand, LandingStatusMessage, PadAlignmentMessage, PadPhase, PadTarget},
     odom::OdomMessage,
+    reference::ReferenceMessage,
 };
+use nalgebra::{UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum RecoveryCommand {
-    Disarm = kind::DISARM,
-    Land = kind::LAND,
-}
+/// 起飞段总时限。
+const PAD_TAKEOFF_TIMEOUT: Duration = Duration::from_secs(8);
+/// 解锁、上锁与地面确认时限。
+const ARM_TIMEOUT: Duration = Duration::from_secs(30);
+const DISARM_TIMEOUT: Duration = Duration::from_secs(45);
+const GROUND_TIMEOUT: Duration = Duration::from_secs(30);
+/// 起飞段航向偏差上限与保持时长。
+const PAD_YAW_LIMIT_RAD: f64 = 10_f64 * std::f64::consts::PI / 180.;
+const PAD_YAW_ARRIVAL_RAD: f64 = 3_f64 * std::f64::consts::PI / 180.;
+const PAD_YAW_HOLD: Duration = Duration::from_secs(1);
+/// H 连续不可见的容忍时长；起飞段超时后按当前高度下降。
+const H_LOST_HOLD: Duration = Duration::from_secs(1);
+const H_LOST_PATIENCE: Duration = Duration::from_secs(3);
+/// 感知初始化时限与最多重启次数。
+const SENSING_TIMEOUT: Duration = Duration::from_secs(30);
+const SENSING_RETRIES: u8 = 2;
+/// 返场与降落段时限。
+const PAD_APPROACH_TIMEOUT: Duration = Duration::from_secs(30);
+const PAD_LAND_TIMEOUT: Duration = Duration::from_secs(45);
+/// 标准下降率（m/s）。
+const PAD_DESCENT_M_S: f64 = 0.3;
+const OPERATOR_CANCELLED: &str = "operator cancelled";
 
 #[derive(Clone, Copy)]
 enum Step {
     SendArm,
     AwaitArmed,
-    Takeoff,
-    Hover,
+    PadTakeoff { started: Instant, command: f64 },
+    SensingInit { retries: u8, started: Instant },
+    AwaitSensing { retries: u8, started: Instant },
+    HandoverFlight { after: f64 },
+    SensingTimeout { retries: u8 },
     RequestTrack { last_fc_report: Option<u64> },
     Navigate,
+    Hover,
+    WaypointStop,
     Hold,
     Dwell,
-    Acquire(TargetWindow),
-    RequestLanding,
-    AwaitDisarm,
+    PadApproach { started: Instant, command: f64 },
+    PadLand { started: Instant, command: f64 },
+    AwaitDisarm { command: f64 },
     Ground { first: f64, last: FcStatusMessage },
-    Recover { command: Option<RecoveryCommand> },
+    Recover,
     NeedsOperator,
     Complete,
     Interrupted,
 }
+
 impl Step {
     fn request_track(&mut self, mode: Mode, report: u64, stream_ready: bool) -> bool {
         let Self::RequestTrack { last_fc_report } = self else {
@@ -52,30 +83,50 @@ impl Step {
         }
         false
     }
+
     fn phase(self) -> Phase {
         match self {
             Self::SendArm | Self::AwaitArmed => Phase::Arm,
-            Self::Takeoff => Phase::Takeoff,
-            Self::Hover => Phase::Hover,
-            Self::RequestTrack { .. } | Self::Navigate => Phase::Navigate,
+            Self::PadTakeoff { .. } => Phase::PadTakeoff,
+            Self::SensingInit { .. } | Self::AwaitSensing { .. } | Self::HandoverFlight { .. } => {
+                Phase::SensingInit
+            }
+            Self::SensingTimeout { .. } => Phase::SensingTimeout,
+            Self::RequestTrack { .. } | Self::Navigate | Self::Hover => Phase::Flight,
+            Self::WaypointStop => Phase::WaypointStop,
             Self::Hold => Phase::Hold,
             Self::Dwell => Phase::Dwell,
-            Self::Acquire(_) => Phase::Acquire,
-            Self::RequestLanding | Self::AwaitDisarm => Phase::Land,
+            Self::PadApproach { .. } => Phase::PadApproach,
+            Self::PadLand { .. } | Self::AwaitDisarm { .. } => Phase::PadLand,
             Self::Ground { .. } => Phase::Ground,
-            Self::Recover { .. } => Phase::Recover,
+            Self::Recover => Phase::Recover,
             Self::NeedsOperator => Phase::NeedsOperator,
             Self::Complete => Phase::Complete,
             Self::Interrupted => Phase::Interrupted,
         }
     }
+
     fn timeout(self, dwell: f64) -> Duration {
         Duration::from_secs_f64(match self {
             Self::RequestTrack { .. } | Self::Navigate => 100.,
-            Self::RequestLanding | Self::AwaitDisarm => 45.,
-            Self::Dwell | Self::Hover => dwell * 2. + 30.,
+            Self::Dwell | Self::WaypointStop | Self::Hover => dwell * 2. + 30.,
             _ => 30.,
         })
+    }
+
+    fn is_pad(self) -> bool {
+        matches!(
+            self,
+            Self::SendArm
+                | Self::AwaitArmed
+                | Self::PadTakeoff { .. }
+                | Self::SensingInit { .. }
+                | Self::AwaitSensing { .. }
+                | Self::SensingTimeout { .. }
+                | Self::Hover
+                | Self::PadLand { .. }
+                | Self::AwaitDisarm { .. }
+        )
     }
 }
 
@@ -84,6 +135,27 @@ pub struct Receipt {
     #[serde(flatten)]
     pub mission: Mission,
     pub phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStop {
+    PadGround,
+    Ordinary { deadline: Instant },
+}
+
+impl ServiceStop {
+    pub fn complete(self, flight: &Flight, bus: &Bus) -> bool {
+        match self {
+            Self::PadGround => flight.phase().terminal(),
+            Self::Ordinary { deadline } => {
+                Instant::now() >= deadline
+                    || bus
+                        .fc
+                        .fresh()
+                        .is_some_and(|fc| fc.mode == Mode::Land.code())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,48 +183,89 @@ impl Mission {
         let offset = self.offset(i);
         std::array::from_fn(|axis| self.home[axis] + offset[axis])
     }
+    fn pad_target(&self) -> PadTarget {
+        let [x, y, z] = self.plan.pad_hold;
+        PadTarget { x, y, z }
+    }
 }
 
-#[derive(Clone, Copy)]
-struct TargetWindow {
-    latest: f64,
-    streak: Option<(f64, u32)>,
+fn held(since: &mut Option<Instant>, condition: bool, duration: Duration) -> bool {
+    if condition {
+        since.get_or_insert_with(Instant::now).elapsed() >= duration
+    } else {
+        *since = None;
+        false
+    }
 }
 
-impl TargetWindow {
-    fn new(start: f64) -> Self {
-        Self {
-            latest: start,
-            streak: None,
-        }
+fn wrap(angle: f64) -> f64 {
+    (angle + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
+
+fn yaw_of(quaternion: [f64; 4]) -> Option<f64> {
+    if !quaternion.iter().all(|v| v.is_finite()) {
+        return None;
     }
-    fn observe(
-        &mut self,
-        target: Option<firefly_pubsub::landing::LandingTargetMessage>,
-        now: f64,
-        session: u64,
-        team: u32,
-    ) -> bool {
-        let Some(t) = target.filter(|t| {
-            t.valid == 1
-                && t.session == session
-                && t.team == team
-                && (0.0..=0.25).contains(&(now - t.timestamp))
-                && (0.5..=1.).contains(&t.confidence)
-                && (0.0..=2.).contains(&t.reprojection_px)
-                && t.position.iter().all(|v| v.is_finite())
-        }) else {
-            self.streak = None;
-            return false;
-        };
-        if t.timestamp <= self.latest {
-            return false;
-        }
-        self.latest = t.timestamp;
-        let (first, count) = self.streak.get_or_insert((t.timestamp, 0));
-        *count += 1;
-        *count >= 3 && t.timestamp - *first >= 0.15
+    let q = nalgebra::Quaternion::new(quaternion[3], quaternion[0], quaternion[1], quaternion[2]);
+    if q.norm_squared() < 1e-6 {
+        return None;
     }
+    let forward = UnitQuaternion::new_normalize(q) * Vector3::x();
+    Some(forward.y.atan2(forward.x))
+}
+
+fn pad_phase(status: &LandingStatusMessage) -> Option<PadPhase> {
+    PadPhase::from_code(status.phase)
+}
+
+fn at_pad(status: &LandingStatusMessage, target: PadTarget, yaw0: Option<f64>) -> bool {
+    status.target_visible == 1
+        && matches!(
+            pad_phase(status),
+            Some(PadPhase::TakingOff | PadPhase::Holding)
+        )
+        && status.lateral_x.hypot(status.lateral_y) <= 0.05
+        && (status.height_m - target.z).abs() <= 0.05
+        && yaw0.is_some_and(|yaw0| wrap(status.yaw - yaw0).abs() <= PAD_YAW_ARRIVAL_RAD)
+}
+
+fn approach_ready(status: &LandingStatusMessage, target: PadTarget) -> bool {
+    status.target_visible == 1
+        && pad_phase(status) == Some(PadPhase::Holding)
+        && status.lateral_x.hypot(status.lateral_y) <= 0.15
+        && (status.height_m - target.z).abs() <= 0.05
+        && status.height_m <= 1.2
+        && status.reference_yaw.is_finite()
+}
+
+fn rotation_of(alignment: PadAlignmentMessage) -> UnitQuaternion<f64> {
+    let [x, y, z, w] = alignment.rotation;
+    UnitQuaternion::new_normalize(nalgebra::Quaternion::new(w, x, y, z))
+}
+
+fn references_match(
+    alignment: PadAlignmentMessage,
+    odom: ReferenceMessage,
+    pad: ReferenceMessage,
+) -> bool {
+    let rotation = rotation_of(alignment);
+    let p = Vector3::new(odom.position_x, odom.position_y, odom.position_z);
+    let v = Vector3::new(odom.velocity_x, odom.velocity_y, odom.velocity_z);
+    let p_pad = Vector3::new(pad.position_x, pad.position_y, pad.position_z);
+    let v_pad = Vector3::new(pad.velocity_x, pad.velocity_y, pad.velocity_z);
+    let (_, _, yaw) = rotation.euler_angles();
+    (odom.timestamp - pad.timestamp).abs() <= 0.1
+        && (rotation * p + Vector3::from(alignment.translation) - p_pad).norm() < 0.05
+        && (rotation * v - v_pad).norm() < 0.1
+        && wrap(odom.yaw + yaw - pad.yaw).abs() <= PAD_YAW_ARRIVAL_RAD
+}
+
+fn odom_handover_confirmed(fc: FcStatusMessage, after: f64, goal: f64) -> bool {
+    goal > 0.
+        && fc.timestamp > after
+        && fc.mode == Mode::Track.code()
+        && fc.pad_command_timestamp == 0.
+        && fc.tracked_odom_goal == goal
 }
 
 pub struct Flight {
@@ -162,6 +275,16 @@ pub struct Flight {
     sequence: u64,
     since: Option<f64>,
     goal: f64,
+    pad_yaw0: Option<f64>,
+    yaw_since: Option<Instant>,
+    lost_since: Option<Instant>,
+    sensing: Sensing,
+    alignment: Option<PadAlignmentMessage>,
+    prearm_command: Option<f64>,
+    supervisor: Supervisor,
+    track_request: Option<u64>,
+    pad_abort: Option<f64>,
+    return_requested: bool,
 }
 
 impl Flight {
@@ -173,18 +296,52 @@ impl Flight {
             sequence: nanos(),
             since: None,
             goal: 0.,
+            pad_yaw0: None,
+            yaw_since: None,
+            lost_since: None,
+            sensing: Sensing::default(),
+            alignment: None,
+            prearm_command: None,
+            supervisor: Supervisor::spawn(),
+            track_request: None,
+            pad_abort: None,
+            return_requested: false,
         }
     }
     pub fn resume(receipt: Receipt) -> Self {
+        let had_pad_command = matches!(
+            receipt.phase,
+            Phase::Arm
+                | Phase::PadTakeoff
+                | Phase::SensingInit
+                | Phase::SensingTimeout
+                | Phase::PadApproach
+                | Phase::PadLand
+        ) || (receipt.phase == Phase::Flight
+            && receipt.mission.plan.waypoints.is_empty());
         let mut flight = Self::new(receipt.mission);
-        if receipt.phase == Phase::NeedsOperator {
+        if receipt.phase == Phase::NeedsOperator
+            || flight.mission.reason.as_deref() == Some(OPERATOR_CANCELLED)
+        {
             flight.enter(Step::NeedsOperator);
         } else {
             flight.interrupt("daemon restarted during mission");
         }
+        if had_pad_command {
+            flight.pad_abort = Some(Self::command_stamp());
+        }
         flight
     }
     pub fn phase(&self) -> Phase {
+        if !self.mission.plan.waypoints.is_empty()
+            && self.mission.waypoint == self.mission.plan.waypoints.len()
+            && matches!(
+                self.step,
+                Step::RequestTrack { .. } | Step::Navigate | Step::WaypointStop | Step::Dwell
+            )
+        {
+            return Phase::Return;
+        }
         self.step.phase()
     }
     pub fn receipt(&self) -> Receipt {
@@ -198,13 +355,54 @@ impl Flight {
         self.entered = Instant::now();
         self.sequence = nanos().max(self.sequence + 1);
         self.since = None;
+        self.yaw_since = None;
+        self.lost_since = None;
+        self.track_request = None;
+        if !matches!(step, Step::Recover | Step::NeedsOperator) {
+            self.pad_abort = None;
+        }
+        if matches!(step, Step::NeedsOperator) {
+            self.mission
+                .reason
+                .get_or_insert_with(|| "operator intervention required".into());
+        }
     }
     pub fn interrupt(&mut self, reason: &str) {
         if matches!(self.step, Step::NeedsOperator) {
             return;
         }
         self.mission.reason.get_or_insert_with(|| reason.to_owned());
-        self.enter(Step::Recover { command: None });
+        if self.return_requested {
+            self.enter(Step::NeedsOperator);
+        } else {
+            self.enter(Step::Recover);
+        }
+    }
+    pub fn cancel(&mut self) {
+        self.mission
+            .reason
+            .get_or_insert_with(|| OPERATOR_CANCELLED.into());
+        self.return_requested = true;
+    }
+
+    pub fn request_return(&mut self) -> bool {
+        if matches!(
+            self.step,
+            Step::Hover
+                | Step::RequestTrack { .. }
+                | Step::Navigate
+                | Step::WaypointStop
+                | Step::Dwell
+                | Step::Hold
+                | Step::PadApproach { .. }
+                | Step::PadLand { .. }
+                | Step::AwaitDisarm { .. }
+                | Step::Ground { .. }
+        ) {
+            self.return_requested = true;
+            return true;
+        }
+        false
     }
     fn sustained(&mut self, condition: bool, stamp: f64, duration: f64) -> bool {
         if condition {
@@ -221,6 +419,9 @@ impl Flight {
             .get(self.mission.waypoint)
             .is_some_and(|w| w.arrival == Arrival::Pass)
     }
+    fn command_stamp() -> f64 {
+        nanos() as f64 / 1e9
+    }
     fn navigate(&mut self, reuse: bool) {
         self.enter(Step::RequestTrack {
             last_fc_report: None,
@@ -229,13 +430,569 @@ impl Flight {
             self.goal = (self.sequence as f64 / 1e9).max(self.goal.next_up());
         }
     }
-    fn finish_route(&mut self, stamp: f64) {
-        self.enter(if self.mission.plan.precision_land {
-            Step::Acquire(TargetWindow::new(stamp))
-        } else {
-            Step::RequestLanding
+    fn begin_landing(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        let command = Self::command_stamp();
+        bus.landing_command(
+            LandingCommand::Land {
+                descent_m_s: PAD_DESCENT_M_S,
+            },
+            command,
+        )?;
+        self.enter(Step::PadLand {
+            started: Instant::now(),
+            command,
         });
+        Ok(())
     }
+    fn begin_approach(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        let command = Self::command_stamp();
+        bus.landing_command(
+            LandingCommand::Hold {
+                target: self.approach_target(),
+            },
+            command,
+        )?;
+        self.enter(Step::PadApproach {
+            started: Instant::now(),
+            command,
+        });
+        if !bus.landing_active() {
+            self.goal = command.max(self.goal.next_up());
+        }
+        Ok(())
+    }
+
+    fn approach_target(&self) -> PadTarget {
+        PadTarget {
+            x: 0.,
+            y: 0.,
+            z: self.mission.pad_target().z.min(1.15),
+        }
+    }
+
+    fn approach_preview(
+        &mut self,
+        bus: &mut Bus,
+        status: LandingStatusMessage,
+        fc: FcStatusMessage,
+        command: f64,
+    ) -> firefly_error::Result<()> {
+        let window = Duration::from_millis(150);
+        let Some(alignment) = self.alignment else {
+            self.enter(Step::NeedsOperator);
+            return Ok(());
+        };
+        let rotation = rotation_of(alignment);
+        let target = self.approach_target();
+        let position = rotation.inverse()
+            * (Vector3::new(target.x, target.y, target.z) - Vector3::from(alignment.translation));
+        let mode = Mode::from_code(fc.mode);
+        if mode == Some(Mode::AttitudeFallback) {
+            self.request_hold(bus)?;
+        }
+        if !bus
+            .planner
+            .within(window)
+            .is_some_and(|p| p.goal_timestamp == self.goal)
+        {
+            bus.goal.publish(GoalMessage {
+                timestamp: self.goal,
+                position_x: position.x,
+                position_y: position.y,
+                position_z: position.z,
+                arrival: STOP,
+                ..Default::default()
+            })?;
+        }
+        let odom_ref = bus
+            .reference
+            .within(window)
+            .filter(|r| r.goal_timestamp == self.goal);
+        if mode == Some(Mode::Hold) && odom_ref.is_some() {
+            self.request_track(bus)?;
+        }
+        let paired = bus
+            .odom
+            .within(window)
+            .zip(bus.pad_odom.within(window))
+            .and_then(|(odom, pad)| {
+                let mapped = rotation
+                    * Vector3::new(odom.position_x, odom.position_y, odom.position_z)
+                    + Vector3::from(alignment.translation);
+                let height_error = (mapped.z - pad.position_z).abs();
+                ((odom.timestamp - pad.timestamp).abs() <= 0.05
+                    && speed(odom) <= 0.12
+                    && height_error < 0.2)
+                    .then_some((odom.timestamp, pad.timestamp, height_error))
+            });
+        let continuous =
+            odom_ref
+                .zip(bus.pad_reference.within(window))
+                .is_some_and(|(odom, pad)| {
+                    pad.goal_timestamp == command && references_match(alignment, odom, pad)
+                });
+        let ready = mode == Some(Mode::Track)
+            && status.command_timestamp == command
+            && approach_ready(&status, target)
+            && paired.is_some()
+            && continuous;
+        if self.sustained(ready, status.timestamp, 0.5)
+            && let Some((odom_stamp, pad_stamp, height_error)) = paired
+        {
+            bus.lease(true)?;
+            events::record_at(
+                bus,
+                &self.mission,
+                fc.timestamp,
+                json!({
+                    "kind": "handover", "direction": "to_pad", "stage": "requested",
+                    "command_timestamp": command,
+                    "pad_sample_timestamp": pad_stamp,
+                    "odom_sample_timestamp": odom_stamp,
+                    "height_error_m": height_error,
+                }),
+            );
+            self.since = None;
+        }
+        Ok(())
+    }
+    fn request_track(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        let Some(fc) = bus.fc.fresh() else {
+            return Ok(());
+        };
+        if self.track_request == Some(fc.sequence) || bus.pad_reference.fresh().is_none() {
+            return Ok(());
+        }
+        let command = match Mode::from_code(fc.mode) {
+            Some(Mode::ArmedGrounded | Mode::Hold) => kind::TRACK,
+            Some(Mode::AttitudeFallback) => kind::HOLD,
+            _ => return Ok(()),
+        };
+        self.sequence = nanos().max(self.sequence + 1);
+        bus.command(command, 0., self.sequence)?;
+        self.track_request = Some(fc.sequence);
+        Ok(())
+    }
+
+    fn request_hold(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        if let Some(fc) = bus.fc.fresh()
+            && self.track_request != Some(fc.sequence)
+        {
+            self.sequence = nanos().max(self.sequence + 1);
+            bus.command(kind::HOLD, 0., self.sequence)?;
+            self.track_request = Some(fc.sequence);
+        }
+        Ok(())
+    }
+    /// 交接 A：把 `pad ← odom` 随第一条飞行参考交给场地固定层与规划器。
+    fn handover(&mut self, bus: &mut Bus) -> firefly_error::Result<()> {
+        let window = Duration::from_millis(150);
+        let (Some(status), Some(odom), Some(attitude), Some(pad_odom)) = (
+            bus.landing.within(window),
+            bus.odom.within(window),
+            bus.attitude.within(window),
+            bus.pad_odom.within(window),
+        ) else {
+            return Ok(());
+        };
+        if status.target_visible != 1
+            || attitude.session == 0
+            || (pad_odom.timestamp - odom.timestamp).abs() > 0.05
+            || (status.timestamp - pad_odom.timestamp).abs() > 0.15
+        {
+            return Ok(());
+        }
+        let (Some(yaw_pad), Some(yaw_odom)) = (
+            yaw_of([
+                pad_odom.quat_x,
+                pad_odom.quat_y,
+                pad_odom.quat_z,
+                pad_odom.quat_w,
+            ]),
+            yaw_of([odom.quat_x, odom.quat_y, odom.quat_z, odom.quat_w]),
+        ) else {
+            return Ok(());
+        };
+        let pad = Vector3::new(
+            pad_odom.position_x,
+            pad_odom.position_y,
+            pad_odom.position_z,
+        );
+        let rotation = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw_pad - yaw_odom);
+        let position = Vector3::new(odom.position_x, odom.position_y, odom.position_z);
+        let translation = pad - rotation * position;
+        let home = rotation.inverse() * (-translation);
+        if !translation.iter().all(|v| v.is_finite()) || !home.iter().all(|v| v.is_finite()) {
+            return Ok(());
+        }
+        if self.alignment.is_none() || self.mission.session != attitude.session {
+            let q = rotation.coords;
+            let alignment = PadAlignmentMessage {
+                timestamp: odom.timestamp,
+                translation: translation.into(),
+                rotation: [q.x, q.y, q.z, q.w],
+            };
+            bus.alignment(alignment)?;
+            self.alignment = Some(alignment);
+            self.mission.home = home.into();
+            self.mission.home_quaternion = [odom.quat_x, odom.quat_y, odom.quat_z, odom.quat_w];
+            self.mission.session = attitude.session;
+            self.goal = (nanos() as f64 / 1e9).max(self.goal.next_up());
+        }
+        if self.mission.plan.waypoints.is_empty() {
+            self.enter(Step::Hover);
+            return Ok(());
+        }
+        self.publish_goal(bus)?;
+        let (Some(alignment), Some(pad_ref), Some(flight_ref)) = (
+            self.alignment,
+            bus.pad_reference.within(window),
+            bus.reference.within(window),
+        ) else {
+            return Ok(());
+        };
+        if flight_ref.goal_timestamp == self.goal
+            && references_match(alignment, flight_ref, pad_ref)
+            && let Some(fc) = bus.fc.within(window).filter(|fc| {
+                fc.mode == Mode::Track.code() && fc.pad_command_timestamp == pad_ref.goal_timestamp
+            })
+        {
+            bus.lease(false)?;
+            events::record_at(
+                bus,
+                &self.mission,
+                status.timestamp,
+                json!({
+                    "kind": "handover", "direction": "to_odom", "stage": "requested",
+                    "alignment_timestamp": alignment.timestamp,
+                    "translation": alignment.translation, "rotation_xyzw": alignment.rotation,
+                    "pad_reference_timestamp": pad_ref.timestamp,
+                    "odom_reference_timestamp": flight_ref.timestamp,
+                    "goal_timestamp": self.goal,
+                }),
+            );
+            self.enter(Step::HandoverFlight {
+                after: fc.timestamp,
+            });
+        }
+        Ok(())
+    }
+
+    fn handshake(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        use Step::{AwaitArmed, SendArm};
+        let Some(fc) = bus.fc.fresh() else {
+            self.interrupt("flight-controller telemetry stale during arm");
+            return Ok(());
+        };
+        let Some(mode) = Mode::from_code(fc.mode) else {
+            self.interrupt("unknown flight-controller mode during arm");
+            return Ok(());
+        };
+        match (self.step, mode) {
+            (SendArm, Mode::Disarmed) => {
+                let command = Self::command_stamp();
+                bus.landing_command(
+                    LandingCommand::Takeoff {
+                        target: self.mission.pad_target(),
+                    },
+                    command,
+                )?;
+                self.prearm_command = Some(command);
+                self.step = AwaitArmed;
+            }
+            (AwaitArmed, Mode::ArmedGrounded) => {
+                // 确认解锁后重新锁存飞控航向，预解锁测量继续用于位置反馈。
+                let command = Self::command_stamp();
+                bus.landing_command(
+                    LandingCommand::Takeoff {
+                        target: self.mission.pad_target(),
+                    },
+                    command,
+                )?;
+                self.enter(Step::PadTakeoff {
+                    started: Instant::now(),
+                    command,
+                });
+            }
+            (AwaitArmed, Mode::Disarmed) => {
+                if fc.can_arm == 1
+                    && bus
+                        .pad_reference
+                        .within(Duration::from_millis(150))
+                        .is_some_and(|r| Some(r.goal_timestamp) == self.prearm_command)
+                    && bus
+                        .landing
+                        .within(Duration::from_millis(150))
+                        .is_some_and(|s| {
+                            s.target_visible == 1
+                                && Some(s.command_timestamp) == self.prearm_command
+                        })
+                    && self.track_request != Some(fc.sequence)
+                {
+                    self.sequence = nanos().max(self.sequence + 1);
+                    bus.command(kind::ARM, 0., self.sequence)?;
+                    self.track_request = Some(fc.sequence);
+                }
+            }
+            _ => {
+                self.interrupt(&format!("unexpected FC {} during PadTakeoff", mode.name()));
+            }
+        }
+        Ok(())
+    }
+
+    fn takeoff_failed(
+        &mut self,
+        bus: &Bus,
+        status: &LandingStatusMessage,
+        started: Instant,
+    ) -> firefly_error::Result<bool> {
+        let deviation = self
+            .pad_yaw0
+            .is_some_and(|yaw0| wrap(status.yaw - yaw0).abs() > PAD_YAW_LIMIT_RAD);
+        let yaw_exceeded = held(&mut self.yaw_since, deviation, PAD_YAW_HOLD);
+        let lost = held(
+            &mut self.lost_since,
+            status.target_visible == 0,
+            H_LOST_HOLD,
+        );
+        if started.elapsed() >= PAD_TAKEOFF_TIMEOUT || yaw_exceeded || lost {
+            self.begin_landing(bus)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn tick_pad(&mut self, bus: &mut Bus) -> firefly_error::Result<()> {
+        let Some(status) = bus.landing.within(Duration::from_millis(500)) else {
+            if !matches!(self.step, Step::PadApproach { started, .. } if started.elapsed() < H_LOST_PATIENCE)
+            {
+                self.mission.attention = Some("landing status stale during pad phase".into());
+                if matches!(
+                    self.step,
+                    Step::PadTakeoff { .. }
+                        | Step::SensingInit { .. }
+                        | Step::AwaitSensing { .. }
+                        | Step::SensingTimeout { .. }
+                ) {
+                    self.interrupt("landing status stale during pad phase");
+                } else {
+                    self.enter(Step::NeedsOperator);
+                }
+            }
+            return Ok(());
+        };
+        let Some(fc) = bus.fc.fresh() else {
+            self.interrupt("flight-controller telemetry stale during pad phase");
+            return Ok(());
+        };
+        let Some(mode) = Mode::from_code(fc.mode) else {
+            self.interrupt("unknown flight-controller mode during pad phase");
+            return Ok(());
+        };
+        if mode == Mode::Disarmed {
+            self.interrupt("FC disarmed during pad phase");
+            return Ok(());
+        }
+        match self.step {
+            Step::PadTakeoff { started, command } => {
+                if self.pad_yaw0.is_none()
+                    && status.command_timestamp == command
+                    && status.target_visible == 1
+                    && status.reference_yaw.is_finite()
+                {
+                    self.pad_yaw0 = Some(status.reference_yaw);
+                }
+                if self.takeoff_failed(bus, &status, started)? {
+                    return Ok(());
+                }
+                if self.pad_yaw0.is_some() {
+                    self.request_track(bus)?;
+                }
+                if mode == Mode::Track && at_pad(&status, self.mission.pad_target(), self.pad_yaw0)
+                {
+                    self.supervisor
+                        .request(Action::Restart, &["firefly-rootslam", "depth"]);
+                    bus.depth_health.reset_streak();
+                    self.sensing.reset();
+                    self.enter(Step::SensingInit {
+                        retries: 0,
+                        started: Instant::now(),
+                    });
+                }
+            }
+            Step::SensingInit { retries, started } => {
+                if self.entered.elapsed() >= Duration::from_millis(200) {
+                    self.enter(Step::AwaitSensing { retries, started });
+                }
+            }
+            Step::AwaitSensing { retries, started } => {
+                if held(
+                    &mut self.lost_since,
+                    status.target_visible == 0,
+                    H_LOST_HOLD,
+                ) {
+                    self.begin_landing(bus)?;
+                } else if started.elapsed() >= SENSING_TIMEOUT {
+                    self.enter(Step::SensingTimeout { retries });
+                } else if self.sensing.observe(bus) {
+                    self.handover(bus)?;
+                }
+            }
+            Step::SensingTimeout { retries }
+                if self.entered.elapsed() >= Duration::from_millis(200) =>
+            {
+                if retries < SENSING_RETRIES {
+                    self.supervisor
+                        .request(Action::Restart, &["firefly-rootslam", "depth"]);
+                    bus.depth_health.reset_streak();
+                    self.sensing.reset();
+                    self.alignment = None;
+                    self.enter(Step::SensingInit {
+                        retries: retries + 1,
+                        started: Instant::now(),
+                    });
+                } else {
+                    self.begin_approach(bus)?;
+                }
+            }
+            Step::PadApproach { started, command } => {
+                let lost = held(
+                    &mut self.lost_since,
+                    status.target_visible == 0,
+                    H_LOST_PATIENCE,
+                );
+                if lost {
+                    self.enter(Step::NeedsOperator);
+                    return Ok(());
+                }
+                if started.elapsed() >= PAD_APPROACH_TIMEOUT {
+                    self.enter(Step::NeedsOperator);
+                } else if !bus.landing_active() {
+                    self.approach_preview(bus, status, fc, command)?;
+                } else if self.sustained(
+                    mode == Mode::Track
+                        && fc.pad_command_timestamp == command
+                        && status.command_timestamp == command
+                        && approach_ready(&status, self.approach_target()),
+                    status.timestamp,
+                    0.5,
+                ) {
+                    if !self.mission.plan.waypoints.is_empty() && self.alignment.is_some() {
+                        events::record_at(
+                            bus,
+                            &self.mission,
+                            fc.timestamp,
+                            json!({
+                                "kind": "handover", "direction": "to_pad", "stage": "confirmed",
+                                "command_timestamp": command,
+                            }),
+                        );
+                    }
+                    self.begin_landing(bus)?;
+                } else {
+                    self.request_track(bus)?;
+                }
+            }
+            Step::PadLand { started, command } => {
+                self.request_track(bus)?;
+                if mode == Mode::Track
+                    && status.touchdown == 1
+                    && status.target_visible == 1
+                    && status.command_timestamp == command
+                    && fc.can_disarm == 1
+                    && fc.pad_command_timestamp == command
+                {
+                    bus.command(kind::DISARM, 0., self.sequence)?;
+                    self.enter(Step::AwaitDisarm { command });
+                } else if status.target_visible == 0 && status.height_m > 0.3 {
+                    if held(&mut self.lost_since, true, H_LOST_HOLD) {
+                        self.enter(Step::NeedsOperator);
+                    }
+                } else {
+                    self.lost_since = None;
+                }
+                if started.elapsed() >= PAD_LAND_TIMEOUT
+                    && matches!(self.step, Step::PadLand { .. })
+                {
+                    self.enter(Step::NeedsOperator);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn await_disarm(&mut self, bus: &Bus, command: f64) -> firefly_error::Result<()> {
+        let window = Duration::from_millis(250);
+        let Some(fc) = bus.fc.within(window).filter(|fc| fc.timestamp.is_finite()) else {
+            self.interrupt("flight-controller telemetry stale during disarm");
+            return Ok(());
+        };
+        match Mode::from_code(fc.mode) {
+            Some(Mode::Disarmed) => {
+                self.enter(Step::Ground {
+                    first: fc.timestamp,
+                    last: fc,
+                });
+            }
+            Some(Mode::Track) => {
+                if fc.can_disarm == 1
+                    && fc.pad_command_timestamp == command
+                    && self.track_request != Some(fc.sequence)
+                    && bus.landing.within(window).is_some_and(|s| {
+                        s.target_visible == 1 && s.touchdown == 1 && s.command_timestamp == command
+                    })
+                {
+                    self.sequence = nanos().max(self.sequence + 1);
+                    bus.command(kind::DISARM, 0., self.sequence)?;
+                    self.track_request = Some(fc.sequence);
+                }
+            }
+            Some(Mode::Hold | Mode::AttitudeFallback) => self.request_track(bus)?,
+            _ => self.interrupt("FC left armed state during disarm"),
+        }
+        Ok(())
+    }
+
+    /// 连续上报 DISARMED 且序号/时间连续 0.75 s 才确认完成。
+    fn ground_report(&mut self, fc: FcStatusMessage) -> bool {
+        if Mode::from_code(fc.mode) != Some(Mode::Disarmed) {
+            self.interrupt("FC left DISARMED during Ground");
+            return false;
+        }
+        let Step::Ground { first, last } = &mut self.step else {
+            return false;
+        };
+        if fc.sequence != last.sequence || fc.timestamp != last.timestamp {
+            let gap = fc.timestamp - last.timestamp;
+            if fc.sequence != last.sequence.wrapping_add(1) || gap <= 0. || gap >= 0.75 {
+                *first = fc.timestamp;
+            }
+            *last = fc;
+            if fc.timestamp - *first >= 0.75 {
+                self.enter(if self.mission.reason.is_some() {
+                    Step::Interrupted
+                } else {
+                    Step::Complete
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ground(&mut self, bus: &Bus) {
+        let Some(fc) = bus.fc.fresh() else {
+            return;
+        };
+        if self.ground_report(fc) {
+            self.supervisor
+                .request(Action::Stop, &["firefly-rootslam", "depth"]);
+        }
+    }
+
     fn route(&mut self, bus: &Bus, pose: OdomMessage, mode: Mode) -> firefly_error::Result<()> {
         let i = self.mission.waypoint;
         let [x, y, z] = self.mission.point(i);
@@ -247,15 +1004,7 @@ impl Flight {
             r.goal_timestamp == self.goal && (pose.timestamp - r.timestamp).abs() < 0.5
         });
         if planner.is_none() {
-            bus.goal.publish(GoalMessage {
-                timestamp: self.goal,
-                position_x: x,
-                position_y: y,
-                position_z: z,
-                arrival: if passing { PASS } else { STOP },
-                next_position: self.mission.point(i + 1),
-                ..Default::default()
-            })?;
+            self.publish_goal(bus)?;
         }
         if let Some(fc) = bus.fc.fresh()
             && self
@@ -280,242 +1029,777 @@ impl Flight {
             pose.timestamp,
             0.5,
         ) {
-            self.enter(Step::Hold);
+            if i == self.mission.plan.waypoints.len() {
+                self.begin_approach(bus)?;
+            } else {
+                self.enter(Step::WaypointStop);
+            }
         }
         Ok(())
     }
+
+    fn publish_goal(&self, bus: &Bus) -> firefly_error::Result<()> {
+        let i = self.mission.waypoint;
+        let [x, y, z] = self.mission.point(i);
+        bus.goal.publish(GoalMessage {
+            timestamp: self.goal,
+            position_x: x,
+            position_y: y,
+            position_z: z,
+            arrival: if self.passing() { PASS } else { STOP },
+            next_position: self.mission.point(i + 1),
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    fn send_recovery_command(
+        &mut self,
+        bus: &Bus,
+        report: u64,
+        command: u8,
+    ) -> firefly_error::Result<()> {
+        if self.track_request != Some(report) {
+            self.sequence = nanos().max(self.sequence + 1);
+            bus.command(command, 0., self.sequence)?;
+            self.track_request = Some(report);
+        }
+        Ok(())
+    }
+
+    fn owns_pad(bus: &Bus) -> bool {
+        bus.landing_active()
+            || bus
+                .fc
+                .within(Duration::from_millis(250))
+                .is_some_and(|fc| fc.pad_command_timestamp > 0. && fc.mode != Mode::Disarmed.code())
+    }
+
+    fn suspended_status(&self, bus: &Bus) -> Option<LandingStatusMessage> {
+        bus.landing.within(Duration::from_millis(250)).filter(|s| {
+            pad_phase(s) == Some(PadPhase::Fault) && Some(s.command_timestamp) == self.pad_abort
+        })
+    }
+
+    fn suspend_pad(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        let command = *self.pad_abort.get_or_insert_with(Self::command_stamp);
+        if self.suspended_status(bus).is_none() {
+            bus.landing_command(LandingCommand::Abort, command)?;
+        }
+        Ok(())
+    }
+
+    fn recover_pad(
+        &mut self,
+        bus: &Bus,
+        fc: FcStatusMessage,
+        mode: Mode,
+    ) -> firefly_error::Result<()> {
+        let Some(status) = self
+            .suspended_status(bus)
+            .filter(|s| s.target_visible == 1 && s.command_timestamp == fc.pad_command_timestamp)
+        else {
+            return Ok(());
+        };
+        if !bus
+            .pad_odom
+            .within(Duration::from_millis(250))
+            .is_some_and(|p| p.is_initialized && (p.timestamp - status.timestamp).abs() <= 0.25)
+        {
+            return Ok(());
+        }
+        match mode {
+            Mode::ArmedGrounded if fc.can_disarm == 1 => {
+                self.send_recovery_command(bus, fc.sequence, kind::DISARM)
+            }
+            Mode::Track if status.height_m.is_finite() => self.begin_landing(bus),
+            Mode::Hold | Mode::AttitudeFallback => self.request_track(bus),
+            _ => Ok(()),
+        }
+    }
+
     fn recovery(&mut self, bus: &Bus) -> firefly_error::Result<()> {
-        let mode = bus.fc.fresh().and_then(|fc| Mode::from_code(fc.mode));
-        if matches!(self.step, Step::Recover { .. })
-            && (mode == Some(Mode::AttitudeFallback)
-                || self.entered.elapsed() >= Duration::from_secs(45))
+        let pad = Self::owns_pad(bus);
+        let fc = bus
+            .fc
+            .within(Duration::from_millis(250))
+            .filter(|fc| fc.timestamp.is_finite());
+        let mode = fc.and_then(|fc| Mode::from_code(fc.mode));
+        if let Some(fc) = fc.filter(|_| mode == Some(Mode::Disarmed)) {
+            self.enter(Step::Ground {
+                first: fc.timestamp,
+                last: fc,
+            });
+            return Ok(());
+        }
+        if matches!(self.step, Step::NeedsOperator) {
+            return Ok(());
+        }
+        if self.entered.elapsed() >= PAD_LAND_TIMEOUT
+            || (!pad && mode == Some(Mode::AttitudeFallback))
         {
             self.mission.attention = Some(format!(
                 "disarm unconfirmed, FC {}",
                 mode.map_or("unavailable", Mode::name)
             ));
             self.enter(Step::NeedsOperator);
+            return Ok(());
         }
-        if let Some(fc) = bus.fc.fresh() {
-            let command = match mode {
-                _ if matches!(self.step, Step::NeedsOperator) => None,
-                Some(Mode::ArmedGrounded) => Some(RecoveryCommand::Disarm),
-                Some(Mode::Takeoff | Mode::Hold | Mode::Track) => Some(RecoveryCommand::Land),
-                _ => None,
-            };
-            if let Some(kind) = command {
-                if matches!(self.step, Step::Recover { command: last } if last != command) {
-                    self.sequence = nanos().max(self.sequence + 1);
-                }
-                bus.command(kind as u8, 0., self.sequence)?;
-            }
-            if let Step::Recover { command: last } = &mut self.step {
-                *last = command;
-            }
-            if self.sustained(fc.mode == Mode::Disarmed.code(), fc.timestamp, 0.75) {
-                self.enter(Step::Interrupted);
-            }
-        } else {
-            self.since = None;
+        let (Some(fc), Some(mode)) = (fc, mode) else {
+            return Ok(());
+        };
+        if pad {
+            return self.recover_pad(bus, fc, mode);
         }
-        Ok(())
+        if self.pad_abort.is_some() {
+            self.enter(Step::NeedsOperator);
+            return Ok(());
+        }
+        match mode {
+            Mode::ArmedGrounded => self.send_recovery_command(bus, fc.sequence, kind::DISARM),
+            Mode::Takeoff | Mode::Hold | Mode::Track => {
+                self.send_recovery_command(bus, fc.sequence, kind::LAND)
+            }
+            _ => Ok(()),
+        }
     }
-    fn handshake(
-        &mut self,
-        mode: Mode,
-        send: impl FnOnce(u8, u64) -> firefly_error::Result<()>,
-    ) -> firefly_error::Result<()> {
-        use Step::{AwaitArmed, AwaitDisarm, RequestLanding, SendArm};
-        match (self.step, mode) {
-            (SendArm | AwaitArmed, Mode::ArmedGrounded) => self.enter(Step::Takeoff),
-            (SendArm, Mode::Disarmed) => {
-                send(kind::ARM, self.sequence)?;
-                self.step = AwaitArmed;
-            }
-            (RequestLanding | AwaitDisarm, Mode::Hold) => {
-                if matches!(self.step, AwaitDisarm) {
-                    self.sequence = nanos().max(self.sequence + 1);
-                }
-                send(
-                    if self.mission.plan.precision_land {
-                        kind::PRECISION_LAND
+
+    pub fn prepare_stop(&mut self, bus: &Bus) -> ServiceStop {
+        if self.pad_abort.is_some()
+            || Self::owns_pad(bus)
+            || self.step.is_pad()
+            || matches!(self.step, Step::HandoverFlight { .. })
+        {
+            self.await_stop_ground();
+            return ServiceStop::PadGround;
+        }
+        if !matches!(
+            self.step,
+            Step::Recover | Step::NeedsOperator | Step::Ground { .. }
+        ) {
+            self.interrupt("service stopping");
+        }
+        ServiceStop::Ordinary {
+            deadline: Instant::now() + Duration::from_secs(2),
+        }
+    }
+
+    pub fn await_stop_ground(&mut self) {
+        self.mission
+            .reason
+            .get_or_insert_with(|| "service stopping".into());
+        if !matches!(self.step, Step::NeedsOperator | Step::Ground { .. })
+            && !self.phase().terminal()
+        {
+            self.enter(Step::NeedsOperator);
+        }
+    }
+
+    /// Finalize an isolated simulation whose provider is being torn down.
+    pub fn finish_hil(&mut self) {
+        self.mission
+            .reason
+            .get_or_insert_with(|| "USB HIL session ended".into());
+        self.enter(Step::Interrupted);
+    }
+
+    fn tick_flight(&mut self, bus: &Bus) -> firefly_error::Result<()> {
+        let phase = self.phase();
+        if self.return_requested
+            && !matches!(self.step, Step::Hold)
+            && self.mission.waypoint < self.mission.plan.waypoints.len()
+        {
+            self.mission.waypoint = self.mission.plan.waypoints.len();
+            self.navigate(false);
+        }
+        if self.entered.elapsed() > self.step.timeout(self.mission.plan.hover_seconds) {
+            if matches!(self.step, Step::Hold) {
+                if bus.navigation().is_some_and(|(_, session, mode)| {
+                    session == self.mission.session && matches!(mode, Mode::Track | Mode::Hold)
+                }) {
+                    if self.mission.plan.waypoints.is_empty() {
+                        self.begin_approach(bus)?;
                     } else {
-                        kind::LAND
-                    },
-                    self.sequence,
-                )?;
-                self.step = RequestLanding;
-            }
-            _ => (),
-        }
-        Ok(())
-    }
-
-    /// Consume the FC acknowledgement and its uninterrupted post-landing status stream.
-    fn observe_landing(&mut self, fc: FcStatusMessage) -> bool {
-        let mode = Mode::from_code(fc.mode);
-        match (&mut self.step, mode) {
-            (Step::RequestLanding | Step::AwaitDisarm, Some(Mode::Land)) => {
-                self.step = Step::AwaitDisarm;
-            }
-            (Step::RequestLanding, Some(Mode::Disarmed)) => {
-                self.interrupt("disarmed before landing acknowledgement");
-            }
-            (Step::AwaitDisarm, Some(Mode::Disarmed)) => {
-                self.enter(Step::Ground {
-                    first: fc.timestamp,
-                    last: fc,
-                });
-            }
-            (Step::Ground { first, last }, Some(Mode::Disarmed)) => {
-                if fc.sequence != last.sequence || fc.timestamp != last.timestamp {
-                    let gap = fc.timestamp - last.timestamp;
-                    if fc.sequence != last.sequence.wrapping_add(1) || gap <= 0. || gap >= 0.75 {
-                        *first = fc.timestamp;
+                        self.return_requested = true;
+                        self.mission.waypoint = self.mission.plan.waypoints.len();
+                        self.navigate(false);
                     }
-                    *last = fc;
-                    if fc.timestamp - *first >= 0.75 {
-                        self.enter(Step::Complete);
-                    }
+                } else {
+                    self.enter(Step::NeedsOperator);
                 }
+            } else if self.return_requested {
+                self.enter(Step::NeedsOperator);
+            } else {
+                self.enter(Step::Hold);
             }
-            (Step::Ground { .. }, _) => self.interrupt("FC left DISARMED during Ground"),
-            _ => return false,
-        }
-        true
-    }
-
-    pub fn tick(&mut self, bus: &mut Bus, team: u32) -> firefly_error::Result<()> {
-        use Phase::{Acquire, Ground, Land, Recover, Takeoff};
-        let phase = self.phase();
-        let landing_in_progress = matches!(phase, Recover | Phase::NeedsOperator)
-            && bus
-                .fc
-                .fresh()
-                .is_some_and(|fc| fc.mode == Mode::Land.code());
-        bus.lease(
-            self.mission.plan.precision_land
-                && (matches!(phase, Takeoff | Acquire | Land) || landing_in_progress),
-        )?;
-        if matches!(phase, Recover | Phase::NeedsOperator) {
-            return self.recovery(bus);
-        }
-        let dwell = self.mission.plan.hover_seconds;
-        if self.entered.elapsed() > self.step.timeout(dwell) {
-            let mode = bus.fc.fresh().and_then(|fc| Mode::from_code(fc.mode));
-            self.interrupt(&format!(
-                "{phase:?} timed out, FC {}",
-                mode.map_or("unavailable", Mode::name)
-            ));
             return Ok(());
         }
-        if matches!(phase, Land | Ground) {
-            let Some(fc) = bus.fc.fresh().filter(|fc| fc.timestamp.is_finite()) else {
-                self.interrupt("flight-controller telemetry stale during landing");
-                return Ok(());
-            };
-            if phase == Land
-                && fc.mode == Mode::Land.code()
-                && bus
-                    .attitude
-                    .fresh()
-                    .is_some_and(|a| a.session != self.mission.session)
-            {
-                self.interrupt("VIO session changed");
-                return Ok(());
-            }
-            if self.observe_landing(fc) {
-                return Ok(());
-            }
-        }
-        self.tick_navigation(bus, team)
-    }
-
-    fn tick_navigation(&mut self, bus: &Bus, team: u32) -> firefly_error::Result<()> {
-        use Phase::{
-            Acquire, Arm, Complete, Dwell, Ground, Hold, Hover, Interrupted, Land, Navigate,
-            Recover, Takeoff,
-        };
-        let phase = self.phase();
-        let dwell = self.mission.plan.hover_seconds;
         let Some((pose, session, mode)) = bus.navigation() else {
-            self.interrupt("navigation or flight-controller telemetry stale");
+            if !matches!(self.step, Step::Hold) {
+                self.enter(Step::Hold);
+            }
             return Ok(());
-        };
-        let expected = match phase {
-            Arm => matches!(mode, Mode::Disarmed | Mode::ArmedGrounded),
-            Takeoff => matches!(mode, Mode::ArmedGrounded | Mode::Takeoff | Mode::Hold),
-            Hover | Acquire | Dwell => mode == Mode::Hold,
-            Navigate | Hold => matches!(mode, Mode::Hold | Mode::Track),
-            Land => matches!(mode, Mode::Disarmed | Mode::Hold | Mode::Land),
-            _ => false,
         };
         if session != self.mission.session {
-            self.interrupt("VIO session changed");
+            self.mission.attention = Some("VIO session changed".into());
+            self.enter(Step::NeedsOperator);
             return Ok(());
         }
-        if !expected {
+        if mode == Mode::AttitudeFallback {
+            if !matches!(self.step, Step::Hold) {
+                self.enter(Step::Hold);
+            }
+            self.request_hold(bus)?;
+            return Ok(());
+        }
+        if !matches!(mode, Mode::Hold | Mode::Track) {
             self.interrupt(&format!("unexpected FC {} during {phase:?}", mode.name()));
             return Ok(());
         }
-        match phase {
-            Arm | Land => {
-                self.handshake(mode, |command, sequence| bus.command(command, 0., sequence))?;
+        let step = self.step;
+        match step {
+            Step::Hover
+                if self.return_requested
+                    || self.entered.elapsed().as_secs_f64() >= self.mission.plan.hover_seconds =>
+            {
+                self.begin_approach(bus)?;
             }
-            Takeoff if mode == Mode::Hold => {
-                self.enter(Step::Hover);
-            }
-            Takeoff if mode == Mode::ArmedGrounded => {
-                bus.command(kind::TAKEOFF, self.mission.plan.altitude, self.sequence)?;
-            }
-            Hover if self.sustained(true, pose.timestamp, dwell) => {
-                if self.mission.plan.waypoints.is_empty() {
-                    self.finish_route(pose.timestamp);
-                } else {
-                    self.navigate(false);
+            Step::Hover => self.request_track(bus)?,
+            Step::Navigate if mode == Mode::Hold || bus.heartbeat.fresh().is_none() => {
+                self.enter(Step::Hold);
+                if mode == Mode::Track {
+                    bus.command(kind::HOLD, 0., self.sequence)?;
                 }
             }
-            Navigate => self.route(bus, pose, mode)?,
-            Hold if mode == Mode::Track => bus.command(kind::HOLD, 0., self.sequence)?,
-            Hold => self.enter(Step::Dwell),
-            Dwell if self.sustained(true, pose.timestamp, dwell) => {
+            Step::RequestTrack { .. } | Step::Navigate => self.route(bus, pose, mode)?,
+            Step::Hold if self.mission.plan.waypoints.is_empty() => self.enter(Step::Hover),
+            Step::Hold if bus.heartbeat.fresh().is_some() => self.navigate(true),
+            Step::WaypointStop if mode == Mode::Track => {
+                bus.command(kind::HOLD, 0., self.sequence)?;
+            }
+            Step::WaypointStop => self.enter(Step::Dwell),
+            Step::Dwell
+                if self.sustained(true, pose.timestamp, self.mission.plan.hover_seconds) =>
+            {
                 if self.mission.waypoint == self.mission.plan.waypoints.len() {
-                    self.finish_route(pose.timestamp);
+                    self.begin_approach(bus)?;
                 } else {
                     self.mission.waypoint += 1;
                     self.navigate(false);
                 }
             }
-            Acquire => {
-                if let Step::Acquire(window) = &mut self.step
-                    && window.observe(
-                        bus.target.fresh(),
-                        pose.timestamp,
-                        self.mission.session,
-                        team,
-                    )
-                {
-                    self.enter(Step::RequestLanding);
-                }
-            }
-            Takeoff
-            | Hover
-            | Dwell
-            | Ground
-            | Recover
-            | Complete
-            | Interrupted
-            | Phase::NeedsOperator => (),
+            _ => {}
         }
         Ok(())
+    }
+
+    fn confirm_handover(&mut self, bus: &Bus, after: f64) {
+        let window = Duration::from_millis(150);
+        if let Some(fc) = bus
+            .fc
+            .within(window)
+            .filter(|fc| odom_handover_confirmed(*fc, after, self.goal))
+            && bus
+                .reference
+                .within(window)
+                .is_some_and(|r| r.goal_timestamp == self.goal)
+        {
+            events::record_at(
+                bus,
+                &self.mission,
+                fc.timestamp,
+                json!({
+                    "kind": "handover", "direction": "to_odom", "stage": "confirmed",
+                    "goal_timestamp": fc.tracked_odom_goal,
+                }),
+            );
+            self.navigate(true);
+        } else if self.entered.elapsed() >= Duration::from_secs(1) {
+            self.enter(Step::NeedsOperator);
+        }
+    }
+
+    pub fn tick(&mut self, bus: &mut Bus, _team: u32) -> firefly_error::Result<()> {
+        self.tick_state(bus)?;
+        if matches!(self.step, Step::Recover | Step::NeedsOperator)
+            && (self.pad_abort.is_some() || Self::owns_pad(bus))
+        {
+            self.suspend_pad(bus)?;
+        }
+        Ok(())
+    }
+
+    fn tick_state(&mut self, bus: &mut Bus) -> firefly_error::Result<()> {
+        bus.lease(
+            self.step.is_pad()
+                || (matches!(self.step, Step::PadApproach { .. }) && bus.landing_active())
+                || (matches!(
+                    self.step,
+                    Step::Recover | Step::NeedsOperator | Step::Ground { .. }
+                ) && Self::owns_pad(bus))
+                || (matches!(self.step, Step::Hold) && self.mission.plan.waypoints.is_empty()),
+        )?;
+        if self.mission.reason.as_deref() == Some(OPERATOR_CANCELLED) {
+            match self.step {
+                Step::SendArm => {
+                    self.enter(Step::Interrupted);
+                    return Ok(());
+                }
+                Step::AwaitArmed => {
+                    if self.entered.elapsed() >= ARM_TIMEOUT {
+                        self.enter(Step::NeedsOperator);
+                        return Ok(());
+                    }
+                    if let Some(fc) = bus.fc.fresh() {
+                        if fc.mode == Mode::ArmedGrounded.code() {
+                            return self.begin_landing(bus);
+                        }
+                        if fc.mode == Mode::Disarmed.code()
+                            && self.track_request != Some(fc.sequence)
+                        {
+                            self.enter(Step::Ground {
+                                first: fc.timestamp,
+                                last: fc,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                Step::PadTakeoff { .. }
+                | Step::SensingInit { .. }
+                | Step::AwaitSensing { .. }
+                | Step::SensingTimeout { .. } => {
+                    return self.begin_landing(bus);
+                }
+                _ => {}
+            }
+        }
+        match self.step {
+            Step::SendArm | Step::AwaitArmed => {
+                if self.entered.elapsed() >= ARM_TIMEOUT {
+                    self.interrupt("arm timed out");
+                } else {
+                    self.handshake(bus)?;
+                }
+                Ok(())
+            }
+            Step::PadTakeoff { .. }
+            | Step::SensingInit { .. }
+            | Step::AwaitSensing { .. }
+            | Step::SensingTimeout { .. }
+            | Step::PadApproach { .. }
+            | Step::PadLand { .. } => self.tick_pad(bus),
+            Step::HandoverFlight { after } => {
+                self.confirm_handover(bus, after);
+                Ok(())
+            }
+            Step::AwaitDisarm { command } => {
+                if self.entered.elapsed() >= DISARM_TIMEOUT {
+                    self.enter(Step::NeedsOperator);
+                } else {
+                    self.await_disarm(bus, command)?;
+                }
+                Ok(())
+            }
+            Step::Ground { .. } => {
+                if self.entered.elapsed() >= GROUND_TIMEOUT {
+                    self.interrupt("Ground timed out");
+                } else {
+                    self.ground(bus);
+                }
+                Ok(())
+            }
+            Step::RequestTrack { .. }
+            | Step::Navigate
+            | Step::Hover
+            | Step::Hold
+            | Step::WaypointStop
+            | Step::Dwell => self.tick_flight(bus),
+            Step::Recover | Step::NeedsOperator => self.recovery(bus),
+            Step::Complete | Step::Interrupted => Ok(()),
+        }
     }
 }
 
 #[cfg(test)]
 mod contract {
-    use super::{Flight, Mode, Phase, Receipt, Step, TargetWindow, kind};
-    use firefly_mission::Phase::*;
-    use firefly_pubsub::{fc_status::FcStatusMessage, landing::LandingTargetMessage};
+    use super::{
+        Flight, Mission, Mode, Phase, Receipt, ServiceStop, Step, at_pad, odom_handover_confirmed,
+    };
+    use firefly_mission::{Arrival, Plan};
+    use firefly_pubsub::fc_status::FcStatusMessage;
+    use firefly_pubsub::landing::{LandingStatusMessage, PadPhase};
+    use std::time::Instant;
+
+    #[test]
+    fn outbound_handover_requires_fresh_ack_of_checked_goal() {
+        let mut fc = FcStatusMessage {
+            timestamp: 2.,
+            mode: Mode::Track.code(),
+            ..Default::default()
+        };
+        assert!(!odom_handover_confirmed(fc, 1., 42.));
+        fc.tracked_odom_goal = 41.;
+        assert!(!odom_handover_confirmed(fc, 1., 42.));
+        fc.tracked_odom_goal = 42.;
+        assert!(!odom_handover_confirmed(fc, 2., 42.));
+        fc.pad_command_timestamp = 10.;
+        assert!(!odom_handover_confirmed(fc, 1., 42.));
+        fc.pad_command_timestamp = 0.;
+        assert!(odom_handover_confirmed(fc, 1., 42.));
+    }
+
+    use super::{Bus, H_LOST_HOLD, LandingCommand, OdomMessage, PAD_LAND_TIMEOUT, kind};
+    use firefly_pubsub::{
+        activity::{ACTIVITY_TOPIC, ActivityReceiver, LANDING},
+        command::CommandMessage,
+        fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC},
+        landing::{
+            LANDING_COMMAND_TOPIC, LANDING_STATUS_TOPIC, LandingCommandMessage, PAD_ODOMETRY_TOPIC,
+        },
+        publish::Publisher,
+        request::MissionRequest,
+        subscriber::Subscriber,
+    };
+    use iceoryx2::prelude::{Config, NodeBuilder, ipc};
+
+    struct PadRig {
+        bus: Bus,
+        fc: Publisher<FcStatusMessage>,
+        status: Publisher<LandingStatusMessage>,
+        odom: Publisher<OdomMessage>,
+        landing: Subscriber<LandingCommandMessage>,
+        commands: Subscriber<CommandMessage>,
+        activity: ActivityReceiver,
+    }
+
+    impl PadRig {
+        fn new(label: &str) -> Self {
+            let mut config = Config::default();
+            config.global.prefix = format!("ffpad{}-{label}-", std::process::id())
+                .as_str()
+                .try_into()
+                .unwrap();
+            let node = NodeBuilder::new()
+                .config(&config)
+                .create::<ipc::Service>()
+                .unwrap();
+            Self {
+                bus: Bus::open_on(&node).unwrap(),
+                fc: Publisher::with_topic_buffer_publishers(
+                    &node,
+                    FC_STATUS_TOPIC,
+                    Some(FC_STATUS_BUFFER_SIZE),
+                    Some(1),
+                )
+                .unwrap(),
+                status: Publisher::with_topic_and_buffer(&node, LANDING_STATUS_TOPIC, Some(2))
+                    .unwrap(),
+                odom: Publisher::with_topic(&node, PAD_ODOMETRY_TOPIC).unwrap(),
+                landing: Subscriber::with_topic(&node, LANDING_COMMAND_TOPIC).unwrap(),
+                commands: CommandMessage::subscriber(&node).unwrap(),
+                activity: ActivityReceiver::open(&node, ACTIVITY_TOPIC).unwrap(),
+            }
+        }
+
+        fn tick(&mut self, flight: &mut Flight) {
+            self.bus.pump().unwrap();
+            flight.tick(&mut self.bus, 0).unwrap();
+        }
+
+        fn next_pad(&self) -> LandingCommandMessage {
+            *self.landing.receive().unwrap().unwrap()
+        }
+    }
+
+    #[test]
+    fn pad_recovery_and_service_stop_use_pad_without_vio() {
+        let mut rig = PadRig::new("resume");
+        let mut flight = Flight::new(mission());
+        flight.enter(Step::PadTakeoff {
+            started: Instant::now(),
+            command: 1.,
+        });
+        rig.status
+            .publish(LandingStatusMessage {
+                timestamp: 1.,
+                ..Default::default()
+            })
+            .unwrap();
+        rig.tick(&mut flight);
+        let abort = rig.next_pad();
+        assert!(matches!(
+            LandingCommand::decode(&abort),
+            Some(LandingCommand::Abort)
+        ));
+        assert!(rig.bus.landing_active());
+        assert_eq!(flight.phase(), Phase::Recover);
+        assert!(rig.commands.receive().unwrap().is_none());
+
+        rig.status
+            .publish(LandingStatusMessage {
+                timestamp: 2.,
+                phase: PadPhase::Fault.code(),
+                command_timestamp: abort.timestamp,
+                target_visible: 1,
+                height_m: 0.9,
+                ..Default::default()
+            })
+            .unwrap();
+        rig.fc
+            .publish(FcStatusMessage {
+                timestamp: 2.,
+                sequence: 5,
+                mode: Mode::Track.code(),
+                pad_command_timestamp: abort.timestamp,
+                ..Default::default()
+            })
+            .unwrap();
+        rig.tick(&mut flight);
+        assert_eq!(flight.phase(), Phase::Recover);
+        assert!(rig.landing.receive().unwrap().is_none());
+        rig.odom
+            .publish(OdomMessage {
+                timestamp: 2.,
+                is_initialized: true,
+                ..Default::default()
+            })
+            .unwrap();
+        rig.tick(&mut flight);
+        assert_eq!(flight.phase(), Phase::PadLand);
+        let land = rig.next_pad();
+        assert!(matches!(
+            LandingCommand::decode(&land),
+            Some(LandingCommand::Land { .. })
+        ));
+        assert!(rig.commands.receive().unwrap().is_none());
+
+        let stopping = flight.prepare_stop(&rig.bus);
+        rig.tick(&mut flight);
+        assert!(!stopping.complete(&flight, &rig.bus));
+        assert_eq!(flight.phase(), Phase::NeedsOperator);
+        let stop = rig.next_pad();
+        assert!(matches!(
+            LandingCommand::decode(&stop),
+            Some(LandingCommand::Abort)
+        ));
+        assert!(stop.timestamp > land.timestamp && rig.bus.landing_active());
+        rig.status
+            .publish(LandingStatusMessage {
+                timestamp: 3.,
+                phase: PadPhase::Fault.code(),
+                command_timestamp: stop.timestamp,
+                target_visible: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        rig.tick(&mut flight);
+        assert!(!stopping.complete(&flight, &rig.bus));
+        assert_eq!(flight.phase(), Phase::NeedsOperator);
+        assert!(rig.landing.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn pad_service_stop_renews_real_lease_until_disarm_is_confirmed() {
+        use std::time::Duration;
+        let mut rig = PadRig::new("stop");
+        let mut flight = Flight::new(mission());
+        let (supervisor, sensor_requests) = super::Supervisor::test_channel();
+        flight.supervisor = supervisor;
+        flight.enter(Step::PadLand {
+            started: Instant::now(),
+            command: 1.,
+        });
+        rig.bus.lease(true).unwrap();
+        assert!(rig.activity.poll(LANDING).unwrap());
+        let stopping = flight.prepare_stop(&rig.bus);
+        assert!(stopping == ServiceStop::PadGround);
+        rig.tick(&mut flight);
+        let abort = rig.next_pad();
+        assert!(matches!(
+            LandingCommand::decode(&abort),
+            Some(LandingCommand::Abort)
+        ));
+
+        let started = Instant::now();
+        let mut sequence = 1;
+        while started.elapsed() <= Duration::from_millis(1200) {
+            let timestamp = 2. + started.elapsed().as_secs_f64();
+            rig.fc
+                .publish(FcStatusMessage {
+                    timestamp,
+                    sequence,
+                    mode: Mode::Track.code(),
+                    pad_command_timestamp: abort.timestamp,
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.status
+                .publish(LandingStatusMessage {
+                    timestamp,
+                    phase: PadPhase::Fault.code(),
+                    command_timestamp: abort.timestamp,
+                    target_visible: 1,
+                    height_m: 0.9,
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.odom
+                .publish(OdomMessage {
+                    timestamp,
+                    is_initialized: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.tick(&mut flight);
+            assert!(rig.bus.navigation().is_none());
+            assert!(flight.suspended_status(&rig.bus).is_some());
+            assert!(!stopping.complete(&flight, &rig.bus));
+            assert!(rig.activity.poll(LANDING).unwrap());
+            assert!(rig.commands.receive().unwrap().is_none());
+            assert!(sensor_requests.try_recv().is_err());
+            sequence += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        for i in 0_u32..=8 {
+            rig.fc
+                .publish(FcStatusMessage {
+                    timestamp: 4. + f64::from(i) / 10.,
+                    sequence: sequence + u64::from(i),
+                    mode: Mode::Disarmed.code(),
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.tick(&mut flight);
+            assert_eq!(stopping.complete(&flight, &rig.bus), i == 8);
+            assert!(rig.activity.poll(LANDING).unwrap());
+        }
+        assert_eq!(flight.phase(), Phase::Interrupted);
+        assert!(matches!(
+            sensor_requests.try_recv(),
+            Ok((super::Action::Stop, _))
+        ));
+        rig.bus.lease(false).unwrap();
+        assert!(!rig.activity.poll(LANDING).unwrap());
+        assert!(matches!(
+            LandingCommand::decode(&rig.next_pad()),
+            Some(LandingCommand::Release)
+        ));
+    }
+
+    #[test]
+    fn pad_land_exits_issue_abort_for_h_loss_and_timeout() {
+        let mut rig = PadRig::new("loss");
+        let mut flight = Flight::new(mission());
+        for (i, (elapsed, h_lost)) in [(std::time::Duration::ZERO, true), (PAD_LAND_TIMEOUT, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let time = 5. + f64::from(u32::try_from(i).unwrap());
+            flight.enter(Step::PadLand {
+                started: Instant::now().checked_sub(elapsed).unwrap(),
+                command: 2.,
+            });
+            if h_lost {
+                flight.lost_since = Instant::now().checked_sub(H_LOST_HOLD);
+            }
+            rig.fc
+                .publish(FcStatusMessage {
+                    timestamp: time,
+                    mode: Mode::Track.code(),
+                    pad_command_timestamp: 2.,
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.status
+                .publish(LandingStatusMessage {
+                    timestamp: time,
+                    phase: PadPhase::Landing.code(),
+                    command_timestamp: 2.,
+                    target_visible: u32::from(!h_lost),
+                    height_m: 0.9,
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.tick(&mut flight);
+            assert_eq!(flight.phase(), Phase::NeedsOperator);
+            assert!(matches!(
+                LandingCommand::decode(&rig.next_pad()),
+                Some(LandingCommand::Abort)
+            ));
+            assert!(rig.bus.landing_active());
+            assert!(rig.commands.receive().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_recovery_retries_once_per_new_fc_report() {
+        let mut rig = PadRig::new("retry");
+        let mut flight = Flight::new(mission());
+        flight.enter(Step::Recover);
+        let mut previous = 0;
+        for (timestamp, sequence) in [(4., 6), (4.1, 7)] {
+            rig.fc
+                .publish(FcStatusMessage {
+                    timestamp,
+                    sequence,
+                    mode: Mode::Track.code(),
+                    ..Default::default()
+                })
+                .unwrap();
+            rig.tick(&mut flight);
+            let request = rig.commands.receive().unwrap().unwrap();
+            assert_eq!(request.kind, kind::LAND);
+            assert!(request.sequence > previous);
+            previous = request.sequence;
+            rig.tick(&mut flight);
+            assert!(rig.commands.receive().unwrap().is_none());
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            altitude: 1.,
+            hover_seconds: 2.,
+            return_offset: [0., 0.],
+            pad_hold: [0.1, -0.2, 1.],
+            precision_land: true,
+            waypoints: Vec::new(),
+        }
+    }
+
+    fn receipt(phase: Phase) -> Receipt {
+        let value = serde_json::json!({
+            "id":"survey","run":"boot","phase":phase,"session":7,"flight_number":null,
+            "home":[0.,0.,0.],"home_quaternion":[0.,0.,0.,1.],"waypoint":0,
+            "plan":plan_value(),
+            "reason":null,"attention":null
+        });
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn plan_value() -> serde_json::Value {
+        serde_json::json!({
+            "altitude":1.,"hover_seconds":2.,"return_offset":[0.,0.],
+            "pad_hold":[0.1,-0.2,1.],"precision_land":true,"waypoints":[]
+        })
+    }
+
+    fn mission() -> Mission {
+        Mission {
+            id: "survey".into(),
+            run: "boot".into(),
+            plan: plan(),
+            home: [0.; 3],
+            home_quaternion: [0., 0., 0., 1.],
+            session: 7,
+            waypoint: 0,
+            flight_number: None,
+            reason: None,
+            attention: None,
+        }
+    }
 
     #[test]
     fn track_retries_on_fresh_hold_reports_until_acknowledged() {
@@ -530,70 +1814,85 @@ mod contract {
         assert!(!step.request_track(Mode::Hold, 10, true));
     }
 
-    fn receipt(phase: Phase) -> Receipt {
-        let old = serde_json::json!({
-            "id":"survey","run":"boot","phase":phase,"session":7,"flight_number":null,
-            "home":[0.,0.,0.],"home_quaternion":[0.,0.,0.,1.],"waypoint":0,
-            "plan":{"altitude":1.,"hover_seconds":2.,"return_offset":[0.,0.],"precision_land":true,"waypoints":[]},
-            "reason":null,"attention":null
+    #[test]
+    fn receipt_roundtrip_includes_the_pad_hold_point() {
+        let receipt = receipt(Phase::Arm);
+        let encoded = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            encoded["plan"]["pad_hold"],
+            serde_json::json!([0.1, -0.2, 1.])
+        );
+        let decoded: Receipt = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.mission.plan, plan());
+    }
+
+    #[test]
+    fn pad_arrival_checks_wrapped_heading_against_latched_yaw() {
+        let target = mission().pad_target();
+        let mut status = LandingStatusMessage {
+            height_m: target.z,
+            target_visible: 1,
+            phase: PadPhase::Holding.code(),
+            yaw: (-179_f64).to_radians(),
+            ..Default::default()
+        };
+        let yaw0 = Some(179_f64.to_radians());
+        assert!(at_pad(&status, target, yaw0));
+        assert!(!at_pad(&status, target, None));
+        status.yaw = (-177_f64).to_radians();
+        assert!(!at_pad(&status, target, yaw0));
+    }
+
+    #[test]
+    fn pad_steps_keep_their_own_receipts() {
+        let steps = [
+            (
+                Step::PadTakeoff {
+                    started: Instant::now(),
+                    command: 1.,
+                },
+                Phase::PadTakeoff,
+            ),
+            (
+                Step::SensingInit {
+                    retries: 0,
+                    started: Instant::now(),
+                },
+                Phase::SensingInit,
+            ),
+            (Step::SensingTimeout { retries: 1 }, Phase::SensingTimeout),
+            (
+                Step::PadApproach {
+                    started: Instant::now(),
+                    command: 1.,
+                },
+                Phase::PadApproach,
+            ),
+            (
+                Step::PadLand {
+                    started: Instant::now(),
+                    command: 1.,
+                },
+                Phase::PadLand,
+            ),
+        ];
+        for (step, phase) in steps {
+            assert_eq!(step.phase(), phase);
+        }
+    }
+
+    #[test]
+    fn ground_requires_contiguous_disarmed_reports() {
+        let mut flight = Flight::new(mission());
+        flight.enter(Step::Ground {
+            first: 1.,
+            last: FcStatusMessage {
+                sequence: 10,
+                timestamp: 1.,
+                mode: Mode::Disarmed.code(),
+                ..Default::default()
+            },
         });
-        let receipt: Receipt = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&receipt).unwrap(), old);
-        receipt
-    }
-
-    #[test]
-    fn arm_is_published_once_and_requires_fc_acknowledgement() {
-        let mut f = Flight::new(receipt(Arm).mission);
-        let mut sent = Vec::new();
-        for mode in [Mode::Disarmed, Mode::Disarmed, Mode::ArmedGrounded] {
-            f.handshake(mode, |cmd, _| {
-                sent.push(cmd);
-                Ok(())
-            })
-            .unwrap();
-        }
-        assert_eq!(sent, [kind::ARM]);
-        assert_eq!(f.phase(), Takeoff);
-    }
-
-    #[test]
-    fn landing_requires_a_current_acknowledgement() {
-        let mut flight = Flight::new(receipt(Land).mission);
-        flight.enter(Step::RequestLanding);
-        let mut commands = Vec::new();
-        for mode in [Mode::Hold, Mode::Land, Mode::Hold, Mode::Disarmed] {
-            if flight.observe_landing(FcStatusMessage {
-                mode: mode.code(),
-                ..Default::default()
-            }) {
-                continue;
-            }
-            flight
-                .handshake(mode, |cmd, seq| {
-                    commands.push((cmd, seq));
-                    Ok(())
-                })
-                .unwrap();
-        }
-        assert_eq!(commands.len(), 2);
-        assert!(commands.iter().all(|(cmd, _)| *cmd == kind::PRECISION_LAND));
-        assert!(commands[1].1 > commands[0].1);
-        assert_eq!(flight.phase(), Recover);
-        flight.enter(Step::RequestLanding);
-        for mode in [Mode::Land, Mode::Disarmed] {
-            assert!(flight.observe_landing(FcStatusMessage {
-                mode: mode.code(),
-                ..Default::default()
-            }));
-        }
-        assert_eq!(flight.phase(), Ground);
-    }
-
-    #[test]
-    fn ground_requires_contiguous_disarmed_reports_without_odometry() {
-        let mut flight = Flight::new(receipt(Land).mission);
-        flight.enter(Step::AwaitDisarm);
         let report = |sequence, timestamp| FcStatusMessage {
             sequence,
             timestamp,
@@ -601,68 +1900,57 @@ mod contract {
             ..Default::default()
         };
         for (seq, stamp) in [(10, 1.), (11, 1.1), (11, 1.1), (15, 1.5), (16, 2.5)] {
-            assert!(flight.observe_landing(report(seq, stamp)));
-            assert_eq!(flight.phase(), Ground);
+            flight.ground_report(report(seq, stamp));
+            assert_eq!(flight.phase(), Phase::Ground);
         }
         for i in 1_u32..=8 {
-            assert!(flight.observe_landing(report(16 + u64::from(i), 2.5 + f64::from(i) / 10.)));
-            assert_eq!(flight.phase(), if i < 8 { Ground } else { Complete });
+            let complete =
+                flight.ground_report(report(16 + u64::from(i), 2.5 + f64::from(i) / 10.));
+            assert_eq!(
+                flight.phase(),
+                if i < 8 {
+                    Phase::Ground
+                } else {
+                    Phase::Complete
+                }
+            );
+            assert_eq!(complete, i == 8);
         }
     }
 
     #[test]
     fn restart_recovers_in_flight_and_preserves_operator_control() {
-        assert_eq!(Flight::resume(receipt(Land)).phase(), Recover);
         assert_eq!(
-            Flight::resume(receipt(NeedsOperator)).phase(),
-            NeedsOperator
+            Flight::resume(receipt(Phase::PadLand)).phase(),
+            Phase::Recover
         );
-    }
-
-    #[test]
-    fn acquisition_requires_distinct_frames_after_the_latest_interruption() {
-        let mut window = TargetWindow::new(5.);
-        let mut sample = |timestamp, valid| {
-            window.observe(
-                Some(LandingTargetMessage {
-                    timestamp,
-                    session: 7,
-                    confidence: 0.9,
-                    valid,
-                    ..Default::default()
-                }),
-                timestamp,
-                7,
-                0,
-            )
-        };
-        assert!(!sample(5., 1));
-        assert!(!sample(5.1, 1));
-        assert!(!sample(5.2, 1));
-        assert!(!sample(5.25, 0));
-        assert!(!sample(5.2, 1));
-        assert!(!sample(5.3, 1));
-        assert!(!sample(5.5, 1));
-        assert!(!sample(5.5, 1));
-        assert!(sample(5.6, 1));
+        assert_eq!(
+            Flight::resume(receipt(Phase::NeedsOperator)).phase(),
+            Phase::NeedsOperator
+        );
     }
 
     #[test]
     fn durable_receipts_and_recording_names_are_stable() {
         let phases = [
-            Arm,
-            Takeoff,
-            Hover,
-            Navigate,
-            Hold,
-            Dwell,
-            Acquire,
-            Land,
-            Ground,
-            Recover,
-            NeedsOperator,
-            Complete,
-            Interrupted,
+            Phase::Arm,
+            Phase::Takeoff,
+            Phase::Hover,
+            Phase::Navigate,
+            Phase::Hold,
+            Phase::Dwell,
+            Phase::Acquire,
+            Phase::Land,
+            Phase::Ground,
+            Phase::Recover,
+            Phase::NeedsOperator,
+            Phase::Complete,
+            Phase::Interrupted,
+            Phase::PadTakeoff,
+            Phase::SensingInit,
+            Phase::SensingTimeout,
+            Phase::PadApproach,
+            Phase::PadLand,
         ];
         assert_eq!(
             serde_json::to_value(phases).unwrap(),
@@ -679,8 +1967,25 @@ mod contract {
                 "recover",
                 "needs_operator",
                 "complete",
-                "interrupted"
+                "interrupted",
+                "pad_takeoff",
+                "sensing_init",
+                "sensing_timeout",
+                "pad_approach",
+                "pad_land"
             ])
         );
+    }
+
+    #[test]
+    fn mission_offsets_are_applied_in_the_odom_home_frame() {
+        let mut mission = mission();
+        mission.plan.waypoints.push(firefly_mission::Waypoint {
+            offset: [2., -1., 1.5],
+            arrival: Arrival::Pass,
+        });
+        mission.home = [3., 4., 5.];
+        assert_eq!(mission.point(0), [5., 3., 6.5]);
+        assert_eq!(mission.point(1), [3., 4., 6.]);
     }
 }

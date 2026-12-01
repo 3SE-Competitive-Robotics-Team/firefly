@@ -16,6 +16,7 @@ pub(crate) enum MissionCommand {
     Status(Status),
     Submit(Submit),
     Cancel(Cancel),
+    Return(Return),
 }
 
 /// Show run readiness or an individual mission receipt.
@@ -32,6 +33,12 @@ pub(crate) struct Submit {
 /// End this mission and request a controlled landing.
 #[derive(Args)]
 pub(crate) struct Cancel {
+    id: String,
+}
+
+/// Return the active mission to the landing pad.
+#[derive(Args)]
+pub(crate) struct Return {
     id: String,
 }
 
@@ -55,5 +62,12 @@ impl Run for Cancel {
     type Output = ExitCode;
     fn run(self) -> ExitCode {
         report(call(&Request::Cancel { id: self.id }))
+    }
+}
+
+impl Run for Return {
+    type Output = ExitCode;
+    fn run(self) -> ExitCode {
+        report(call(&Request::Return { id: self.id }))
     }
 }

@@ -6,9 +6,6 @@ use serde::Deserialize;
 pub struct PilotConfig {
     #[serde(default)]
     pub device: std::path::PathBuf,
-    /// 独立备用姿态估计器的噪声、静止窗口与创新门限。
-    #[serde(default)]
-    pub imu: firefly_imu::Options,
     /// 控制环频率（Hz）。指令按此频率发布，被控对象取最新样本。
     #[serde(default = "d_rate_hz")]
     pub rate_hz: f64,
@@ -32,7 +29,6 @@ impl PilotConfig {
                 "rate_hz must be finite and positive",
             ));
         }
-        self.imu.validate()?;
         self.fsm.validate()?;
         self.control.validate()
     }
@@ -67,7 +63,6 @@ mod tests {
             "[control.position]\nvel_pp = [1, 1, 1]",
             "[control.allocation]\nairmod = 1",
             "[fsm]\nreference_timout = 1",
-            "[imu]\ngyro_densitty = 0.1",
         ] {
             assert!(toml::from_str::<PilotConfig>(source).is_err(), "{source}");
         }
@@ -75,7 +70,6 @@ mod tests {
             "[control.allocation]\nairmode = 255",
             "[control.rate]\np = [nan, 1, 1]",
             "[control.attitude]\nyaw_weight = 2",
-            "[imu]\nmax_dt = nan",
         ] {
             assert!(
                 toml::from_str::<PilotConfig>(source)

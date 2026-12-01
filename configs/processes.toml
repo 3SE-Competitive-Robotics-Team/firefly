@@ -6,7 +6,7 @@ autostart = false
 [[process]]
 name = "firefly-rootslam"
 command = ["taskset", "-c", "6,7", "env", "RAYON_NUM_THREADS=2", "bin/firefly-rootslam"]
-autostart = true
+autostart = false
 
 [[process]]
 name = "pilot"
@@ -36,4 +36,4 @@ autostart = true
 [[process]]
 name = "depth"
 command = ["taskset", "-c", "3", "bin/depth"]
-autostart = true
+autostart = false

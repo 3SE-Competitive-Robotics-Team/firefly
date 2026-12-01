@@ -116,17 +116,24 @@ impl MissionReplay {
                 }
             }
             MissionEvent::Phase { name } if same => match name {
-                Phase::Takeoff if matches!(self.attempt, Attempt::Waiting) => {
+                Phase::Takeoff | Phase::PadTakeoff if matches!(self.attempt, Attempt::Waiting) => {
                     self.attempt = Attempt::TakingOff(Observer {
                         launch: Some(message.time),
                         ..Default::default()
                     });
                 }
-                Phase::Arm | Phase::Takeoff | Phase::Hover => {}
-                Phase::Navigate
+                Phase::Arm | Phase::Takeoff | Phase::Hover | Phase::PadTakeoff => {}
+                Phase::SensingInit
+                | Phase::SensingTimeout
+                | Phase::Navigate
+                | Phase::Flight
                 | Phase::Hold
+                | Phase::WaypointStop
                 | Phase::Dwell
                 | Phase::Acquire
+                | Phase::Return
+                | Phase::PadApproach
+                | Phase::PadLand
                 | Phase::Land
                 | Phase::Ground
                 | Phase::Recover

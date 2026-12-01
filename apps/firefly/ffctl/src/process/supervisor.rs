@@ -21,7 +21,6 @@ use nix::unistd::Pid;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use crate::process::SOCKET;
 use crate::process::config::{Config, Process};
 use crate::process::journal::Journal;
 use crate::process::protocol::{ProcessState, ProcessStatus, Request, Response};
@@ -87,9 +86,13 @@ impl Lifecycle {
 }
 
 pub(crate) fn run(path: &Path) -> Result<()> {
-    let archive = Run::board()
-        .map_err(|error| eprintln!("ffctl: boot archive: {error}"))
-        .ok();
+    let archive = if std::env::var_os("FIREFLY_RUN_DIR").is_some() {
+        Run::recorder()
+    } else {
+        Run::board()
+    }
+    .map_err(|error| eprintln!("ffctl: boot archive: {error}"))
+    .ok();
     let result = supervise(path, archive.as_ref());
     if let Err(reason) = &result
         && let Some(run) = archive
@@ -150,7 +153,7 @@ fn supervise(path: &Path, archive: Option<&Run>) -> Result<()> {
     }
 
     let stopped = stop(&mut managed, &[]);
-    let _ = fs::remove_file(SOCKET);
+    let _ = fs::remove_file(firefly_mission::supervisor_socket_path());
     for entry in managed {
         if entry.lifecycle.child().is_none()
             && let Some(output) = entry.output
@@ -485,30 +488,30 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 fn bind_socket() -> Result<UnixListener> {
-    let path = Path::new(SOCKET);
+    let path = firefly_mission::supervisor_socket_path();
     let directory = path
         .parent()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, format!("{SOCKET} 没有父目录")))?;
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "supervisor socket 没有父目录"))?;
     fs::create_dir_all(directory).at_path("创建", directory)?;
     fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
         .at_path("chmod", directory)?;
 
     if path.exists() {
-        if UnixStream::connect(path).is_ok() {
+        if UnixStream::connect(&path).is_ok() {
             return Err(Error::new(ErrorKind::Unavailable, "supervisor 已在运行"));
         }
-        fs::remove_file(path)
+        fs::remove_file(&path)
             .map_err(|error| Error::from(error).with_operation("删除旧 socket"))?;
     }
-    let listener = UnixListener::bind(path).map_err(|error| {
+    let listener = UnixListener::bind(&path).map_err(|error| {
         Error::from(error)
             .with_operation("bind supervisor socket")
-            .with_context("path", SOCKET)
+            .with_context("path", path.display())
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|error| {
         Error::from(error)
             .with_operation("chmod")
-            .with_context("path", SOCKET)
+            .with_context("path", path.display())
     })?;
     Ok(listener)
 }

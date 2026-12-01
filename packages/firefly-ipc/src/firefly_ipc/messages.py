@@ -85,11 +85,14 @@ class FcStatusMessage(ctypes.Structure):
         ("sequence", ctypes.c_uint64),
         ("mode", ctypes.c_uint8),
         ("can_arm", ctypes.c_uint8),
+        ("can_disarm", ctypes.c_uint8),
+        ("pad_command_timestamp", ctypes.c_double),
+        ("tracked_odom_goal", ctypes.c_double),
     ]
 
     @staticmethod
     def type_name() -> str:
-        return "FireflyFcStatusV2"
+        return "FireflyFcStatusV4"
 
 
 #: 图像分辨率（与 Rust `firefly_pubsub::camera::IMAGE_WIDTH/HEIGHT` 一致）

@@ -3,16 +3,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use crate::process::SOCKET;
 use crate::process::protocol::{Request, Response};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn send(request: &Request) -> Result<Response> {
-    let mut stream = UnixStream::connect(SOCKET).map_err(|error| {
+    let socket = firefly_mission::supervisor_socket_path();
+    let mut stream = UnixStream::connect(&socket).map_err(|error| {
         Error::from(error)
             .with_operation("connect to supervisor")
-            .with_context("socket", SOCKET)
+            .with_context("socket", socket.display())
             .with_context("hint", "先运行 systemctl start firefly")
     })?;
     stream

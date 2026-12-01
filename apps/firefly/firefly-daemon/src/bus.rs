@@ -1,14 +1,22 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use firefly_error::Result;
 use firefly_pubsub::{
     activity::{ACTIVITY_TOPIC, ActivityMessage, LANDING, MAX_OWNERS},
     attitude::{ATTITUDE_TOPIC, AttitudeMessage},
+    camera::{DEPTH_TOPIC, DepthImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH},
     command::CommandMessage,
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
     goal::GoalMessage,
-    landing::{LANDING_TARGET_TOPIC, LandingTargetMessage},
-    node::create_node,
+    landing::{
+        LANDING_COMMAND_TOPIC, LANDING_STATUS_TOPIC, LandingCommand, LandingCommandMessage,
+        LandingStatusMessage, PAD_ALIGNMENT_TOPIC, PAD_ODOMETRY_TOPIC, PAD_REFERENCE_TOPIC,
+        PadAlignmentMessage,
+    },
+    node::{IpcNode, create_node},
     odom::{ODOM_TOPIC, OdomMessage},
     plant::{AIRFRAME_BUFFER_SIZE, AIRFRAME_TOPIC, AirframeMessage},
     publish::Publisher,
@@ -59,6 +67,69 @@ impl<T: Copy + std::fmt::Debug + ZeroCopySend + 'static> Input<T> {
     }
 }
 
+const DEPTH_MIN_FRAMES: usize = 10;
+const DEPTH_MAX_GAP_S: f64 = 0.25;
+const DEPTH_MAX_AGE_S: f64 = 0.5;
+
+/// 15 Hz 标称输出下，记录格式正确的新帧在最近一秒的时间戳。
+#[derive(Default)]
+pub struct DepthHealth {
+    last_stamp: Option<f64>,
+    valid_since: Option<f64>,
+    window: VecDeque<f64>,
+    received: Option<Instant>,
+}
+
+impl DepthHealth {
+    pub fn reset_streak(&mut self) {
+        self.valid_since = None;
+        self.window.clear();
+        self.received = None;
+    }
+
+    pub fn ready(&self, clock: f64) -> bool {
+        self.received
+            .is_some_and(|at| at.elapsed().as_secs_f64() <= DEPTH_MAX_GAP_S)
+            && self.window.back().is_some_and(|&stamp| {
+                Self::fresh_stamp(stamp, clock)
+                    && self.valid_since.is_some_and(|since| stamp - since >= 1.)
+            })
+            && self.window.len() >= DEPTH_MIN_FRAMES
+    }
+
+    fn fresh_stamp(stamp: f64, clock: f64) -> bool {
+        (-0.1..=DEPTH_MAX_AGE_S).contains(&(clock - stamp))
+    }
+
+    fn observe(&mut self, sample: &DepthImageMessage, clock: f64) {
+        let stamp = sample.timestamp;
+        if !Self::fresh_stamp(stamp, clock) || self.last_stamp.is_some_and(|old| stamp <= old) {
+            return;
+        }
+        self.last_stamp = Some(stamp);
+        if sample.width as usize != IMAGE_WIDTH || sample.height as usize != IMAGE_HEIGHT {
+            self.reset_streak();
+            return;
+        }
+        if self
+            .window
+            .back()
+            .is_some_and(|&old| stamp - old > DEPTH_MAX_GAP_S)
+            || self
+                .received
+                .is_some_and(|at| at.elapsed().as_secs_f64() > DEPTH_MAX_GAP_S)
+        {
+            self.reset_streak();
+        }
+        self.received = Some(Instant::now());
+        self.valid_since.get_or_insert(stamp);
+        self.window.push_back(stamp);
+        while self.window.front().is_some_and(|&old| stamp - old > 1.) {
+            self.window.pop_front();
+        }
+    }
+}
+
 pub struct Bus {
     pub airframe: Input<AirframeMessage>,
     pub heartbeat: Input<PlannerHeartbeatMessage>,
@@ -66,11 +137,17 @@ pub struct Bus {
     pub odom: Input<OdomMessage>,
     pub attitude: Input<AttitudeMessage>,
     pub fc: Input<FcStatusMessage>,
+    pub landing: Input<LandingStatusMessage>,
     pub planner: Input<PlannerStatusMessage>,
     pub reference: Input<ReferenceMessage>,
-    pub target: Input<LandingTargetMessage>,
+    pub pad_reference: Input<ReferenceMessage>,
+    pub pad_odom: Input<OdomMessage>,
+    pub depth_health: DepthHealth,
+    depth: Subscriber<DepthImageMessage>,
     command: Publisher<CommandMessage>,
     pub goal: Publisher<GoalMessage>,
+    landing_command: Publisher<LandingCommandMessage>,
+    pad_alignment: Publisher<PadAlignmentMessage>,
     activity: Publisher<ActivityMessage>,
     lease_owner: u64,
     lease_sent: Option<Instant>,
@@ -83,18 +160,22 @@ impl Input<OdomMessage> {
 impl Bus {
     pub fn open() -> Result<Self> {
         let node = create_node()?;
+        Self::open_on(&node)
+    }
+
+    pub(crate) fn open_on(node: &IpcNode) -> Result<Self> {
         Ok(Self {
             airframe: Input::new(Subscriber::with_topic_and_buffer(
-                &node,
+                node,
                 AIRFRAME_TOPIC,
                 AIRFRAME_BUFFER_SIZE,
             )?),
-            heartbeat: Input::new(Subscriber::with_topic(&node, PLANNER_HEARTBEAT_TOPIC)?),
-            log: firefly_observability::init_ipc(&node, "flight"),
-            odom: Input::new(Subscriber::with_topic_and_buffer(&node, ODOM_TOPIC, 2)?),
-            attitude: Input::new(Subscriber::with_topic_and_buffer(&node, ATTITUDE_TOPIC, 2)?),
+            heartbeat: Input::new(Subscriber::with_topic(node, PLANNER_HEARTBEAT_TOPIC)?),
+            log: firefly_observability::init_ipc(node, "flight"),
+            odom: Input::new(Subscriber::with_topic_and_buffer(node, ODOM_TOPIC, 2)?),
+            attitude: Input::new(Subscriber::with_topic_and_buffer(node, ATTITUDE_TOPIC, 2)?),
             fc: Input::new(Subscriber::with_options(
-                &node,
+                node,
                 FC_STATUS_TOPIC,
                 SubscriberOptions {
                     buffer_size: 1,
@@ -102,25 +183,27 @@ impl Bus {
                     max_publishers: Some(1),
                 },
             )?),
+            landing: Input::new(Subscriber::with_topic_and_buffer(
+                node,
+                LANDING_STATUS_TOPIC,
+                2,
+            )?),
             planner: Input::new(Subscriber::with_topic_and_buffer(
-                &node,
+                node,
                 PLANNER_STATUS_TOPIC,
                 2,
             )?),
-            reference: Input::new(Subscriber::with_topic_and_buffer(
-                &node,
-                REFERENCE_TOPIC,
-                2,
-            )?),
-            target: Input::new(Subscriber::with_topic_and_buffer(
-                &node,
-                LANDING_TARGET_TOPIC,
-                2,
-            )?),
-            command: CommandMessage::publisher(&node)?,
-            goal: GoalMessage::publisher(&node)?,
+            reference: Input::new(Subscriber::with_topic_and_buffer(node, REFERENCE_TOPIC, 2)?),
+            pad_reference: Input::new(Subscriber::with_topic(node, PAD_REFERENCE_TOPIC)?),
+            pad_odom: Input::new(Subscriber::with_topic(node, PAD_ODOMETRY_TOPIC)?),
+            depth_health: DepthHealth::default(),
+            depth: Subscriber::with_topic_and_buffer(node, DEPTH_TOPIC, 1)?,
+            command: CommandMessage::publisher(node)?,
+            goal: GoalMessage::publisher(node)?,
+            landing_command: Publisher::with_topic(node, LANDING_COMMAND_TOPIC)?,
+            pad_alignment: Publisher::with_topic(node, PAD_ALIGNMENT_TOPIC)?,
             activity: Publisher::with_topic_buffer_publishers(
-                &node,
+                node,
                 ACTIVITY_TOPIC,
                 Some(8),
                 Some(MAX_OWNERS),
@@ -137,7 +220,15 @@ impl Bus {
         self.odom.pump(|v| v.timestamp)?;
         self.planner.pump(|v| v.timestamp)?;
         self.reference.pump(|v| v.timestamp)?;
-        self.target.pump(|v| v.timestamp)
+        self.pad_reference.pump(|v| v.timestamp)?;
+        self.pad_odom.pump(|v| v.timestamp)?;
+        self.landing.pump(|v| v.timestamp)?;
+        while let Some(sample) = self.depth.receive()? {
+            if let Some(fc) = self.fc.within(Duration::from_millis(250)) {
+                self.depth_health.observe(&sample, fc.timestamp);
+            }
+        }
+        Ok(())
     }
     pub fn navigation(&self) -> Option<(OdomMessage, u64, firefly_flight::FlightState)> {
         let pose = self.odom.fresh()?;
@@ -163,6 +254,16 @@ impl Bus {
             })
             .map(|_| ())
     }
+    /// pad 阶段指令：唯一入口，不带序号，重复投递由 landing 按时间戳去重。
+    pub fn landing_command(&self, command: LandingCommand, timestamp: f64) -> Result<()> {
+        self.landing_command
+            .publish(command.encode(timestamp))
+            .map(|_| ())
+    }
+    /// 交接 A：把 `pad ← odom` 原子发布给场地固定层消费者。
+    pub fn alignment(&self, message: PadAlignmentMessage) -> Result<()> {
+        self.pad_alignment.publish(message).map(|_| ())
+    }
     pub fn landing_active(&self) -> bool {
         self.lease_sent.is_some()
     }
@@ -173,6 +274,9 @@ impl Bus {
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
             || !enabled && self.lease_sent.is_some()
         {
+            if !enabled {
+                self.landing_command(LandingCommand::Release, nanos() as f64 / 1e9)?;
+            }
             self.activity.publish(ActivityMessage {
                 timestamp: self.fc.fresh().map_or(0., |f| f.timestamp),
                 owner: self.lease_owner,
@@ -188,4 +292,67 @@ impl Bus {
 
 pub fn speed(p: OdomMessage) -> f64 {
     p.velocity_x.hypot(p.velocity_y).hypot(p.velocity_z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth_frame() -> Box<DepthImageMessage> {
+        let mut frame = Box::new(DepthImageMessage::default());
+        frame.width = u32::try_from(IMAGE_WIDTH).unwrap();
+        frame.height = u32::try_from(IMAGE_HEIGHT).unwrap();
+        frame
+    }
+
+    #[test]
+    fn depth_readiness_requires_fresh_new_frames_and_a_full_window() {
+        let mut health = DepthHealth::default();
+        let mut frame = depth_frame();
+        for i in 0..10 {
+            frame.timestamp = 10. + f64::from(i) / 10.;
+            health.observe(&frame, frame.timestamp);
+            health.observe(&frame, frame.timestamp);
+        }
+        assert_eq!(health.window.len(), 10);
+        assert!(!health.ready(10.9));
+        frame.timestamp = 11.;
+        health.observe(&frame, 11.);
+        assert!(health.ready(11.));
+        assert!(!health.ready(11.51));
+
+        health.reset_streak();
+        health.observe(&frame, 11.);
+        assert!(health.window.is_empty());
+        frame.timestamp = 11.1;
+        health.observe(&frame, 12.);
+        assert!(health.window.is_empty());
+        frame.timestamp = 12.;
+        health.observe(&frame, 12.);
+        frame.timestamp = 12.4;
+        health.observe(&frame, 12.4);
+        assert_eq!(health.window.len(), 1);
+        frame.timestamp = 12.5;
+        frame.width -= 1;
+        health.observe(&frame, 12.5);
+        assert!(health.window.is_empty());
+    }
+
+    #[test]
+    fn depth_readiness_is_independent_of_pixel_values() {
+        let mut health = DepthHealth::default();
+        let mut frame = depth_frame();
+        for i in 0..=10 {
+            frame.timestamp = 20. + f64::from(i) / 10.;
+            health.observe(&frame, frame.timestamp);
+        }
+        assert!(health.ready(21.));
+        for (i, value) in [2.9, 7., f32::NAN, 0.].into_iter().enumerate() {
+            frame.timestamp = 21.1 + f64::from(u32::try_from(i).unwrap()) / 10.;
+            frame.data.fill(value);
+            health.observe(&frame, frame.timestamp);
+            assert_eq!(health.window.back(), Some(&frame.timestamp));
+            assert!(health.ready(frame.timestamp));
+        }
+    }
 }

@@ -1,9 +1,10 @@
 //! 飞控反馈固定在 odom 系；同时间戳的地图位姿仅用于建立 map←odom 边。
 use firefly_base::{FrameId, RigidTransform};
 use firefly_flight::PositionSetpoint;
+use firefly_pubsub::attitude::AttitudeMessage;
 use firefly_pubsub::odom::OdomMessage;
 use firefly_pubsub::reference::ReferenceMessage;
-use nalgebra::{Point3, Vector3};
+use nalgebra::{Point3, UnitQuaternion, Vector3};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,19 @@ impl Alignment {
     }
 }
 impl ControlFrames {
+    pub fn level_from_fc(
+        &self,
+        attitude: super::fc_attitude::Attitude,
+    ) -> Option<UnitQuaternion<f32>> {
+        let (time, pose, _) = self.history.back()?;
+        if (*time - attitude.timestamp).abs() > super::IMU_STALE_LIMIT.as_secs_f64() {
+            return None;
+        }
+        let yaw = firefly_flight::yaw_of;
+        let offset = yaw(pose.isometry().rotation.cast()) - yaw(attitude.rotation);
+        Some(UnitQuaternion::from_axis_angle(&Vector3::z_axis(), offset))
+    }
+
     pub fn observe_odom(&mut self, msg: &OdomMessage, now: Instant) -> bool {
         if !valid(msg)
             || self
@@ -130,8 +144,11 @@ impl ControlFrames {
     ) -> Option<PositionSetpoint> {
         let transform = match msg.has_alignment {
             1 => {
-                let (_, _, received) = self.history.back()?;
-                if now.duration_since(*received) > max_age {
+                // 参考自带的参考系←odom 快照不依赖里程计；仅当本地已有 odom 时
+                // 才用它的到达时刻做新鲜度判定，供 pad 阶段在无 VIO 时使用。
+                if let Some((_, _, received)) = self.history.back()
+                    && now.duration_since(*received) > max_age
+                {
                     return None;
                 }
                 RigidTransform::from_parts(
@@ -186,6 +203,103 @@ impl ControlFrames {
         .then_some(result)
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct VioSample {
+    pub session: u64,
+    pub timestamp: f64,
+    pub posterior_time: f64,
+    pub stereo_landmarks: u32,
+    received: Instant,
+    posterior_received: Instant,
+}
+
+#[derive(Default)]
+pub enum VioPosition {
+    #[default]
+    Waiting,
+    Tracking(VioSample),
+    Invalid(VioSample),
+    SessionChanged,
+}
+
+impl VioPosition {
+    pub fn session_changed(&self, session: u64) -> bool {
+        session != 0
+            && match *self {
+                Self::Waiting => false,
+                Self::Tracking(last) | Self::Invalid(last) => last.session != session,
+                Self::SessionChanged => true,
+            }
+    }
+
+    /// Returns true when the first VIO sample establishes a new feedback frame.
+    pub fn observe(&mut self, msg: &AttitudeMessage, now: Instant) -> bool {
+        let last = match *self {
+            Self::Waiting => None,
+            Self::Tracking(last) | Self::Invalid(last) => Some(last),
+            Self::SessionChanged => return false,
+        };
+        if msg.session == 0 {
+            return false;
+        }
+        if let Some(last) = last {
+            if msg.session != last.session {
+                *self = Self::SessionChanged;
+                log::error!("VIO 位置会话改变，禁止恢复位置控制");
+                return false;
+            }
+            if msg.timestamp <= last.timestamp {
+                return false;
+            }
+        }
+        if !msg.timestamp.is_finite()
+            || !msg.posterior_time.is_finite()
+            || msg.posterior_time < 0.
+            || msg.posterior_time > msg.timestamp
+            || last.is_some_and(|s| msg.posterior_time < s.posterior_time)
+            || !msg
+                .angular_velocity
+                .iter()
+                .chain(&msg.gyro_bias)
+                .all(|v| (*v as f32).is_finite())
+            || RigidTransform::from_parts(FrameId::ODOM, FrameId::BODY, [0.; 3], msg.quat_xyzw)
+                .is_err()
+        {
+            if let Some(last) = last {
+                *self = Self::Invalid(last);
+            }
+            return false;
+        }
+        *self = Self::Tracking(VioSample {
+            session: msg.session,
+            timestamp: msg.timestamp,
+            posterior_time: msg.posterior_time,
+            stereo_landmarks: msg.stereo_landmarks,
+            received: now,
+            posterior_received: last
+                .filter(|s| s.posterior_time == msg.posterior_time)
+                .map_or(now, |s| s.posterior_received),
+        });
+        last.is_none()
+    }
+
+    pub fn fresh(&self, imu_time: f64) -> Option<VioSample> {
+        use super::{IMU_STALE_LIMIT, ODOM_STALE_LIMIT};
+        let Self::Tracking(sample) = *self else {
+            return None;
+        };
+        (sample.received.elapsed() <= IMU_STALE_LIMIT
+            && sample.posterior_received.elapsed() <= ODOM_STALE_LIMIT
+            && (imu_time - sample.timestamp).abs() <= IMU_STALE_LIMIT.as_secs_f64()
+            && imu_time - sample.posterior_time <= ODOM_STALE_LIMIT.as_secs_f64())
+        .then_some(sample)
+    }
+
+    pub fn fresh_or_waiting(&self, imu_time: f64) -> bool {
+        matches!(self, Self::Waiting) || self.fresh(imu_time).is_some()
+    }
+}
 fn valid(msg: &OdomMessage) -> bool {
     msg.timestamp >= 0.
         && [
@@ -201,6 +315,35 @@ fn valid(msg: &OdomMessage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vio_prediction_cannot_hide_a_stale_posterior_or_restarted_session() {
+        let mut input = VioPosition::default();
+        let now = Instant::now();
+        let mut msg = AttitudeMessage {
+            timestamp: 1.,
+            posterior_time: 1.,
+            session: 7,
+            quat_xyzw: [0., 0., 0., 1.],
+            angular_velocity: [0.; 3],
+            gyro_bias: [0.; 3],
+            stereo_landmarks: 12,
+        };
+        let old = now.checked_sub(super::super::ODOM_STALE_LIMIT * 2).unwrap();
+        assert!(input.observe(&msg, old));
+        msg.timestamp = 1.01;
+        input.observe(&msg, now);
+        assert!(!input.fresh_or_waiting(msg.timestamp));
+        msg.timestamp = 1.02;
+        msg.posterior_time = msg.timestamp;
+        input.observe(&msg, now);
+        assert!(input.fresh_or_waiting(msg.timestamp));
+        msg.timestamp = 1.03;
+        msg.session += 1;
+        input.observe(&msg, now);
+        assert!(!input.fresh_or_waiting(msg.timestamp));
+    }
+
     fn raw(t: f64) -> OdomMessage {
         OdomMessage {
             timestamp: t,

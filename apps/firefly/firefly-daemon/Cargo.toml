@@ -21,6 +21,7 @@ firefly-config.workspace = true
 firefly-pubsub.workspace = true
 firefly-error.workspace = true
 iceoryx2.workspace = true
+nalgebra.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

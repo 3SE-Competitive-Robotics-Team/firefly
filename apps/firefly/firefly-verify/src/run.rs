@@ -160,8 +160,9 @@ fn legacy_groups(data: &Evidence, count: u64, report: &mut Report) -> Groups {
 fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
     let mut report = Report::default();
     if let Some(timeline) = Timeline::read(data, &mut report) {
+        let pad = timeline.phases.contains_key("pad_approach");
         report.check(
-            !session.is_null() && timeline.home["session"] == *session,
+            pad || (!session.is_null() && timeline.home["session"] == *session),
             "shared VIO session changed",
         );
         let modes = data.scalar("/fc/debug/state", timeline.start, timeline.end());
@@ -175,8 +176,16 @@ fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
             coverage && timeline.end() - last <= 0.35,
             "FC status gap or attitude fallback during flight",
         );
-        let takeoff = modes.iter().position(|s| s.1[0] == 2.);
-        let land = modes.iter().position(|s| s.1[0] == 5.);
+        let takeoff = modes
+            .iter()
+            .position(|s| s.1[0] == if pad { 4. } else { 2. });
+        let land = modes.iter().position(|s| {
+            if pad {
+                s.0 >= timeline.phases["land"].timestamp && s.1[0] == 4.
+            } else {
+                s.1[0] == 5.
+            }
+        });
         report.check(
             takeoff.zip(land).is_some_and(|(a, b)| a < b)
                 && modes.last().is_some_and(|s| s.1[0] == 0.),
@@ -214,7 +223,8 @@ fn grade_groups(
             .map_or(end + 0.5, |g| (end + 0.5).min(g.1[0].0));
         let part = FlightEvidence::new(data, events, start, end, release_end);
         let mut boundary = Report::default();
-        if let Some((stamp, h)) = home {
+        let pad = rows(events, "phase").any(|e| e.1["name"] == "pad_takeoff");
+        if let Some((stamp, h)) = home.filter(|_| !pad) {
             if i == 0 {
                 session = h["session"].clone();
                 if !board {

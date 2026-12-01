@@ -1,7 +1,7 @@
 use crate::protocol::{Kind, Message};
 use firefly_pubsub::{
     activity::ActivityMessage,
-    attitude::AttitudeMessage,
+    attitude::{AttitudeMessage, FC_ATTITUDE_BUFFER_SIZE, FC_ATTITUDE_TOPIC, FcAttitudeMessage},
     camera::{
         DEPTH_TOPIC, DepthImageMessage, DownImageMessage, DownImagePublisher, GrayImageMessage,
         GrayImagePublisher,
@@ -181,6 +181,7 @@ routes! { TelemetrySubscribers, TelemetryPublishers;
 pub struct SensorSubscribers {
     pub requests: RequestsSubscribers,
     pub imu: Subscriber<ImuMessage>,
+    pub fc_attitude: Subscriber<FcAttitudeMessage>,
     pub left: Subscriber<GrayImageMessage>,
     pub right: Subscriber<GrayImageMessage>,
     pub down: Subscriber<DownImageMessage>,
@@ -200,6 +201,16 @@ impl SensorSubscribers {
                 node,
                 &topic(prefix, firefly_pubsub::imu::IMU_TOPIC),
                 options(100, 128),
+            )
+            .map_err(io::Error::other)?,
+            fc_attitude: Subscriber::with_options(
+                node,
+                &topic(prefix, FC_ATTITUDE_TOPIC),
+                SubscriberOptions {
+                    buffer_size: FC_ATTITUDE_BUFFER_SIZE,
+                    service_max_buffer_size: Some(FC_ATTITUDE_BUFFER_SIZE),
+                    max_publishers: Some(1),
+                },
             )
             .map_err(io::Error::other)?,
             left: Subscriber::with_options(
@@ -228,6 +239,7 @@ pub struct SensorPublishers {
     pub requests: RequestsPublishers,
     pub imu: Publisher<ImuMessage>,
     pub imu_notify: TopicNotifier,
+    pub fc_attitude: Publisher<FcAttitudeMessage>,
     pub left: GrayImagePublisher,
     pub right: GrayImagePublisher,
     pub down: DownImagePublisher,
@@ -247,6 +259,13 @@ impl SensorPublishers {
             imu_notify: TopicNotifier::with_topic(
                 node,
                 &topic(prefix, firefly_pubsub::imu::IMU_TOPIC),
+            )
+            .map_err(io::Error::other)?,
+            fc_attitude: Publisher::with_topic_buffer_publishers(
+                node,
+                &topic(prefix, FC_ATTITUDE_TOPIC),
+                Some(FC_ATTITUDE_BUFFER_SIZE),
+                Some(1),
             )
             .map_err(io::Error::other)?,
             left: GrayImagePublisher::open(

@@ -2,20 +2,23 @@ mod boot;
 mod bus;
 mod events;
 mod flight;
+mod sensing;
 mod store;
+mod supervisor;
 #[cfg(target_os = "linux")]
 mod watchdog;
 
-use bus::{Bus, speed};
+use bus::Bus;
 use firefly_flight::FlightState as Mode;
+use firefly_mission::hil_lifecycle::{BOARD_ROOT, BOARD_STATE, Session as HilSession};
 use firefly_mission::{Phase, Request, read_frame, valid_id, write_frame};
-use flight::{Flight, Mission, Receipt};
+use flight::{Flight, Mission, Receipt, ServiceStop};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
 use std::{
     fs::{self, File},
     io,
@@ -50,6 +53,7 @@ struct Daemon {
     bus: Bus,
     team: u32,
     last_flight: u64,
+    hil_session: Option<HilSession>,
 }
 impl Daemon {
     fn new(store: Store) -> firefly_error::Result<Self> {
@@ -74,9 +78,13 @@ impl Daemon {
             flight,
             bus: Bus::open()?,
             team: firefly_config::game::load()?.team.code(),
+            hil_session: (cfg!(target_os = "linux")
+                && firefly_config::paths::root() == Path::new(BOARD_ROOT))
+            .then(|| HilSession::current(Path::new(BOARD_ROOT), Path::new(BOARD_STATE)))
+            .flatten(),
         })
     }
-    fn ground(&self) -> firefly_error::Result<(firefly_pubsub::odom::OdomMessage, u64)> {
+    fn ground(&self) -> firefly_error::Result<()> {
         use firefly_error::{Error, ErrorKind};
         if self.bus.airframe.within(Duration::from_secs(3)).is_none() {
             return Err(Error::new(
@@ -84,44 +92,19 @@ impl Daemon {
                 "waiting for actuator airframe data",
             ));
         }
-        let (pose, session, mode) = self.bus.navigation().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unavailable,
-                "waiting for fresh FC, attitude and initialized odometry",
-            )
-        })?;
+        let fc =
+            self.bus.fc.fresh().ok_or_else(|| {
+                Error::new(ErrorKind::Unavailable, "waiting for FC arming checks")
+            })?;
+        let mode = Mode::from_code(fc.mode)
+            .ok_or_else(|| Error::new(ErrorKind::Unavailable, "waiting for FC mode report"))?;
         if mode != Mode::Disarmed {
             return Err(Error::new(
                 ErrorKind::Rejected,
                 format!("waiting for FC DISARMED, currently {}", mode.name()),
             ));
         }
-        let velocity = speed(pose);
-        let fc =
-            self.bus.fc.fresh().ok_or_else(|| {
-                Error::new(ErrorKind::Unavailable, "waiting for FC arming checks")
-            })?;
-        if fc.can_arm != 1 {
-            return Err(Error::new(
-                ErrorKind::Rejected,
-                "waiting for FC arming checks",
-            ));
-        }
-        if velocity > 0.12 {
-            return Err(Error::new(
-                ErrorKind::Rejected,
-                format!(
-                    "waiting for stationary odometry, speed {velocity:.3} m/s exceeds 0.12 m/s"
-                ),
-            ));
-        }
-        if self.session.is_some_and(|s| s != session) {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "VIO session changed during system run",
-            ));
-        }
-        Ok((pose, session))
+        Ok(())
     }
     fn request(&mut self, request: Request) -> io::Result<Reply> {
         let id = match &request {
@@ -141,6 +124,7 @@ impl Daemon {
             }
             Request::Submit { id, .. }
             | Request::Cancel { id }
+            | Request::Return { id }
             | Request::Status { id: Some(id) } => id,
         };
         if !valid_id(id) {
@@ -154,11 +138,8 @@ impl Daemon {
             Request::Cancel { id } => {
                 if let Some(f) = self.flight.as_mut().filter(|f| f.mission.id == id) {
                     if !matches!(f.phase(), Phase::Recover | Phase::NeedsOperator) {
-                        f.interrupt("operator cancelled");
-                        self.journal.submit(
-                            f.receipt(),
-                            Commit::PhaseChanged(self.bus.odom.last_stamp()),
-                        )?;
+                        f.cancel();
+                        self.journal.submit(f.receipt(), Commit::Update)?;
                     }
                     Ok(Ok(overview(&f.mission, f.phase())))
                 } else {
@@ -166,6 +147,15 @@ impl Daemon {
                         .map(|r| overview(&r.mission, r.phase))
                         .ok_or_else(|| "unknown mission id".into()))
                 }
+            }
+            Request::Return { id } => {
+                let Some(f) = self.flight.as_mut().filter(|f| f.mission.id == id) else {
+                    return Ok(Err("mission is not active".into()));
+                };
+                if !f.request_return() {
+                    return Ok(Err("mission has not entered flight".into()));
+                }
+                Ok(Ok(overview(&f.mission, f.phase())))
             }
             Request::Submit { id, plan } => {
                 if let Some(r) = existing {
@@ -184,25 +174,24 @@ impl Daemon {
                 if !plan.waypoints.is_empty() && self.bus.heartbeat.fresh().is_none() {
                     return Ok(Err("waiting for planner heartbeat".into()));
                 }
-                let (p, session) = match self.ground() {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e.message().to_owned())),
-                };
+                if let Err(e) = self.ground() {
+                    return Ok(Err(e.message().to_owned()));
+                }
+                let stamp = self.bus.fc.fresh().map_or(0., |fc| fc.timestamp);
                 let f = Flight::new(Mission {
                     id,
                     plan,
-                    session,
+                    session: 0,
                     run: self.run.clone(),
-                    home: [p.position_x, p.position_y, p.position_z],
-                    home_quaternion: [p.quat_x, p.quat_y, p.quat_z, p.quat_w],
+                    home: [0.; 3],
+                    home_quaternion: [0., 0., 0., 1.],
                     waypoint: 0,
                     flight_number: None,
                     reason: None,
                     attention: None,
                 });
-                self.journal
-                    .submit(f.receipt(), Commit::Accepted(p.timestamp))?;
-                self.session = Some(session);
+                self.journal.submit(f.receipt(), Commit::Accepted(stamp))?;
+                self.session = None;
                 let reply = overview(&f.mission, f.phase());
                 self.flight = Some(f);
                 Ok(Ok(reply))
@@ -214,20 +203,30 @@ impl Daemon {
             return Ok(());
         };
         if f.mission.flight_number.is_none()
-            && let Some((pose, session, mode)) = self.bus.navigation()
-            && session == f.mission.session
-            && matches!(mode, Mode::Takeoff | Mode::Hold | Mode::Track | Mode::Land)
-            && pose.position_z - f.mission.home[2] > 0.15
+            && matches!(f.phase(), Phase::PadTakeoff)
+            && let Some(fc) = self
+                .bus
+                .fc
+                .fresh()
+                .filter(|fc| fc.mode == Mode::Track.code())
+            && self
+                .bus
+                .landing
+                .fresh()
+                .is_some_and(|s| s.target_visible == 1 && s.height_m > 0.15)
         {
             self.last_flight += 1;
             f.mission.flight_number = Some(self.last_flight);
             self.journal
-                .submit(f.receipt(), Commit::Airborne(pose.timestamp))?;
+                .submit(f.receipt(), Commit::Airborne(fc.timestamp))?;
             return Ok(());
         }
         let before = (f.phase(), f.mission.waypoint);
         let lease = self.bus.landing_active();
         f.tick(&mut self.bus, self.team)?;
+        if f.mission.session != 0 {
+            self.session = Some(f.mission.session);
+        }
         if lease != self.bus.landing_active() {
             events::record(
                 &self.bus,
@@ -236,12 +235,11 @@ impl Daemon {
             );
         }
         if before != (f.phase(), f.mission.waypoint) {
-            let stamp = if matches!(f.phase(), Phase::Ground | Phase::Complete) {
-                self.bus.fc.fresh().map(|fc| fc.timestamp)
-            } else {
-                None
-            }
-            .unwrap_or_else(|| self.bus.odom.last_stamp());
+            let stamp = self
+                .bus
+                .fc
+                .fresh()
+                .map_or_else(|| self.bus.odom.last_stamp(), |fc| fc.timestamp);
             self.journal
                 .submit(f.receipt(), Commit::PhaseChanged(stamp))?;
         }
@@ -265,17 +263,15 @@ impl Daemon {
         });
         while !stopping.load(Ordering::Relaxed) {
             self.bus.pump()?;
-            if self.bus.odom.last_stamp() >= 0.0
+            if let Some(fc) = self.bus.fc.fresh().filter(|fc| fc.timestamp.is_finite())
                 && let Some(start) = announcement.take()
             {
                 let event = json!({"kind":"system_run","run":self.run});
-                self.bus.log.event(
-                    "flight",
-                    self.bus.odom.last_stamp(),
-                    &format!("mission {event}"),
-                );
+                self.bus
+                    .log
+                    .event("flight", fc.timestamp, &format!("mission {event}"));
                 if let Some(receipt) = start.recovered {
-                    events::phase(&self.bus, &receipt, self.bus.odom.last_stamp());
+                    events::phase(&self.bus, &receipt, fc.timestamp);
                 }
             }
             let mut commits = self.collect_commits()?;
@@ -304,7 +300,14 @@ impl Daemon {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        self.stop()
+        self.stop(|| {
+            #[cfg(target_os = "linux")]
+            if let Some(watchdog) = &mut watchdog
+                && let Err(error) = watchdog.waiting_for_pad_ground()
+            {
+                eprintln!("firefly-daemon: could not report Pad stop progress to systemd: {error}");
+            }
+        })
     }
 
     fn collect_commits(&mut self) -> io::Result<CommitState> {
@@ -318,33 +321,60 @@ impl Daemon {
                     json!({"kind":"airborne"}),
                 ),
                 Commit::PhaseChanged(stamp) => events::phase(&self.bus, &receipt, stamp),
+                Commit::Update => {}
             }
             self.receipts.insert(receipt.mission.id.clone(), receipt);
         }
         Ok(self.journal.state())
     }
 
-    fn stop(&mut self) -> firefly_error::Result<()> {
-        if let Some(f) = &mut self.flight {
-            if !matches!(f.phase(), Phase::Recover | Phase::NeedsOperator) {
-                f.interrupt("service stopping");
+    fn stop(&mut self, mut waiting_for_pad_ground: impl FnMut()) -> firefly_error::Result<()> {
+        self.bus.pump()?;
+        if !self.finish_requested_hil_stop()?
+            && let Some(f) = &mut self.flight
+        {
+            let before = f.phase();
+            let stop = f.prepare_stop(&self.bus);
+            if f.phase() != before {
                 self.journal.submit(
                     f.receipt(),
-                    Commit::PhaseChanged(self.bus.odom.last_stamp()),
+                    Commit::PhaseChanged(
+                        self.bus
+                            .fc
+                            .fresh()
+                            .map_or_else(|| self.bus.odom.last_stamp(), |fc| fc.timestamp),
+                    ),
                 )?;
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && self.flight.is_some() {
+            while self.flight.is_some() {
                 self.bus.pump()?;
                 self.collect_commits()?;
-                self.tick()?;
-                if self
-                    .bus
-                    .fc
-                    .fresh()
-                    .is_some_and(|fc| fc.mode == Mode::Land.code())
-                {
+                if self.finish_requested_hil_stop()? {
                     break;
+                }
+                if stop == ServiceStop::PadGround
+                    && let Some(flight) = &mut self.flight
+                {
+                    flight.await_stop_ground();
+                }
+                self.tick()?;
+                let Some(flight) = &self.flight else { break };
+                if stop.complete(flight, &self.bus) {
+                    if matches!(stop, ServiceStop::Ordinary { .. })
+                        && self
+                            .bus
+                            .fc
+                            .fresh()
+                            .is_none_or(|fc| fc.mode != Mode::Land.code())
+                    {
+                        eprintln!(
+                            "firefly-daemon: ordinary mission stop reached its deadline before LAND"
+                        );
+                    }
+                    break;
+                }
+                if stop == ServiceStop::PadGround {
+                    waiting_for_pad_ground();
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -353,6 +383,27 @@ impl Daemon {
             thread::sleep(Duration::from_millis(5));
         }
         Ok(())
+    }
+
+    fn finish_requested_hil_stop(&mut self) -> firefly_error::Result<bool> {
+        if !self.hil_session.is_some_and(|session| {
+            session.stop_requested(Path::new(BOARD_ROOT), Path::new(BOARD_STATE))
+        }) {
+            return Ok(false);
+        }
+        if let Some(flight) = &mut self.flight {
+            flight.finish_hil();
+            let stamp = self
+                .bus
+                .fc
+                .fresh()
+                .map_or_else(|| self.bus.odom.last_stamp(), |fc| fc.timestamp);
+            self.journal
+                .submit(flight.receipt(), Commit::PhaseChanged(stamp))?;
+            self.bus.lease(false)?;
+            self.flight = None;
+        }
+        Ok(true)
     }
 }
 

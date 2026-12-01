@@ -5,8 +5,8 @@
 | 环境 | IMU 和相机从哪里来 | 谁产生杆量，谁驱动电机 |
 |---|---|---|
 | 实机 | Orange Pi 的 `pilot` 从 Matrix USB 接收 BMI270 样本并发布 `Firefly/Imu`。Linux `camera` 按装配启用。 | 板上发布者向 `Firefly/Sticks` 写四通道杆量。`pilot` 下发给 Matrix，由 Betaflight 自稳、混控并输出 DShot。 |
-| Mac 软件在环（SIL） | MuJoCo 生成 IMU 和机体状态，`render` 生成双目和下视图像。 | `pilot --simulation` 将任务参考转换成杆量。Mac `fc` 用杆量和仿真 IMU 计算四电机推力，MuJoCo 推进动力学。 |
-| USB 硬件在环（HIL） | Mac 生成测量，通过 USB 桥发送给 Orange Pi 的 `camera --hil`。 | 任务、感知、规划和仿真 pilot 在 Orange Pi 运行。`motor --hil` 回传杆量，Mac `fc` 解算推力。宿主机 Mimir 同时录制板端遥测与仿真真值。 |
+| Mac 软件在环（SIL） | MuJoCo 生成 IMU 和机体状态，`render` 生成双目和下视图像。Mac `fc` 用仿真 IMU 估计姿态，以 100 Hz 发布 `Firefly/FcAttitude`。 | `pilot --simulation` 将任务参考转换成杆量。Mac `fc` 用杆量和仿真 IMU 计算四电机推力，MuJoCo 推进动力学。 |
+| USB 硬件在环（HIL） | Mac 通过 USB 桥把 IMU、图像和 `Firefly/FcAttitude` 发给 Orange Pi 的 `camera --hil`，由它发布到板端 IPC。 | 任务、感知、规划和仿真 pilot 在 Orange Pi 运行。`motor --hil` 回传杆量，Mac `fc` 解算推力。宿主机 Mimir 同时录制板端遥测与仿真真值。 |
 
 实机已在台架上验证 Matrix → pilot → RootSLAM 的 IMU 链路。固件还以 5 Hz 回传飞控诊断快照，pilot 通过 `Firefly/VizScalars` 发布给 Mimir。daemon 受理实机任务所需的机体参数与任务状态反馈仍待接入。SIL 和 HIL 提供这两项反馈。[台架结果](hw/spec.md#飞控电调板) · [板端进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes.toml) · [HIL 进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes-hil.toml)
 
@@ -24,33 +24,55 @@ stateDiagram-v2
     Firefly --> Config : 重新插入 USB 或飞控重启
 ```
 
-pilot 将飞控时间戳映射到 Orange Pi 单调时钟，加速度以 m/s²、角速度以 rad/s 发布。实机杆量发布者按横滚、俯仰、偏航、油门填写四个通道，`state_time` 使用 Orange Pi 单调时钟的秒数。
+pilot 用 800 Hz 的 `FI` 帧建立 Orange Pi 单调时钟锚点，发布加速度（m/s²）和角速度（rad/s）。100 Hz 的 `FA` 姿态帧复用该锚点映射捕获时间，发布到 `Firefly/FcAttitude`。实机杆量发布者按横滚、俯仰、偏航、油门填写四个通道，`state_time` 使用 Orange Pi 单调时钟的秒数。
 
 单独读取 IMU 时，pilot 每 250 ms 发送一次心跳。杆量有独立的 100 ms 超时，只有新的有效控制帧能续期。实体遥控器负责解锁并授权接管。ANGLE 模式下，横滚和俯仰给定倾角，偏航给定转速，油门给定推力。[帧格式和控制条件](https://github.com/3SE-Competitive-Robotics-Team/betaflight/blob/46710e33d2ae8eb3ee45f19f94c4ebf1f08a179f/docs/firefly_serial_protocol.md#usb-connection)
 
-## 机载数据流
+## SIL 与 HIL 的任务数据流
 
-同机进程通过 iceoryx2 交换消息。下图中的线名省略了 `Firefly/` 前缀。操作员用 `ffctl mission` 通过本机 Unix socket 提交计划、查询回执或取消任务。[topic 目录](observability.md#ipc-topic-catalog)
+操作员用 `ffctl mission` 提交计划、查询回执或取消任务。SIL 的任务进程运行在 Mac，HIL 的任务进程运行在 Orange Pi。两种环境都由 Mac 的 `fc` 驱动 MuJoCo。图中话题省略了 `Firefly/` 前缀。实机的杆量和遥控器解锁路径见上文的 Matrix USB 会话。[IPC 话题目录](observability.md#ipc-topic-catalog)
+
+### 解锁与 Pad 控制
+
+```mermaid
+flowchart LR
+    camera[下视相机] -->|CameraDown| landing[landing]
+    fc[Mac fc] -->|FcAttitude| landing
+    fc -->|FcAttitude| pilot[pilot --simulation]
+    daemon[firefly-daemon] -->|LandingCommand 和 LANDING 租约| landing
+    daemon -->|LANDING 租约和 Command| pilot
+    landing -->|LandingStatus| daemon
+    landing -->|PadReference| daemon
+    landing -->|PadOdometry| daemon
+    landing -->|PadOdometry 和 PadReference| pilot
+    pilot -->|FcStatus| daemon
+    pilot -->|FcStatus| landing
+    pilot -->|Sticks| fc
+    fc -->|Control| sim[MuJoCo]
+```
+
+daemon 以同一指令的新鲜 H 状态、Pad 参考和 `can_arm` 决定何时请求解锁。Pilot 从 LANDING 租约和新鲜配对反馈确定 Pad 控制权。贴地视野需要覆盖可解算的 H。缺少测量时，解锁等待持续到超时。
+
+### 感知初始化与航点控制
 
 ```mermaid
 flowchart LR
     imu[IMU] --> vio[RootSLAM]
     camera[camera / render] -->|双目| vio
     camera -->|同步双目| depth[depth]
-    camera -->|下视| landing[landing]
-    vio -->|Odometry| landing
     vio -->|Odometry| planner[planner]
+    vio -->|Attitude 和 Odometry| daemon[firefly-daemon]
+    depth -->|Depth| daemon
     depth -->|Depth| planner
-    daemon[firefly-daemon] -->|Goal| planner
+    daemon -->|Goal 和 PadAlignment| planner
     planner -->|PlannerStatus| daemon
     planner -->|轨迹和心跳| traj[traj]
     vio -->|采样时钟| traj
-    traj -->|Reference| pilot[仿真 pilot]
-    landing -->|LandingTarget| pilot
+    traj -->|Reference| daemon
+    traj -->|Reference| pilot[pilot --simulation]
+    vio -->|VIO 位置反馈| pilot
     daemon -->|Command| pilot
     pilot -->|FcStatus| daemon
-    pilot -->|Sticks| fc[Mac fc]
-    fc -->|Control| sim[MuJoCo]
 ```
 
 ### 坐标、时间与地图所有权
@@ -58,6 +80,7 @@ flowchart LR
 | 数据 | 使用约定 |
 |---|---|
 | `odom` | 本次 VIO 初始化建立的连续局部坐标。每一架次重新记录起飞点，任务偏移沿同一组轴相加。规划器、精降和 FC 使用局部反馈。 |
+| pilot 控制姿态 | `Firefly/FcAttitude` 给出机体到飞控本地水平系的旋转。建立位置反馈时，pilot 用近同时的里程计和飞控航向锁存水平换基；控制姿态继续按飞控样本更新。VIO 后验时效和会话用于检查位置反馈，角速率取最新的 `Firefly/Imu`。 |
 | 相机与机体 | 相机 ID 统一使用光学轴（右、下、前），机体轴为前、左、上。默认外参由 `firefly_base::rig::body_from_optical` 提供，Bevy 在相机挂载处转换渲染轴。在线深度沿左目光轴计米，离线渲染深度以独立深度机位为原点。建图和精降按采集时间配对机体位姿，再应用各自的相机外参。 |
 | `map` 与 `world` | `Navigation` 携带地图对里程计的对齐。可选外部定位用 `PoseObservation` 与局部里程计更新对齐。启用时由 localization 独占导航和校正里程计发布。`world` 是模拟器真值系，评分器以首架次起飞锚点建立固定对齐。 |
 | 测量时间与运行时间 | 图像配对、位姿插值、轨迹采样使用测量时间，RRD 以 `sim_time` 保存。新鲜度、看门狗和耗时采用进程单调时钟。RRD 的 `wall_time` 保存墙钟时间。 |
@@ -68,47 +91,59 @@ RootSLAM 在静止窗口中估计重力方向，首帧航向确定 `odom` 的水
 
 ## 系统运行、架次和任务
 
-一次开机可以执行多项任务，共享一个 VIO 会话。每项计划用独立 ID 提交，daemon 在地面重新记录起飞位置。实测升高超过 0.15 米且飞控已进入飞行模式时分配架次号。地面取消仍有回执，架次号为空。VIO 会话在任务中改变时，daemon 中断任务。
+一次开机可以执行多项任务，每架次在感知初始化时启动新的 VIO 会话。每项计划用独立 ID 提交，daemon 在交接 A 记录本架次的 odom 起飞点。实测升高超过 0.15 米且飞控已进入飞行模式时分配架次号。地面取消仍有回执，架次号为空。VIO 会话在飞行中改变时，daemon 中断任务。
 
 ### 多任务触发与 H 起飞交接
 
-任务调度由 daemon 单独持有。起飞定位只负责一次任务的定位交接。下表是 H 模式的接入契约；目前观测器通过已记录的任务事件回放这一过程，在线任务沿用已有解锁与起飞流程。
+任务调度由 daemon 单独持有。起飞、感知初始化与降落使用 landing 的参考。悬停点到位后，daemon 启动 RootSLAM 与 depth。下表是 H 模式的接入契约。
 
 | 触发场景 | 任务侧需求 | 定位侧动作 |
 |---|---|---|
-| 任意地点提交悬停，或提交含航点的巡航 | 普通起飞等待地面就绪；有航点时另查 planner 心跳 | 使用普通 VIO 路径。精降开关只决定着陆阶段。 |
-| 从已知 H 坪提交悬停或巡航 | 计划显式选择 H 起飞。受理落盘，记录本次 home、任务 ID 和估计会话 | 以开机、任务 ID 和会话划定窗口。ARM 准备资源，任务进入 TAKEOFF 后开始计时，飞控报告 TAKEOFF/HOLD 后采纳观测。 |
+| 从 H 坪提交悬停或巡航 | 受理要求机体参数和新鲜的 FC 上锁回报 | landing 先提供 pad 位置反馈。FC 允许解锁后 daemon 发送 ARM。确认解锁后 landing 锁存飞控航向。 |
 | 客户端超时、重发相同 ID 和计划 | 返回原回执，包含当前进度；同 ID 改计划报冲突 | 沿用已记录的开始时间、已确认观测和中止结果。 |
 | A 活动时提交 B，或 B 尝试取消 A 以外的 ID | 拒绝竞争提交，取消按 ID 定位。需要排队的客户端等 A 终态后再提交 B | A 保持控制权；迟到的 A 事件只属于 A。 |
-| 上升、交接或飞行中取消，daemon 重启，或估计会话改变 | 按现有恢复流程收尾；需要操作员介入时持续持有任务。地面取消保留回执 | 撤销 H 交接资格。相同 ID 的后续 ACK、H 图像和 HOLD 都无法重开窗口。 |
-| A 降落后立即或长停再提交 B | LAND 获确认且持续上锁 0.75 秒完成上一趟；B 重新检查地面条件 | 可共享 VIO 会话。B 重新建立 home、零速证据、H 确认计数、时间预算和坐标变换。 |
-| 航点 HOLD、返航、精降再次看见 H | 由本任务导航、着陆阶段消费对应观测 | 起飞窗口在首次离开 TAKEOFF/HOVER 后关闭，直到该任务终态。 |
+| 上升、交接或飞行中取消 | 起飞和感知初始化阶段转 pad 降落。航点飞行阶段先返场。地面取消保留回执。 | landing 确认触地后由 daemon 请求上锁。任务保留取消结果。 |
+| A 降落后立即或长停再提交 B | LAND 获确认且持续上锁 0.75 秒完成上一趟；B 重新检查地面条件 | 每架次在感知初始化时启动新的 VIO 会话。B 重新建立 home、H 确认计数、时间预算和坐标变换。 |
+| 航点完成或请求返航 | 由本任务导航、接近与降落阶段消费对应观测 | 交接 B 把控制权交回 landing，并锁存当时的实际航向。 |
 
-交接高度与任务目标高度分开。对于目标 1.7 米的方形航线，H 起飞需要先在约 1 米定高，完成交接后再爬升到 1.7 米、进入航线。目标低于交接高度时，按本契约应在解锁前返回计划不兼容，保留原定高度。普通起飞支持原有高度范围。飞控进入 HOLD 是运动模式反馈；交接确认来自同一任务的定位窗口。
+交接高度与任务目标高度分开。计划用 `pad_hold = [x, y, z]` 设置 Pad 悬停点。水平偏移范数至多 0.5 m，高度为 0.8～2.0 m。VIO 需要连续 1 s 健康。Depth 以 15 Hz 为标称输出。daemon 用格式正确的新帧数量和时序判断 Depth 就绪，要求新帧连续覆盖至少 1 s，最近 1 s 至少 10 帧。像素处理归下游深度消费者。两路感知就绪后，daemon 以时间差至多 50 ms 的 H 和 VIO 位姿确定固定的 `pad ← odom` 快照。规划器用该快照绑定场地固定层，航点坐标沿 odom 轴定义。
 
-H 的观测契约为 `T_body_H`。平移单位为米，机体系为 FLU，四元数按 xyzw 排列。H 的 X 轴横跨两根竖划，Y 轴沿竖划，Z 轴朝坪面上方。原图四个轮廓端点提供透视信息；外接矩形另用于重力辅助估高。标志绕自身 Z 轴旋转半周后图像相同，因此一帧表示两个等价旋转。接管比较两个分支中的最小三维角差。需要唯一绝对航向的任务还需要有方向的坪面标记或已登记且误差有界的独立航向。
+daemon 在两次交接中比较同一变换下的位置、速度和航向参考。交接 A 的 `FcStatus` 确认 Pilot 已用匹配代次的 odom 参考生成杆量。交接 B 确认 Pilot 选择了当前 Pad 指令。返场阶段先沿 odom 到计划返场点，再由 traj 进入 H 中心上方的接管高度。H 与映射后的 VIO 测高在接管前独立互校，差值小于 20 cm。具体门限见 [Pad 飞行状态机](../plan/pad-flight-state-machine.md)。
 
-在线接入时，飞控负责受控上升、定高和中止后的飞行处置。daemon 负责受理、取消、恢复和落地回执。相机是测量源，飞控的独立时钟负责断流超时。纯视觉位姿的有效位只表示这一帧能解出 H 几何，归属哪个坪面还需要起飞点或跟踪身份。在单目近乎正视时，roll/pitch 对角点噪声敏感。交接时比较固定坪面在 VIO 系中的完整位姿，并用独立 IMU 重力约束水平坪面。
+H 的观测契约为 `T_body_H`。平移单位为米，机体系为 FLU，四元数按 xyzw 排列。H 的 X 轴横跨两根竖划，Y 轴沿竖划，Z 轴朝坪面上方。原图四个轮廓端点提供透视信息。外接矩形另用于重力辅助估高。landing 用 H 的平移和飞控航向估算 pad 位置。起飞监视将飞控观测航向与解锁时锁存的航向比较。
+
+在线接入时，landing 负责受控上升、定高、返场接近和触地判定；daemon 负责受理、取消、恢复、感知进程启停和落地回执。VIO 与 depth 只在飞行阶段参与控制，返场交接后继续运行但不进入内环。
 
 ### 板上服务与控制权
 
-`firefly.service` 的主进程 `ffctl process supervise` 按进程清单启动设备和算法。独立的 `firefly-daemon.service` 监听 `/run/firefly/mission.sock`。systemd 在 daemon 停止响应时单独重启它。`ffctl mission status` 在传感器上线前也可查询。`ready` 需要机体参数、同一估计会话中的新鲜里程计和姿态、机体静止，以及飞控报告上锁并允许解锁。带航点的计划还需要 planner 心跳。[服务单元](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly-daemon.service) · [任务接口](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-mission/src/lib.rs)
+`firefly.service` 的主进程 `ffctl process supervise` 按进程清单启动设备和算法。独立的 `firefly-daemon.service` 监听 `/run/firefly/mission.sock`。systemd 在 daemon 停止响应时单独重启它。`ffctl mission status` 在传感器上线前也可查询。`ready` 表示已有机体参数和新鲜的 FC 上锁回报。带航点的计划还需要 planner 心跳。SIL 和 HIL 都由 daemon 通过 supervisor 按阶段启动和停止 RootSLAM 与 depth。[服务单元](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly-daemon.service) · [任务接口](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-mission/src/lib.rs)
+
+正常停止 Pad 任务服务时，daemon 发送 Abort，持续续租，等连续 0.75 s 的 DISARMED 回报后释放 Pad 控制权并退出。Abort 回报确认 landing 已暂停动作。Pad 停机等待期间，daemon 向 systemd 报告状态并定期发送 `EXTEND_TIMEOUT_USEC`。停止父服务时，systemd 先等待 daemon 退出，再停止提供反馈的 `firefly.service`。进程故障仍受 watchdog、管理器超时和租约到期约束。[服务停止时限](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) · [服务停止顺序](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Before=)
+
+USB HIL 的 IMU 和 FC 状态来自 Mac。切换到完整仿真清单之前，旧服务须已停止。切换程序在本次开机的 `/run` 登记 HIL 会话，daemon 在启动时读取身份。USB 看门狗判定主机失联后，只对该会话发出停止请求。daemon 验证启动身份和当前仿真清单，将未结束的仿真任务记为中断，然后退出。看门狗在服务停止后恢复实机清单和 ADB。[USB 看门狗](development.md#usb-看门狗)
 
 回执保存在 `state/missions/<boot-id>/<mission-id>.json`。同一开机内重试相同 ID 和计划会得到已有回执。首次受理落盘后才发送 ARM，架次号落盘后才发布离地事件。daemon 重启时从持久回执恢复，未完成任务进入收尾。桌面 SIL 用独立安装目录区分同一次 Mac 开机内的不同场景。[任务实现](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/firefly/firefly-daemon/src/flight.rs)
 
 | 对外阶段 | daemon 推进条件 |
 |---|---|
-| `arm` | 发送一次 ARM，等待 FC 报告 `ARMED_GROUNDED` 后进入起飞。 |
-| `takeoff`、`hover` | 请求起飞，等待 FC 转入 HOLD，再按计划计满悬停时间。带航点的任务开始导航，悬停任务进入着陆流程。 |
-| `navigate` | 发布本次目标，核对同一目标的新鲜规划状态与参考，再请求 TRACK。等待确认时，每份新的 HOLD 回报允许重试一次。收到 TRACK 后结束握手。途经点以 `passed` 推进，停稳点以完成标志和实测到达条件推进。返航沿用导航阶段。 |
-| `hold`、`dwell` | 确认 FC 已从 TRACK 切入 HOLD，计满停留时间后进入下一航点或着陆流程。精降计划先进入 acquire。 |
-| `acquire` | 进入阶段时建立本次确认窗口，累计至少三个不同时间戳的有效目标，首尾至少相隔 0.15 秒。目标失效时重新计数。 |
-| `land` | 请求降落，观测到 FC 的 LAND 后等待 DISARMED。若 FC 回到 HOLD，重新请求并等待本次确认。 |
-| `ground` | 本架次收到 LAND 后，以首份 DISARMED 飞控回报为起点。连续上锁回报覆盖 0.75 秒时记为完成。按飞控测量时间计时，漏报后重新计时，状态异常或遥测过期进入恢复。 |
-| `recover`、`needs_operator` | 按 FC 实测模式请求地面上锁或空中降落。需人工处理时保留任务占用，持续确认上锁后记为 interrupted。 |
+| `arm` | 先发送 landing 起飞指令。确认同一指令的新鲜 H 和 Pad 参考且 FC 报告 `can_arm` 后请求解锁。 |
+| `pad_takeoff` | FC 从 `ARMED_GROUNDED` 进入 TRACK。landing 引导爬升到 `pad_hold`。到位要求水平与垂直残差至多 5 cm，航向偏差至多 3°。起飞超时 8 秒、航向偏差超过 10° 持续 1 秒或 H 连续 1 秒不可见时转着陆。 |
+| `sensing_init`、`sensing_timeout` | 在 pad 悬停点启动 RootSLAM 与 depth。交接时核对感知健康和参考连续性。每轮期限 30 秒，最多重试两次，耗尽后返场降落。 |
+| `flight` | 航点任务跟踪规划参考。无航点任务保持悬停点，计满 `hover_seconds` 后返场。 |
+| `waypoint_stop`、`dwell` | 航点停稳后确认 FC 进入 HOLD，再按计划停留。 |
+| `hold` | 感知或规划异常时暂停任务。健康恢复后继续飞行。健康状态允许时可返场，无法继续时等待操作员。 |
+| `return` | 航点完成或操作员请求返航后，traj 跟踪计划返场点。 |
+| `pad_approach` | traj 引导机体到 H 上方。landing 预发参考，配对测高、参考连续和 H 可见窗口通过后取得租约。收到 Pilot 对当前指令的跟踪确认后才下降。H 连续 3 秒不可见时等待操作员。 |
+| `pad_land` | landing 以有限速率下降，H 触地候选与 FC 当前指令的 `can_disarm` 同时通过后请求上锁。H 丢失时停止推进高度。Pilot 最多用 3.5 秒惯性推算保高，随后进入已有飞控降级。高于 0.3 m 且失标持续 1 秒时进入 `needs_operator`。 |
+| `ground` | 以首份 DISARMED 飞控回报为起点。连续上锁回报覆盖 0.75 秒时记为完成。按飞控测量时间计时，漏报后重新计时，状态异常或遥测过期进入恢复。 |
+| `recover`、`needs_operator` | Pad 故障时保留位置反馈并发送 Abort。恢复期核对新鲜的 Pad 测量和指令确认后可发出新的 Pad 降落指令。等人工处理时保持 Abort，收到连续上锁回报后结束中断任务。 |
 | `complete`、`interrupted` | 持久回执分别记录正常完成和中断收尾。每项已受理任务均可按 ID 查询。 |
 
-三个下视相机贴地时可失去视觉特征。任务收尾以飞控回报记录触地后的阶段时间。下一架次重新执行起飞就绪检查，以同一估计会话的当前位置、朝向建立本架次的起飞点。若地面定位漂移导致飞控禁止解锁或里程计速度超过 0.12 m/s，下一项任务等待就绪。
+`acquire`、`navigate` 和 `land` 保留为历史回执的阶段名。
+
+任务收尾以飞控回报记录触地后的阶段时间。下一架次重新检查 H、Pad 反馈及飞控解锁条件，并在到达悬停点后启动自己的 VIO 会话，建立新的 odom 坐标系。
+
+SIL 的 `log_0064` 记录过贴地解锁超时。场景机体在 H 中心正上方启动，落稳后下视光心距标记平面约 2 cm。该距离下 CIF 相机在标记平面的视野约 35×28 mm，场地模型中的 H 约为 163×195 mm。贴地全标记测量超出当前相机视野。冷启动仍需要符合实际安装的近地位置反馈。
 
 普通 LAND 缓降时，飞控连续 1 秒同时满足以下条件才自动上锁：相对起飞点高度至多 6 cm、垂速绝对值和水平速度分别至多 0.15 m/s、上一控制周期的集合推力低于触地门限、独立 IMU 新鲜且比力模长接近重力、角速度低。证据中断后重新计时。
 

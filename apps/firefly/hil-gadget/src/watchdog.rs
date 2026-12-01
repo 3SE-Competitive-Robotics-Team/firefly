@@ -1,5 +1,6 @@
 use crate::transition;
 use firefly_error::{Error, ErrorKind, IoResultExt, Result};
+use firefly_mission::hil_lifecycle::Session;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -7,6 +8,22 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HIL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BIND_TIMEOUT: Duration = Duration::from_secs(3);
+pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Called under the USB transition lock. A mismatched profile gets ordinary shutdown.
+pub fn restore_firefly(
+    root: &Path,
+    state: &Path,
+    stop: impl FnOnce(Duration) -> Result<()>,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(session) = Session::current(root, state) {
+        session.request_stop(state)?;
+    }
+    stop(RESTORE_SERVICE_TIMEOUT)?;
+    Session::clear(state)?;
+    restore()
+}
 
 pub struct Watchdog<'a> {
     pub gadget: &'a Path,
@@ -371,6 +388,102 @@ mod tests {
             })
             .unwrap();
             assert!(restored);
+        });
+    }
+
+    #[test]
+    fn host_loss_recovers_verified_hil_without_any_new_telemetry() {
+        fixture("stop_lost_host", |w| {
+            fs::remove_file(w.gadget.join("configs/c.1/ffs.adb")).unwrap();
+            link(w.gadget, "ffs.hil");
+            let root = w.state;
+            let profile = root.join("configs/processes.toml");
+            fs::create_dir_all(profile.parent().unwrap()).unwrap();
+            fs::write(
+                &profile,
+                include_bytes!("../../../../configs/processes-hil.toml"),
+            )
+            .unwrap();
+            let launched_session = Session::begin(root, w.state).unwrap();
+            fs::write(w.state.join("host_seen"), "last heartbeat").unwrap();
+            let start = Instant::now();
+            let mut timer = HilTimer::default();
+            w.poll(&mut timer, start, || panic!("missing host timeout"))
+                .unwrap();
+            let mut stopped = false;
+            w.poll(&mut timer, start + HIL_TIMEOUT, || {
+                restore_firefly(
+                    root,
+                    w.state,
+                    |limit| {
+                        assert_eq!(limit, RESTORE_SERVICE_TIMEOUT);
+                        assert!(transition::try_lock(w.state, "transition.lock")?.is_none());
+                        // This simulated daemon has no FC source and completes only for its own HIL stop.
+                        assert!(launched_session.stop_requested(root, w.state));
+                        stopped = true;
+                        Ok(())
+                    },
+                    || {
+                        assert!(!launched_session.stop_requested(root, w.state));
+                        fs::write(&profile, "normal")?;
+                        fs::remove_file(w.gadget.join("configs/c.1/ffs.hil"))?;
+                        link(w.gadget, "ffs.adb");
+                        w.rebind_adb()
+                    },
+                )
+            })
+            .unwrap();
+            assert!(stopped);
+            assert_eq!(fs::read_to_string(profile).unwrap(), "normal");
+            assert_eq!(fs::read(w.gadget.join("UDC")).unwrap(), b"test-udc\n");
+            assert!(
+                transition::try_lock(w.state, "transition.lock")
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn recovery_timeout_keeps_a_mismatched_stack_untouched_and_releases_lock() {
+        fixture("unproven_stop", |w| {
+            let root = w.state;
+            let profile = root.join("configs/processes.toml");
+            fs::create_dir_all(profile.parent().unwrap()).unwrap();
+            fs::write(
+                &profile,
+                include_bytes!("../../../../configs/processes-hil.toml"),
+            )
+            .unwrap();
+            let old_session = Session::begin(root, w.state).unwrap();
+            fs::write(&profile, "normal").unwrap();
+            fs::write(w.pending, "").unwrap();
+            let start = Instant::now();
+            let mut timer = HilTimer::default();
+            w.poll(&mut timer, start, || panic!("missing startup grace"))
+                .unwrap();
+            let result = w.poll(&mut timer, start + HIL_TIMEOUT, || {
+                restore_firefly(
+                    root,
+                    w.state,
+                    |limit| {
+                        assert_eq!(limit, RESTORE_SERVICE_TIMEOUT);
+                        assert!(!old_session.stop_requested(root, w.state));
+                        Err(Error::new(
+                            ErrorKind::Timeout,
+                            "ordinary stop still pending",
+                        ))
+                    },
+                    || panic!("restore must wait for the service to stop"),
+                )
+            });
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
+            assert_eq!(fs::read_to_string(profile).unwrap(), "normal");
+            assert!(
+                transition::try_lock(w.state, "transition.lock")
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
