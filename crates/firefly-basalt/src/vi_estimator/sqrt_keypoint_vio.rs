@@ -14,7 +14,7 @@ use crate::imu::preintegration::IntegratedImuMeasurement;
 use crate::{
     linearization::{
         landmark_block,
-        linearization_base::{LinearizationBase, Options, is_linearization_sqrt},
+        linearization_base::{Options, create, is_linearization_sqrt},
     },
     optical_flow::OpticalFlowResult,
     utils::{
@@ -359,7 +359,7 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
             accel_bias_weight_sqrt: &self.accel_bias_sqrt_weight,
             imu_meas: self.imu_meas.iter().map(|(&t, m)| (t, m)).collect(),
         };
-        let mut linearization = LinearizationBase::<S, 6>::create(
+        let mut linearization = create::<S, 6>(
             &self.ba,
             &order,
             self.options(),
@@ -723,7 +723,7 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
                 .map(|(&t, m)| (t, m))
                 .collect(),
         };
-        let mut linearization = LinearizationBase::<S, 6>::create(
+        let mut linearization = create::<S, 6>(
             &self.ba,
             order,
             self.options(),

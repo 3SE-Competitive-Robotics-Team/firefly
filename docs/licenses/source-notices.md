@@ -28,9 +28,8 @@
 | [crates/firefly-basalt/src/linearization/landmark_block_abs_dynamic.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/landmark_block_abs_dynamic.rs) | 8, 62, 132 |
 | [crates/firefly-basalt/src/linearization/landmark_block.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/landmark_block.rs) | 1, 61 |
 | [crates/firefly-basalt/src/linearization/linearization_abs_qr.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/linearization_abs_qr.rs) | 1, 63 |
-| [crates/firefly-basalt/src/linearization/linearization_abs_sc.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/linearization_abs_sc.rs) | 1, 64 |
 | [crates/firefly-basalt/src/linearization/linearization_base.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/linearization_base.rs) | 1, 65 |
-| [crates/firefly-basalt/src/linearization/linearization_rel_sc.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/linearization_rel_sc.rs) | 1, 66 |
+| [crates/firefly-basalt/src/linearization/linearization_sc.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/linearization_sc.rs) | 1, 64, 66 |
 | [crates/firefly-basalt/src/linearization/mod.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/linearization/mod.rs) | 67 |
 | [crates/firefly-basalt/src/mapper_sim_naive.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/mapper_sim_naive.rs) | 1, 70 |
 | [crates/firefly-basalt/src/mapper_sim.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/mapper_sim.rs) | 1, 69 |

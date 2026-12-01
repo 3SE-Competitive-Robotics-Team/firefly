@@ -4,7 +4,7 @@ use firefly_basalt::imu::preintegration::IntegratedImuMeasurement;
 use firefly_basalt::{
     linearization::{
         landmark_block,
-        linearization_base::{LinearizationBase, Options},
+        linearization_base::{Options, create},
     },
     utils::{
         imu_types::{
@@ -393,7 +393,7 @@ fn run<S: BasaltScalar>(text: &str, mode: Option<LinearizationType>) {
                     .map(|i| scalar(-0.125) + scalar(f64::from(i)) * (scalar(0.25) / scalar(17.))),
             ),
         };
-        let mut linearization = LinearizationBase::<S, 6>::create(
+        let mut linearization = create::<S, 6>(
             &ba,
             &order,
             options,
@@ -509,6 +509,30 @@ fn run<S: BasaltScalar>(text: &str, mode: Option<LinearizationType>) {
                 );
             }
         }
+        let damping = scalar(0.5);
+        assert!(!linearization.has_pose_damping());
+        linearization.set_pose_damping(damping);
+        assert!(linearization.has_pose_damping());
+        let (damped_h, damped_b) = linearization.assemble_normal_equations(&ba);
+        let expected_h = &h + DMatrix::identity(size, size) * damping;
+        let roundoff = scalar(128.) * S::default_epsilon();
+        assert!((&damped_h - expected_h).norm() <= roundoff * damped_h.norm());
+        assert!((&damped_b - &b).norm() <= roundoff * b.norm());
+        let (jacobian, residual) = linearization.assemble_square_root_system(&ba);
+        // The QR square-root path dampens only the camera columns.
+        let mut expected_root_h = damped_h.clone();
+        if kind == LinearizationType::AbsQr {
+            for i in ba.frame_poses.len() * 6..size {
+                expected_root_h[(i, i)] -= damping;
+            }
+        }
+        assert!(
+            (jacobian.transpose() * &jacobian - expected_root_h).norm()
+                <= roundoff * damped_h.norm(),
+            "{kind:?} square-root Hessian, prior={with_prior}, IMU={with_imu}"
+        );
+        assert!((jacobian.transpose() * residual - &damped_b).norm() <= roundoff * damped_b.norm());
+        linearization.set_pose_damping(S::zero());
         let increment =
             DVector::from_iterator(size, (0..size).map(|i| scalar((i as f64 - 8.) * 0.000_125)));
         let decrease = linearization.back_substitute(&mut ba, &increment);

@@ -1,6 +1,8 @@
 use super::{
-    imu_block::ImuBlock, landmark_block::RelPoseLin,
-    landmark_block_abs_dynamic::LandmarkBlockAbsDynamic, linearization_base::Options,
+    imu_block::ImuBlock,
+    landmark_block::RelPoseLin,
+    landmark_block_abs_dynamic::LandmarkBlockAbsDynamic,
+    linearization_base::{Linearization, Options},
 };
 use crate::{
     optimization::accumulator::DenseAccumulator,
@@ -113,7 +115,12 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
             num_rows,
         }
     }
-    pub fn linearize_problem(&mut self, estimator: &BundleAdjustmentBase<S>) -> (S, bool) {
+}
+
+impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
+    for LinearizationAbsQr<'_, S, POSE_SIZE>
+{
+    fn linearize_problem(&mut self, estimator: &BundleAdjustmentBase<S>) -> (S, bool) {
         self.pose_damping = S::zero();
         self.pose_damping_sqrt = S::zero();
         self.marg_scaling = DVector::zeros(0);
@@ -167,25 +174,24 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
         }
         (error, valid)
     }
-    pub fn perform_qr(&mut self) {
+    fn perform_qr(&mut self) {
         self.landmark_blocks
             .par_iter_mut()
             .for_each(LandmarkBlockAbsDynamic::perform_qr);
     }
     /// # Panics
     /// Requires nonnegative damping.
-    pub fn set_pose_damping(&mut self, lambda: S) {
+    fn set_pose_damping(&mut self, lambda: S) {
         assert!(lambda >= S::zero());
         self.pose_damping = lambda;
         self.pose_damping_sqrt = lambda.sqrt();
     }
-    #[must_use]
-    pub fn has_pose_damping(&self) -> bool {
+    fn has_pose_damping(&self) -> bool {
         self.pose_damping > S::zero()
     }
     /// # Panics
     /// Requires a pose increment matching the ordering.
-    pub fn back_substitute(
+    fn back_substitute(
         &mut self,
         estimator: &mut BundleAdjustmentBase<S>,
         increment: &DVector<S>,
@@ -211,8 +217,7 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
         }
         decrease
     }
-    #[must_use]
-    pub fn jacobian_column_squared_norms(&self) -> DVector<S> {
+    fn jacobian_column_squared_norms(&self) -> DVector<S> {
         let mut result = self
             .landmark_blocks
             .par_iter()
@@ -239,14 +244,14 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
         }
         result
     }
-    pub fn scale_jl_cols(&mut self) {
+    fn scale_jl_cols(&mut self) {
         self.landmark_blocks
             .par_iter_mut()
             .for_each(LandmarkBlockAbsDynamic::scale_landmark_columns);
     }
     /// # Panics
     /// Requires unscaled marginalization data and valid block states.
-    pub fn scale_jp_cols(&mut self, scaling: &DVector<S>) {
+    fn scale_jp_cols(&mut self, scaling: &DVector<S>) {
         self.landmark_blocks
             .par_iter_mut()
             .for_each(|block| block.scale_pose_columns(scaling));
@@ -258,15 +263,14 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
             self.marg_scaling = scaling.rows(0, prior.h.ncols()).into_owned();
         }
     }
-    pub fn set_landmark_damping(&mut self, lambda: S) {
+    fn set_landmark_damping(&mut self, lambda: S) {
         self.landmark_blocks
             .par_iter_mut()
             .for_each(|block| block.set_landmark_damping(lambda));
     }
-    #[must_use]
     /// # Panics
     /// Requires a square-root marginalization prior and valid block dimensions.
-    pub fn assemble_square_root_system(
+    fn assemble_square_root_system(
         &self,
         estimator: &BundleAdjustmentBase<S>,
     ) -> (DMatrix<S>, DVector<S>) {
@@ -311,10 +315,9 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
         }
         (jacobian, residual)
     }
-    #[must_use]
     /// # Panics
     /// Requires an unscaled marginalization prior.
-    pub fn assemble_normal_equations(
+    fn assemble_normal_equations(
         &self,
         estimator: &BundleAdjustmentBase<S>,
     ) -> (DMatrix<S>, DVector<S>) {

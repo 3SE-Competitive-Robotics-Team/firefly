@@ -8,7 +8,7 @@ use super::{
 };
 use crate::imu::imu_types::PoseVelBiasState;
 use crate::{
-    linearization::linearization_base::{LinearizationBase, Options, is_linearization_sqrt},
+    linearization::linearization_base::{Options, create, is_linearization_sqrt},
     optical_flow::OpticalFlowResult,
     utils::{
         imu_types::{
@@ -536,7 +536,7 @@ impl<S: BasaltScalar> SqrtKeypointVoEstimator<S> {
             let square_root =
                 is_linearization_sqrt(self.config.vio_linearization_type) && self.marg_data.is_sqrt;
             let linearize_timer = Timer::default();
-            let mut l = LinearizationBase::<S, 6>::create(
+            let mut l = create::<S, 6>(
                 &self.base,
                 &order,
                 self.options(),
@@ -611,7 +611,7 @@ impl<S: BasaltScalar> SqrtKeypointVoEstimator<S> {
             };
             if self.config.vio_debug || self.config.vio_extended_logging {
                 self.nullspace_marg_data.order = self.marg_data.order.clone();
-                let mut l = LinearizationBase::<S, 6>::create(
+                let mut l = create::<S, 6>(
                     &self.base,
                     &order,
                     self.options(),
@@ -708,7 +708,7 @@ impl<S: BasaltScalar> SqrtKeypointVoEstimator<S> {
             .add("num_obs", self.base.lmdb.num_observations() as f64)
             .format("count");
         let mut timer = Timer::default();
-        let mut linearization = LinearizationBase::<S, 6>::create(
+        let mut linearization = create::<S, 6>(
             &self.base,
             &order,
             self.options(),

@@ -1,12 +1,12 @@
-use super::landmark_block;
 use super::{
-    linearization_abs_qr::LinearizationAbsQr, linearization_abs_sc::LinearizationAbsSc,
-    linearization_rel_sc::LinearizationRelSc,
+    linearization_abs_qr::LinearizationAbsQr,
+    linearization_sc::{LinearizationAbsSc, LinearizationRelSc},
 };
 use crate::utils::vio_config::LinearizationType;
 use crate::{
     utils::imu_types::{AbsOrderMap, ImuLinData, MargLinData},
     vi_estimator::ba_base::BundleAdjustmentBase,
+    vi_estimator::landmark_database::ObservationIndex,
 };
 use firefly_calibration::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options<S: BasaltScalar> {
-    pub lb_options: landmark_block::Options<S>,
+    pub lb_options: super::landmark_block::Options<S>,
     pub linearization_type: LinearizationType,
 }
 #[must_use]
@@ -25,147 +25,148 @@ pub fn is_linearization_sqrt(kind: LinearizationType) -> bool {
     }
 }
 
-/// The three concrete implementations of the original virtual interface.
-pub enum LinearizationBase<'a, S: BasaltScalar, const POSE_SIZE: usize = 6> {
-    AbsQr(LinearizationAbsQr<'a, S, POSE_SIZE>),
-    AbsSc(LinearizationAbsSc<'a, S, POSE_SIZE>),
-    RelSc(LinearizationRelSc<'a, S, POSE_SIZE>),
-}
-macro_rules! dispatch{($value:expr,$method:ident $(,$arg:expr)*)=>{match $value{Self::AbsQr(value)=>value.$method($($arg),*),Self::AbsSc(value)=>value.$method($($arg),*),Self::RelSc(value)=>value.$method($($arg),*)}};}
-impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationBase<'a, S, POSE_SIZE> {
-    #[must_use]
-    #[expect(clippy::too_many_arguments, reason = "Original factory parameters")]
-    pub fn create(
-        estimator: &BundleAdjustmentBase<S>,
-        order: &'a AbsOrderMap,
-        options: Options<S>,
-        marginalization: Option<&'a MargLinData<S>>,
-        imu: Option<&'a ImuLinData<'a, S>>,
-        used: Option<&BTreeSet<i64>>,
-        lost: Option<&HashSet<usize>>,
-        last_timestamp: i64,
-    ) -> Self {
-        match options.linearization_type {
-            LinearizationType::AbsQr => Self::AbsQr(LinearizationAbsQr::new(
-                estimator,
-                order,
-                options,
-                marginalization,
-                imu,
-                used,
-                lost,
-                last_timestamp,
-            )),
-            LinearizationType::AbsSc => Self::AbsSc(LinearizationAbsSc::new(
-                estimator,
-                order,
-                options,
-                marginalization,
-                imu,
-                used,
-                lost,
-                last_timestamp,
-            )),
-            LinearizationType::RelSc => Self::RelSc(LinearizationRelSc::new(
-                estimator,
-                order,
-                options,
-                marginalization,
-                imu,
-                used,
-                lost,
-                last_timestamp,
-            )),
-        }
-    }
-    pub fn linearize_problem(&mut self, estimator: &BundleAdjustmentBase<S>) -> (S, bool) {
-        dispatch!(self, linearize_problem, estimator)
-    }
-    pub fn perform_qr(&mut self) {
-        dispatch!(self, perform_qr);
-    }
-    pub fn back_substitute(
+/// 三种线性化后端共用的接口：绝对 QR、绝对 Schur 补、相对 Schur 补。
+///
+/// 调用方只依赖本 trait，新增后端时签名只需实现一次。
+pub trait Linearization<S: BasaltScalar, const POSE_SIZE: usize>: Send + Sync {
+    fn linearize_problem(&mut self, estimator: &BundleAdjustmentBase<S>) -> (S, bool);
+    fn perform_qr(&mut self);
+    fn back_substitute(
         &mut self,
         estimator: &mut BundleAdjustmentBase<S>,
         increment: &DVector<S>,
-    ) -> S {
-        dispatch!(self, back_substitute, estimator, increment)
-    }
-    /// Allocate and assemble dense `(H, b)` normal equations, including damping and prior terms.
+    ) -> S;
+    /// Assemble dense `(H, b)` normal equations, including damping and prior terms.
     #[must_use]
-    pub fn assemble_normal_equations(
+    fn assemble_normal_equations(
         &self,
         estimator: &BundleAdjustmentBase<S>,
-    ) -> (DMatrix<S>, DVector<S>) {
-        dispatch!(self, assemble_normal_equations, estimator)
-    }
-    /// Allocate and assemble a reduced `(J, r)` square-root system.
+    ) -> (DMatrix<S>, DVector<S>);
+    /// Assemble a reduced `(J, r)` square-root system.
     /// Schur backends factor the assembled normal equations.
     #[must_use]
-    pub fn assemble_square_root_system(
+    fn assemble_square_root_system(
         &self,
         estimator: &BundleAdjustmentBase<S>,
-    ) -> (DMatrix<S>, DVector<S>) {
-        dispatch!(self, assemble_square_root_system, estimator)
-    }
-    pub fn set_pose_damping(&mut self, lambda: S) {
-        dispatch!(self, set_pose_damping, lambda);
-    }
+    ) -> (DMatrix<S>, DVector<S>);
+    fn set_pose_damping(&mut self, lambda: S);
     #[must_use]
-    pub fn has_pose_damping(&self) -> bool {
-        dispatch!(self, has_pose_damping)
-    }
-    pub fn set_landmark_damping(&mut self, lambda: S) {
-        dispatch!(self, set_landmark_damping, lambda);
-    }
-    pub fn scale_jl_cols(&mut self) {
-        dispatch!(self, scale_jl_cols);
-    }
-    pub fn scale_jp_cols(&mut self, scaling: &DVector<S>) {
-        dispatch!(self, scale_jp_cols, scaling);
-    }
+    fn has_pose_damping(&self) -> bool;
+    fn set_landmark_damping(&mut self, lambda: S);
+    fn scale_jl_cols(&mut self);
+    fn scale_jp_cols(&mut self, scaling: &DVector<S>);
     /// Compute squared state-Jacobian column norms for column scaling.
     /// # Panics
     /// Only the absolute QR backend implements column scaling; Schur backends abort this query.
     #[must_use]
-    pub fn jacobian_column_squared_norms(&self) -> DVector<S> {
-        dispatch!(self, jacobian_column_squared_norms)
+    fn jacobian_column_squared_norms(&self) -> DVector<S>;
+}
+
+/// 按配置选出的线性化后端。
+///
+/// # Panics
+/// 后端构造要求调用方提供与配置一致的状态与航迹输入。
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::implicit_hasher,
+    reason = "Original factory parameters; the lost set comes from the estimator"
+)]
+pub fn create<'a, S: BasaltScalar, const POSE_SIZE: usize>(
+    estimator: &BundleAdjustmentBase<S>,
+    order: &'a AbsOrderMap,
+    options: Options<S>,
+    marginalization: Option<&'a MargLinData<S>>,
+    imu: Option<&'a ImuLinData<'a, S>>,
+    used: Option<&'a BTreeSet<i64>>,
+    lost: Option<&'a HashSet<usize>>,
+    last_timestamp: i64,
+) -> Box<dyn Linearization<S, POSE_SIZE> + 'a> {
+    match options.linearization_type {
+        LinearizationType::AbsQr => Box::new(LinearizationAbsQr::new(
+            estimator,
+            order,
+            options,
+            marginalization,
+            imu,
+            used,
+            lost,
+            last_timestamp,
+        )),
+        LinearizationType::AbsSc => Box::new(LinearizationAbsSc::<S, POSE_SIZE>::new(
+            estimator,
+            order,
+            options,
+            marginalization,
+            imu,
+            used,
+            lost,
+            last_timestamp,
+        )),
+        LinearizationType::RelSc => Box::new(LinearizationRelSc::<S, POSE_SIZE>::new(
+            estimator,
+            order,
+            options,
+            marginalization,
+            imu,
+            used,
+            lost,
+            last_timestamp,
+        )),
     }
 }
 
-pub(crate) fn select_observations(
-    observations: &crate::vi_estimator::landmark_database::ObservationIndex,
-    used: Option<&std::collections::BTreeSet<i64>>,
-    lost: Option<&std::collections::HashSet<usize>>,
-    last_timestamp: i64,
-) -> crate::vi_estimator::landmark_database::ObservationIndex {
-    let Some(used) = used else {
-        return observations.clone();
-    };
-    let mut selected = crate::vi_estimator::landmark_database::ObservationIndex::new();
-    for (&host, targets) in observations {
-        let include_host = used.contains(&host.frame_id);
-        let mut target_map = std::collections::BTreeMap::new();
-        for (&target, ids) in targets {
-            if target.frame_id > last_timestamp {
-                continue;
-            }
-            if include_host {
-                target_map.insert(target, ids.clone());
-            } else if let Some(lost) = lost {
-                let ids: std::collections::BTreeSet<_> =
-                    ids.iter().filter(|id| lost.contains(id)).copied().collect();
-                if !ids.is_empty() {
-                    target_map.insert(target, ids);
+/// 参与本次线性化的观测。
+///
+/// 没有帧过滤需求时直接借用整张索引；只有边缘化与丢失地标才需要物化一份过滤结果。
+pub(crate) enum SelectedObservations<'a> {
+    All(&'a ObservationIndex),
+    Filtered(ObservationIndex),
+}
+
+impl<'a> SelectedObservations<'a> {
+    pub(crate) fn select(
+        observations: &'a ObservationIndex,
+        used: Option<&BTreeSet<i64>>,
+        lost: Option<&HashSet<usize>>,
+        last_timestamp: i64,
+    ) -> Self {
+        let Some(used) = used else {
+            return Self::All(observations);
+        };
+        let mut selected = ObservationIndex::new();
+        for (&host, targets) in observations {
+            let include_host = used.contains(&host.frame_id);
+            let mut target_map = std::collections::BTreeMap::new();
+            for (&target, ids) in targets {
+                if target.frame_id > last_timestamp {
+                    continue;
+                }
+                if include_host {
+                    target_map.insert(target, ids.clone());
+                } else if let Some(lost) = lost {
+                    let ids: BTreeSet<_> =
+                        ids.iter().filter(|id| lost.contains(id)).copied().collect();
+                    if !ids.is_empty() {
+                        target_map.insert(target, ids);
+                    }
                 }
             }
+            if !target_map.is_empty() {
+                selected.insert(host, target_map);
+            }
         }
-        if !target_map.is_empty() {
-            selected.insert(host, target_map);
+        Self::Filtered(selected)
+    }
+
+    pub(crate) fn index(&self) -> &ObservationIndex {
+        match self {
+            Self::All(observations) => observations,
+            Self::Filtered(observations) => observations,
         }
     }
-    selected
 }
+
 pub(crate) fn normal_to_square_root<S: BasaltScalar>(
     hessian: nalgebra::DMatrix<S>,
     rhs: &nalgebra::DVector<S>,
@@ -193,4 +194,57 @@ pub(crate) fn normal_to_square_root<S: BasaltScalar>(
         };
     }
     (root, result.column(0).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ObservationIndex, SelectedObservations};
+    use firefly_calibration::observation::TimeCamId;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    #[test]
+    fn schur_observations_keep_used_hosts_and_lost_landmarks_through_cutoff() {
+        let used_host = TimeCamId::new(10, 0);
+        let other_host = TimeCamId::new(10, 1);
+        let outside_host = TimeCamId::new(20, 0);
+        let cutoff = TimeCamId::new(30, 1);
+        let future = TimeCamId::new(31, 0);
+        let observations = ObservationIndex::from([
+            (
+                used_host,
+                BTreeMap::from([(cutoff, BTreeSet::from([1])), (future, BTreeSet::from([1]))]),
+            ),
+            (other_host, BTreeMap::from([(cutoff, BTreeSet::from([2]))])),
+            (
+                outside_host,
+                BTreeMap::from([
+                    (used_host, BTreeSet::from([4])),
+                    (cutoff, BTreeSet::from([3, 4])),
+                    (future, BTreeSet::from([3])),
+                ]),
+            ),
+        ]);
+        let lost = HashSet::from([3]);
+        let all = SelectedObservations::select(&observations, None, Some(&lost), 0);
+        assert_eq!(
+            std::ptr::from_ref(all.index()),
+            std::ptr::from_ref(&observations)
+        );
+
+        let used = BTreeSet::from([10]);
+        let selected = SelectedObservations::select(&observations, Some(&used), Some(&lost), 30);
+        let mut expected = ObservationIndex::from([
+            (used_host, BTreeMap::from([(cutoff, BTreeSet::from([1]))])),
+            (other_host, BTreeMap::from([(cutoff, BTreeSet::from([2]))])),
+            (
+                outside_host,
+                BTreeMap::from([(cutoff, BTreeSet::from([3]))]),
+            ),
+        ]);
+        assert_eq!(selected.index(), &expected);
+
+        expected.remove(&outside_host);
+        let selected = SelectedObservations::select(&observations, Some(&used), None, 30);
+        assert_eq!(selected.index(), &expected);
+    }
 }
