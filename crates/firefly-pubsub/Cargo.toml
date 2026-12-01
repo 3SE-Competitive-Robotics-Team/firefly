@@ -11,6 +11,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+bytemuck = "1.25.2"
 firefly-base.workspace = true
 fastrace = { workspace = true }
 firefly-error = { workspace = true }

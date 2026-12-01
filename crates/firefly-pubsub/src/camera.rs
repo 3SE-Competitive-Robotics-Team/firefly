@@ -145,6 +145,16 @@ image_message!(
     IMAGE_SIZE
 );
 
+impl DepthImageMessage {
+    /// Append the row-major F32 pixel bits in little-endian order.
+    pub fn append_le_pixels(&self, bytes: &mut Vec<u8>) {
+        #[cfg(target_endian = "little")]
+        bytes.extend_from_slice(bytemuck::cast_slice(&self.data));
+        #[cfg(target_endian = "big")]
+        bytes.extend(self.data.iter().flat_map(|value| value.to_le_bytes()));
+    }
+}
+
 impl Default for DepthImageMessage {
     #[allow(clippy::large_stack_arrays)]
     fn default() -> Self {

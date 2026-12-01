@@ -3758,6 +3758,7 @@ dependencies = [
 name = "firefly-pubsub"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "fastrace",
  "firefly-base",
  "firefly-error",

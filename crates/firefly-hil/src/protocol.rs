@@ -674,13 +674,12 @@ impl Wire for Vec<ImuMessage> {
 
 impl Wire for Box<DepthImageMessage> {
     fn encode_body(&self, out: &mut Output) {
+        out.reserve_exact(16 + size_of_val(&self.data));
         put_u16(out, u16::try_from(self.width).unwrap_or(0));
         put_u16(out, u16::try_from(self.height).unwrap_or(0));
         put_i32(out, self.sensor_id);
         put_f64(out, self.timestamp);
-        for &value in &self.data {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
+        self.append_le_pixels(out);
     }
 
     fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
