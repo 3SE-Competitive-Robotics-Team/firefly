@@ -1,4 +1,6 @@
 //! Operator and onboard client contract for one powered run.
+pub mod hil_lifecycle;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -13,8 +15,22 @@ pub enum Phase {
     Arm,
     Takeoff,
     Hover,
+    /// 由 landing 闭环爬升到 pad 系悬停点。
+    PadTakeoff,
+    /// 悬停点上启动并等待 VIO 与深度同时健康。
+    SensingInit,
+    /// 感知初始化超时，正在重启感知或等待操作员。
+    SensingTimeout,
+    /// 航点飞行结束后，沿 odom 参考返场。
+    Return,
+    /// 返场，交给 landing 之前的接近段。
+    PadApproach,
+    /// landing 闭环下降。
+    PadLand,
+    Flight,
     Navigate,
     Hold,
+    WaypointStop,
     Dwell,
     Acquire,
     Land,
@@ -51,11 +67,18 @@ pub struct Waypoint {
 pub struct Plan {
     #[serde(default)]
     pub return_offset: [f64; 2],
+    /// pad 系悬停点（原点 H 中心，`z` 向上）：起飞后在此完成感知初始化。
+    #[serde(default = "default_pad_hold")]
+    pub pad_hold: [f64; 3],
     pub altitude: f64,
     pub hover_seconds: f64,
     pub precision_land: bool,
     #[serde(default)]
     pub waypoints: Vec<Waypoint>,
+}
+
+fn default_pad_hold() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
 }
 
 impl Plan {
@@ -94,6 +117,13 @@ impl Plan {
             return Err(firefly_error::Error::new(
                 firefly_error::ErrorKind::InvalidArgument,
                 "return offset must be within 0.3 m of takeoff",
+            ));
+        }
+        let [hold_x, hold_y, hold_z] = self.pad_hold;
+        if !(0.8..=2.0).contains(&hold_z) || !(0.0..=0.5).contains(&hold_x.hypot(hold_y)) {
+            return Err(firefly_error::Error::new(
+                firefly_error::ErrorKind::InvalidArgument,
+                "pad hold point requires height in [0.8,2.0] m and horizontal offset <= 0.5 m",
             ));
         }
         if !((0.5..=2.0).contains(&self.altitude)
@@ -148,6 +178,7 @@ pub enum Request {
     Status { id: Option<String> },
     Submit { id: String, plan: Plan },
     Cancel { id: String },
+    Return { id: String },
 }
 
 #[must_use]
@@ -161,6 +192,11 @@ pub fn valid_id(id: &str) -> bool {
 #[must_use]
 pub fn runtime_dir() -> PathBuf {
     runtime_dir_for(&firefly_config::paths::root())
+}
+
+#[must_use]
+pub fn supervisor_socket_path() -> PathBuf {
+    runtime_dir().join("supervisor.sock")
 }
 
 /// Resolve sockets for the board installation or an isolated SIL prefix.
@@ -244,6 +280,7 @@ mod tests {
     fn final_pass_needs_a_distinct_return_goal() {
         let mut plan = Plan {
             altitude: 1.7,
+            pad_hold: default_pad_hold(),
             return_offset: [0., 0.],
             hover_seconds: 1.,
             precision_land: true,
@@ -273,6 +310,7 @@ mod tests {
             altitude: 2.,
             hover_seconds: 600.,
             return_offset: [0., 0.],
+            pad_hold: default_pad_hold(),
             precision_land: false,
             waypoints: vec![Waypoint {
                 arrival: Arrival::Stop,

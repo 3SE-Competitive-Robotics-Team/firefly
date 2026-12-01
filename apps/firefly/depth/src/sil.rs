@@ -1,3 +1,4 @@
+use crate::model::DepthModel;
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_pubsub::camera::{IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH};
 use ort::{session::Session, value::Tensor};
@@ -7,13 +8,26 @@ fn inference_error(error: impl Into<ort::Error>) -> Error {
     Error::caused_by(ErrorKind::Internal, "run ZipDepth ONNX", error.into())
 }
 
+fn input_pair<'a>(
+    left: &'a [u8],
+    right: &'a [u8],
+) -> Result<(&'a [u8; IMAGE_SIZE], &'a [u8; IMAGE_SIZE])> {
+    match (left.try_into(), right.try_into()) {
+        (Ok(left), Ok(right)) => Ok((left, right)),
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            "Stereo image dimensions differ from ZipDepth ONNX input",
+        )),
+    }
+}
+
 pub struct Model {
     session: Session,
     input: Tensor<u8>,
 }
 
-impl Model {
-    pub fn open() -> Result<Self> {
+impl DepthModel for Model {
+    fn open() -> Result<Self> {
         let env = ort::init().build().map_err(inference_error)?;
         let path = firefly_config::paths::models("zipdepth/metric-center-fine4-320.onnx");
         let session = Session::builder(&env)
@@ -34,12 +48,13 @@ impl Model {
         Ok(Self { session, input })
     }
 
-    pub fn run<T>(
+    fn run<T>(
         &mut self,
-        left: &[u8; IMAGE_SIZE],
-        right: &[u8; IMAGE_SIZE],
+        left: &[u8],
+        right: &[u8],
         consume: impl FnOnce(&[f32]) -> Result<T>,
     ) -> Result<T> {
+        let (left, right) = input_pair(left, right)?;
         let (_, input) = self
             .input
             .try_extract_tensor_mut::<u8>()

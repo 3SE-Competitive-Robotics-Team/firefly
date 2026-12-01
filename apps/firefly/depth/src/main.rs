@@ -1,10 +1,7 @@
 mod events;
-#[cfg_attr(all(target_os = "linux", target_arch = "aarch64"), path = "board.rs")]
-#[cfg_attr(
-    not(all(target_os = "linux", target_arch = "aarch64")),
-    path = "sil.rs"
-)]
 mod model;
+
+use model::DepthModel;
 
 use firefly_pubsub::{
     camera::{

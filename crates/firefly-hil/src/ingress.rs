@@ -79,6 +79,14 @@ impl SensorIngress {
         let message = Message::decode(kind, &body)?;
         match message {
             Message::Imu(samples) => Ok(self.ports.sensors.publish_imu(&samples)?),
+            Message::FcAttitude(attitude) => {
+                self.ports
+                    .sensors
+                    .fc_attitude
+                    .publish(attitude)
+                    .map_err(io::Error::other)?;
+                Ok(0)
+            }
             Message::Gray(image) => {
                 let publisher = if image.sensor_id == 0 {
                     &self.ports.sensors.left

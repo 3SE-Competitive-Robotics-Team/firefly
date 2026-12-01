@@ -4,6 +4,7 @@ use firefly_flight::{
 };
 use firefly_imu::{Estimator, Sample};
 use firefly_pubsub::{
+    attitude::{FC_ATTITUDE_BUFFER_SIZE, FC_ATTITUDE_TOPIC, FcAttitudeMessage},
     control::{CONTROL_BUFFER_SIZE, CONTROL_TOPIC, ControlMessage},
     imu::{IMU_SUBSCRIPTION, IMU_TOPIC, ImuMessage},
     node::create_node,
@@ -20,7 +21,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(usage_rs::Cli)]
@@ -39,8 +40,58 @@ struct Config {
 }
 
 const PERIOD: Duration = Duration::from_millis(1);
+const ATTITUDE_PERIOD_S: f64 = 0.01;
 const STICK_TIMEOUT: Duration = Duration::from_millis(100);
 static RUNNING: AtomicBool = AtomicBool::new(true);
+
+struct AttitudeReports {
+    session: u64,
+    sequence: u64,
+    next_capture: Option<f64>,
+}
+
+impl AttitudeReports {
+    fn new(session: u64) -> Self {
+        Self {
+            session,
+            sequence: 0,
+            next_capture: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.next_capture.is_some() {
+            *self = Self::new(self.session.wrapping_add(1).max(1));
+        }
+    }
+
+    fn sample(
+        &mut self,
+        timestamp: f64,
+        rotation: &UnitQuaternion<f64>,
+    ) -> Option<FcAttitudeMessage> {
+        let deadline = self.next_capture.unwrap_or(timestamp);
+        // Allow rounding at the grid boundary. Resume from the current capture after a missed period.
+        let capture = timestamp + 1e-9;
+        if capture < deadline {
+            return None;
+        }
+        let next = deadline + ATTITUDE_PERIOD_S;
+        self.next_capture = Some(if next > capture {
+            next
+        } else {
+            timestamp + ATTITUDE_PERIOD_S
+        });
+        let message = FcAttitudeMessage::new(
+            timestamp,
+            self.session,
+            self.sequence,
+            rotation.coords.into(),
+        );
+        self.sequence = self.sequence.wrapping_add(1);
+        Some(message)
+    }
+}
 
 fn demand(command: Option<(SticksMessage, Instant)>, stamp: f64) -> Option<AngleDemand> {
     command
@@ -96,8 +147,19 @@ fn run_app() -> firefly_error::Result<()> {
         AIRFRAME_BUFFER_SIZE,
     )?;
     let motors = Publisher::with_topic_and_buffer(&node, CONTROL_TOPIC, Some(CONTROL_BUFFER_SIZE))?;
+    let attitude = Publisher::with_topic_buffer_publishers(
+        &node,
+        FC_ATTITUDE_TOPIC,
+        Some(FC_ATTITUDE_BUFFER_SIZE),
+        Some(1),
+    )?;
     let viz = VizPublisher::new(&node)?;
     let mut filter = Estimator::new(firefly_imu::Options::default())?;
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let session = u64::try_from(started.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let mut attitude_reports = AttitudeReports::new(session);
     let mut controller = Controller::new(cfg.control);
     let mut command = None;
     let mut model = None;
@@ -147,9 +209,15 @@ fn run_app() -> firefly_error::Result<()> {
                     stamp = sample.timestamp;
                     gyro = sample.gyro;
                     imu_at = Some(now);
+                    if let Some(state) = filter.state()
+                        && let Some(report) = attitude_reports.sample(stamp, &state.rotation)
+                    {
+                        attitude.publish(report)?;
+                    }
                 }
                 Err(_) if grounded => {
                     filter = Estimator::new(firefly_imu::Options::default())?;
+                    attitude_reports.reset();
                     imu_at = None;
                 }
                 Err(_) => imu_at = None,
@@ -302,6 +370,32 @@ fn run_app() -> firefly_error::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attitude_reports_follow_capture_time_and_restart_with_a_new_session() {
+        let mut reports = AttitudeReports::new(7);
+        let rotation = UnitQuaternion::from_euler_angles(0.1, -0.2, 0.3);
+        let messages: Vec<_> = (0..1000)
+            .filter_map(|ms| reports.sample(0.503 + f64::from(ms) / 1000., &rotation))
+            .collect();
+        assert_eq!(messages.len(), 100);
+        for (sequence, message) in (0_u32..).zip(messages) {
+            let expected_time = 0.503 + f64::from(sequence) * ATTITUDE_PERIOD_S;
+            assert!((message.timestamp - expected_time).abs() < 1e-9);
+            assert_eq!(message.posterior_time, message.timestamp);
+            assert_eq!(message.session, 7);
+            assert_eq!(message.sequence, u64::from(sequence));
+            assert_eq!(message.quat_xyzw, <[f64; 4]>::from(rotation.coords));
+        }
+        let after_gap = reports.sample(1.75, &rotation).unwrap();
+        assert_eq!(after_gap.timestamp, 1.75);
+        assert_eq!(after_gap.sequence, 100);
+        assert!(reports.sample(1.751, &rotation).is_none());
+        reports.reset();
+        let restarted = reports.sample(2., &rotation).unwrap();
+        assert_eq!((restarted.session, restarted.sequence), (8, 0));
+    }
+
     #[test]
     fn simulated_motor_output_requires_fresh_valid_sticks() {
         let at = Instant::now();

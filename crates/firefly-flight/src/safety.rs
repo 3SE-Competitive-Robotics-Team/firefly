@@ -8,9 +8,9 @@ use crate::fsm::Health;
 pub enum ArmingCheck {
     /// 必须处于 `DISARMED`。
     Disarmed = 0,
-    /// 状态估计已初始化且主姿态链路新鲜。
+    /// 飞控姿态链路新鲜。
     EstimatorReady = 1,
-    /// 姿态会话未改变（VIO 重启后不能沿用旧会话）。
+    /// 飞控姿态会话及序号连续。
     AttitudeSession = 2,
     /// 已收到机体/执行器描述。
     AirframeReady = 3,
@@ -65,8 +65,8 @@ impl ArmingCheck {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Disarmed => "当前不在停机状态",
-            Self::EstimatorReady => "状态估计未就绪",
-            Self::AttitudeSession => "VIO 会话已改变",
+            Self::EstimatorReady => "飞控姿态未就绪",
+            Self::AttitudeSession => "飞控姿态会话或序号不连续",
             Self::AirframeReady => "未收到机体描述",
             Self::OdometryAlive => "里程计陈旧",
             Self::ImuAlive => "IMU 陈旧",
@@ -88,7 +88,7 @@ impl FailsafeFlags {
     pub const LOCAL_VELOCITY_INVALID: Self = Self(1 << 2);
     pub const IMU_STALE: Self = Self(1 << 3);
     pub const AIRFRAME_MISSING: Self = Self(1 << 4);
-    /// VIO 会话改变（不可恢复，需重启 FC）。
+    /// 飞控姿态会话改变或序号中断。
     pub const ATTITUDE_SESSION_CHANGED: Self = Self(1 << 5);
     /// `Track` 下参考流暂时缺席（尚未到失联超时）。
     pub const REFERENCE_STALE: Self = Self(1 << 6);

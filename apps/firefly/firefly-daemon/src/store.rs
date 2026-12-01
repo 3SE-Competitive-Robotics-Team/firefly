@@ -47,7 +47,6 @@ impl Store {
             if !firefly_mission::valid_id(&r.mission.id)
                 || path.file_stem() != Some(Path::new(&r.mission.id).as_os_str())
                 || r.mission.run != self.run
-                || session.is_some_and(|s| s != r.mission.session)
             {
                 return Err(io::Error::other("inconsistent mission receipt"));
             }
@@ -76,6 +75,7 @@ pub struct Recovered {
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Commit {
+    Update,
     Accepted(f64),
     Airborne(f64),
     PhaseChanged(f64),
@@ -182,6 +182,7 @@ mod tests {
                     altitude: 1.,
                     hover_seconds: 2.,
                     return_offset: [0.; 2],
+                    pad_hold: [0., 0., 1.],
                     precision_land: false,
                     waypoints: vec![],
                 },

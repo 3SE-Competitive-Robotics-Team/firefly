@@ -5,7 +5,7 @@
 use std::io;
 
 use firefly_pubsub::activity::ActivityMessage;
-use firefly_pubsub::attitude::AttitudeMessage;
+use firefly_pubsub::attitude::{AttitudeMessage, FcAttitudeMessage};
 use firefly_pubsub::camera::{
     DOWN_SIZE, DepthImageMessage, GrayImageMessage, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH,
 };
@@ -28,7 +28,7 @@ use firefly_pubsub::viz::{
 
 pub const MAGIC: [u8; 4] = *b"FHL1";
 /// 当前协议版本；接收端拒绝版本不一致的帧，主机与板端同步部署。
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 19;
 pub const HEADER_LEN: usize = 48;
 /// Maximum serialized JSON request or reply, excluding its 8-byte correlation ID.
 pub const MISSION_BODY_MAX: usize = 8192;
@@ -87,6 +87,7 @@ pub enum Kind {
     MissionRequest = 29,
     MissionReply = 30,
     VioPrediction = 31,
+    FcAttitude = 32,
 }
 
 impl Kind {
@@ -130,6 +131,7 @@ impl Kind {
             29 => Self::MissionRequest,
             30 => Self::MissionReply,
             31 => Self::VioPrediction,
+            32 => Self::FcAttitude,
             _ => return None,
         })
     }
@@ -139,6 +141,7 @@ impl Kind {
     pub const fn link(self) -> Link {
         match self {
             Self::Imu
+            | Self::FcAttitude
             | Self::GrayLeft
             | Self::GrayRight
             | Self::ImageChunk
@@ -187,6 +190,7 @@ impl Kind {
             Self::Viz => "viz",
             Self::Voxels => "voxels",
             Self::Imu => "imu",
+            Self::FcAttitude => "fc_attitude",
             Self::GrayLeft => "gray_left",
             Self::GrayRight => "gray_right",
             Self::Depth => "depth",
@@ -316,6 +320,20 @@ pub struct ImageChunk {
     pub data: Vec<u8>,
 }
 
+/// 消息体写缓冲：字段按各消息的固定顺序追加，不含帧头。
+type Output = Vec<u8>;
+
+/// 每条消息自带消息体编解码；[`Message::encode`] 与 [`Message::decode`]
+/// 只按变体分发，线上布局由各实现独占。
+trait Wire: Sized {
+    /// 追加消息体（不含帧头）。
+    fn encode_body(&self, out: &mut Output);
+
+    /// 解析消息体；`kind` 用于校验载荷与消息类型一致（仅灰度图区分左右目），
+    /// 尾部多余字节由 [`Message::decode`] 统一拒绝。
+    fn decode_body(kind: Kind, input: &mut Input<'_>) -> io::Result<Self>;
+}
+
 /// 协议消息。
 ///
 /// 变体大小差异来自定长遥测结构；消息按值传递时只搬移几百字节，
@@ -327,6 +345,7 @@ pub enum Message {
     HelloAck(HelloAck),
     /// IMU 批次（至少一条）。
     Imu(Vec<ImuMessage>),
+    FcAttitude(FcAttitudeMessage),
     /// 灰度图（装箱，避免 300KiB 消息按值搬移撑爆线程栈）。
     Gray(Box<GrayImageMessage>),
     Depth(Box<DepthImageMessage>),
@@ -395,6 +414,7 @@ impl Message {
             Self::Hello(_) => Kind::Hello,
             Self::HelloAck(_) => Kind::HelloAck,
             Self::Imu(_) => Kind::Imu,
+            Self::FcAttitude(_) => Kind::FcAttitude,
             Self::Gray(message) => {
                 if message.sensor_id == 0 {
                     Kind::GrayLeft
@@ -436,6 +456,7 @@ impl Message {
     pub fn capture_time(&self) -> f64 {
         match self {
             Self::Imu(samples) => samples.first().map_or(-1.0, |m| m.timestamp),
+            Self::FcAttitude(m) => m.timestamp,
             Self::Gray(m) => m.timestamp,
             Self::Depth(m) => m.timestamp,
             Self::ImageChunk(m) => m.header.timestamp,
@@ -467,308 +488,42 @@ impl Message {
         }
     }
 
+    /// 序列化消息体；帧头由 [`crate::frame`] 的写入端添加。
     #[must_use]
-    #[allow(clippy::too_many_lines)] // 线上格式按类型平铺，拆函数只会增加跳转
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Output::new();
         match self {
-            Self::Hello(hello) => {
-                put_u16(&mut out, hello.version);
-                out.push(hello.role);
-                out.push(0);
-                put_u64(&mut out, hello.session);
-            }
-            Self::HelloAck(ack) => {
-                put_u16(&mut out, ack.version);
-                out.push(ack.status);
-                out.push(0);
-                put_u64(&mut out, ack.board_session);
-                put_f64(&mut out, ack.uptime_s);
-            }
-            Self::Imu(samples) => {
-                put_u16(&mut out, u16::try_from(samples.len()).unwrap_or(0));
-                put_u16(&mut out, 0);
-                for sample in samples {
-                    put_f64(&mut out, sample.timestamp);
-                    for value in [
-                        sample.angular_velocity_x,
-                        sample.angular_velocity_y,
-                        sample.angular_velocity_z,
-                        sample.linear_acceleration_x,
-                        sample.linear_acceleration_y,
-                        sample.linear_acceleration_z,
-                    ] {
-                        put_f64(&mut out, value);
-                    }
-                }
-            }
-            Self::Gray(message) => {
-                put_u16(&mut out, u16::try_from(message.width).unwrap_or(0));
-                put_u16(&mut out, u16::try_from(message.height).unwrap_or(0));
-                out.push(u8::try_from(message.sensor_id).unwrap_or(0));
-                out.push(0);
-                put_f64(&mut out, message.timestamp);
-                out.extend_from_slice(&message.data);
-            }
-            Self::Depth(message) => {
-                put_u16(&mut out, u16::try_from(message.width).unwrap_or(0));
-                put_u16(&mut out, u16::try_from(message.height).unwrap_or(0));
-                put_i32(&mut out, message.sensor_id);
-                put_f64(&mut out, message.timestamp);
-                for &value in &message.data {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-            Self::ImageChunk(chunk) => {
-                out.extend_from_slice(&chunk.header.encode());
-                out.extend_from_slice(&chunk.data);
-            }
-            Self::Airframe(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_f64(&mut out, message.mass);
-                for value in [message.inertia_x, message.inertia_y, message.inertia_z] {
-                    put_f64(&mut out, value);
-                }
-                put_f64(&mut out, message.linear_drag);
-                put_f64(&mut out, message.angular_drag);
-                for rotor in message.rotor_positions {
-                    for value in rotor {
-                        put_f64(&mut out, value);
-                    }
-                }
-                for value in message.rotor_spins {
-                    put_f64(&mut out, value);
-                }
-                put_f64(&mut out, message.max_thrust_per_motor);
-                put_f64(&mut out, message.torque_coefficient);
-            }
-            Self::Sticks(message) => {
-                put_f64(&mut out, message.state_time);
-                for value in message.channels {
-                    put_u16(&mut out, value);
-                }
-            }
+            Self::Hello(message) => message.encode_body(&mut out),
+            Self::HelloAck(message) => message.encode_body(&mut out),
+            Self::Imu(samples) => samples.encode_body(&mut out),
+            Self::FcAttitude(message) => message.encode_body(&mut out),
+            Self::Gray(message) => message.encode_body(&mut out),
+            Self::Depth(message) => message.encode_body(&mut out),
+            Self::ImageChunk(message) => message.encode_body(&mut out),
+            Self::Airframe(message) => message.encode_body(&mut out),
+            Self::Sticks(message) => message.encode_body(&mut out),
             Self::Odometry(message) | Self::CorrectedOdometry(message) => {
-                put_f64(&mut out, message.timestamp);
-                for value in [
-                    message.position_x,
-                    message.position_y,
-                    message.position_z,
-                    message.velocity_x,
-                    message.velocity_y,
-                    message.velocity_z,
-                    message.quat_x,
-                    message.quat_y,
-                    message.quat_z,
-                    message.quat_w,
-                ] {
-                    put_f64(&mut out, value);
-                }
-                out.push(u8::from(message.is_initialized));
+                message.encode_body(&mut out);
             }
-            Self::VioAttitude(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_f64(&mut out, message.posterior_time);
-                put_u64(&mut out, message.session);
-                for value in message.quat_xyzw {
-                    put_f64(&mut out, value);
-                }
-                for value in message.angular_velocity {
-                    put_f64(&mut out, value);
-                }
-                for value in message.gyro_bias {
-                    put_f64(&mut out, value);
-                }
-                put_u32(&mut out, message.stereo_landmarks);
-            }
-            Self::Command(message) => {
-                put_f64(&mut out, message.timestamp);
-                out.push(message.kind);
-                put_f64(&mut out, message.altitude);
-                put_u64(&mut out, message.sequence);
-            }
-            Self::Goal(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_f64(&mut out, message.position_x);
-                put_f64(&mut out, message.position_y);
-                put_f64(&mut out, message.position_z);
-                put_f64(&mut out, message.yaw);
-                put_u64(&mut out, message.has_yaw);
-                put_u64(&mut out, message.arrival);
-                put_f64s(&mut out, &message.next_position);
-            }
-            Self::Reference(message) => {
-                for value in [
-                    message.timestamp,
-                    message.position_x,
-                    message.position_y,
-                    message.position_z,
-                    message.velocity_x,
-                    message.velocity_y,
-                    message.velocity_z,
-                    message.acceleration_x,
-                    message.acceleration_y,
-                    message.acceleration_z,
-                    message.yaw,
-                    message.yaw_dot,
-                ] {
-                    put_f64(&mut out, value);
-                }
-                for value in message
-                    .alignment_translation
-                    .into_iter()
-                    .chain(message.alignment_rotation)
-                {
-                    put_f64(&mut out, value);
-                }
-                put_u64(&mut out, message.has_alignment);
-                put_f64(&mut out, message.goal_timestamp);
-            }
-            Self::VioPrediction(m) => {
-                put_f64(&mut out, m.timestamp);
-                put_u64(&mut out, m.sequence);
-                put_f64s(&mut out, &m.position);
-                put_f64s(&mut out, &m.quat_xyzw);
-                put_f64s(&mut out, &m.velocity);
-                put_f64s(&mut out, &m.angular_velocity);
-                put_f64(&mut out, m.posterior_age_s);
-                out.push(m.has_attitude);
-            }
-            Self::FcStatus(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_u64(&mut out, message.sequence);
-                out.push(message.mode);
-                out.push(message.can_arm);
-            }
-            Self::PlannerStatus(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_f64(&mut out, message.goal_timestamp);
-                put_u64(&mut out, message.finished);
-                put_u64(&mut out, message.passed);
-            }
-            Self::Navigation(message) => {
-                out.extend(Self::Odometry(message.odom).encode());
-                put_f64s(&mut out, &message.translation);
-                put_f64s(&mut out, &message.rotation);
-                put_u64(&mut out, message.revision);
-                put_u64(&mut out, message.external_map);
-            }
-            Self::Viz(message) => {
-                put_u32(&mut out, message.kind);
-                put_u32(&mut out, message.entity_len);
-                out.extend_from_slice(&message.entity);
-                put_f64(&mut out, message.timestamp);
-                put_u64(&mut out, message.sequence);
-                out.extend_from_slice(&message.color);
-                put_f64s(&mut out, &message.xyz);
-                put_f64s(&mut out, &message.quat_xyzw);
-                put_u32(&mut out, message.point_count);
-                for point in &message.points[..(message.point_count as usize).min(POINTS_MAX)] {
-                    put_f64s(&mut out, point);
-                }
-                put_u32(&mut out, message.arrow_count);
-                for (origin, vector) in message.arrow_origins
-                    [..(message.arrow_count as usize).min(ARROWS_MAX)]
-                    .iter()
-                    .zip(&message.arrow_vectors[..(message.arrow_count as usize).min(ARROWS_MAX)])
-                {
-                    put_f64s(&mut out, origin);
-                    put_f64s(&mut out, vector);
-                }
-                put_u32(&mut out, message.scalar_count);
-                put_f64s(
-                    &mut out,
-                    &message.scalars[..(message.scalar_count as usize).min(SCALARS_MAX)],
-                );
-                put_u32(&mut out, message.bin_count);
-                for value in &message.bins[..(message.bin_count as usize).min(BINS_MAX)] {
-                    put_u64(&mut out, *value);
-                }
-                put_i64(&mut out, message.bin_start);
-                put_i64(&mut out, message.bin_width);
-            }
-            Self::Voxels(message) => {
-                put_u32(&mut out, message.kind);
-                put_u32(&mut out, message.entity_len);
-                out.extend_from_slice(&message.entity);
-                put_f64(&mut out, message.timestamp);
-                put_u64(&mut out, message.sequence);
-                put_u32(&mut out, message.chunk_index);
-                put_u32(&mut out, message.chunk_count);
-                for value in message.voxel_size.into_iter().chain(message.voxel_origin) {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
-                put_u32(&mut out, message.voxel_count);
-                for index in &message.voxels[..(message.voxel_count as usize).min(VOXELS_MAX)] {
-                    for value in index {
-                        put_i32(&mut out, *value);
-                    }
-                }
-            }
-            Self::Activity(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_u64(&mut out, message.owner);
-                put_u64(&mut out, message.sequence);
-                put_u32(&mut out, message.mask);
-                put_u32(&mut out, message.lease_ms);
-            }
-            Self::LandingTarget(message) => {
-                put_f64(&mut out, message.timestamp);
-                put_u64(&mut out, message.session);
-                for value in message.position {
-                    put_f64(&mut out, value);
-                }
-                put_f64(&mut out, message.reprojection_px);
-                put_f64(&mut out, message.confidence);
-                put_u32(&mut out, message.team);
-                put_u32(&mut out, message.valid);
-                put_u32(&mut out, message.h_pose_valid);
-                put_f64s(&mut out, &message.body_from_h_translation);
-                put_f64s(&mut out, &message.body_from_h_xyzw);
-                put_f64(&mut out, message.h_pose_reprojection_px);
-            }
-            Self::Scalar(message) => {
-                put_u32(&mut out, message.kind);
-                put_u32(&mut out, message.entity_len);
-                put_f64(&mut out, message.timestamp);
-                out.extend_from_slice(&message.entity);
-                for value in message.scalars {
-                    put_f64(&mut out, value);
-                }
-                put_u32(&mut out, message.scalar_count);
-                put_u64(&mut out, message.sequence);
-            }
-            Self::Log(message) => {
-                out.push(message.log_level);
-                out.push(message.tag_len);
-                put_u16(&mut out, message.reserved[0].into());
-                put_u32(&mut out, message.text_len);
-                put_f64(&mut out, message.sim_time);
-                out.extend_from_slice(&message.tag);
-                out.extend_from_slice(&message.text);
-                put_i64(&mut out, message.wall_secs);
-                put_u32(&mut out, message.wall_nanos);
-                put_u64(&mut out, message.trace_id_hi);
-                put_u64(&mut out, message.trace_id_lo);
-                put_u64(&mut out, message.sequence);
-                put_u64(&mut out, message.dropped_records);
-            }
-            Self::Stats(stats) => {
-                put_u64(&mut out, stats.sensor_messages);
-                put_u64(&mut out, stats.command_messages);
-                put_u64(&mut out, stats.control_messages);
-                put_u64(&mut out, stats.telemetry_messages);
-                put_u64(&mut out, stats.dropped_images);
-                put_f64(&mut out, stats.imu_gap_seconds);
-                put_u32(&mut out, stats.uplink_backlog);
-                put_f64(&mut out, stats.since_host_data_s);
-                put_u64(&mut out, stats.uplink_errors);
-            }
+            Self::VioAttitude(message) => message.encode_body(&mut out),
+            Self::Command(message) => message.encode_body(&mut out),
+            Self::Goal(message) => message.encode_body(&mut out),
+            Self::Reference(message) => message.encode_body(&mut out),
+            Self::VioPrediction(message) => message.encode_body(&mut out),
+            Self::FcStatus(message) => message.encode_body(&mut out),
+            Self::PlannerStatus(message) => message.encode_body(&mut out),
+            Self::Navigation(message) => message.encode_body(&mut out),
+            Self::Viz(message) => message.encode_body(&mut out),
+            Self::Voxels(message) => message.encode_body(&mut out),
+            Self::Activity(message) => message.encode_body(&mut out),
+            Self::LandingTarget(message) => message.encode_body(&mut out),
+            Self::Scalar(message) => message.encode_body(&mut out),
+            Self::Log(message) => message.encode_body(&mut out),
+            Self::Stats(message) => message.encode_body(&mut out),
             Self::Ping(token) | Self::Pong(token) => put_u64(&mut out, *token),
             Self::Bye(reason) => out.push(*reason),
             Self::MissionRequest(id, body) | Self::MissionReply(id, body) => {
-                put_u64(&mut out, *id);
-                out.extend_from_slice(body);
+                encode_mission(*id, body, &mut out);
             }
         }
         out
@@ -776,444 +531,50 @@ impl Message {
 
     /// # Errors
     /// 长度、取值或消息类型不合法时返回 [`io::ErrorKind::InvalidData`]。
-    #[allow(clippy::too_many_lines)] // 与 encode 对称的平铺结构
     pub fn decode(kind: Kind, body: &[u8]) -> io::Result<Self> {
         let mut input = Input::new(body);
         let message = match kind {
-            Kind::Hello => {
-                let version = input.u16()?;
-                let role = input.u8()?;
-                let _reserved = input.u8()?;
-                Self::Hello(Hello {
-                    version,
-                    role,
-                    session: input.u64()?,
-                })
-            }
-            Kind::HelloAck => {
-                let version = input.u16()?;
-                let status = input.u8()?;
-                let _reserved = input.u8()?;
-                Self::HelloAck(HelloAck {
-                    version,
-                    status,
-                    board_session: input.u64()?,
-                    uptime_s: input.f64()?,
-                })
-            }
-            Kind::Imu => {
-                let count = usize::from(input.u16()?);
-                let _reserved = input.u16()?;
-                if count == 0 || count > MAX_IMU_BATCH {
-                    return Err(invalid("imu batch size"));
-                }
-                let mut samples = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let timestamp = input.f64()?;
-                    samples.push(ImuMessage {
-                        timestamp,
-                        angular_velocity_x: input.f64()?,
-                        angular_velocity_y: input.f64()?,
-                        angular_velocity_z: input.f64()?,
-                        linear_acceleration_x: input.f64()?,
-                        linear_acceleration_y: input.f64()?,
-                        linear_acceleration_z: input.f64()?,
-                    });
-                }
-                Self::Imu(samples)
-            }
+            Kind::Hello => Self::Hello(Hello::decode_body(kind, &mut input)?),
+            Kind::HelloAck => Self::HelloAck(HelloAck::decode_body(kind, &mut input)?),
+            Kind::Imu => Self::Imu(Vec::<ImuMessage>::decode_body(kind, &mut input)?),
+            Kind::FcAttitude => Self::FcAttitude(FcAttitudeMessage::decode_body(kind, &mut input)?),
             Kind::GrayLeft | Kind::GrayRight => {
-                let width = input.u16()?;
-                let height = input.u16()?;
-                let sensor_id = i32::from(input.u8()?);
-                let _reserved = input.u8()?;
-                if usize::from(width) != IMAGE_WIDTH || usize::from(height) != IMAGE_HEIGHT {
-                    return Err(invalid("gray image size"));
-                }
-                if (sensor_id == 0) != (kind == Kind::GrayLeft) {
-                    return Err(invalid("gray image sensor id"));
-                }
-                let timestamp = input.f64()?;
-                let data: [u8; IMAGE_SIZE] = input
-                    .bytes(IMAGE_SIZE)?
-                    .try_into()
-                    .map_err(|_| invalid("gray image payload"))?;
-                Self::Gray(Box::new(GrayImageMessage {
-                    timestamp,
-                    sensor_id,
-                    width: u32::from(width),
-                    height: u32::from(height),
-                    data,
-                }))
+                Self::Gray(Box::<GrayImageMessage>::decode_body(kind, &mut input)?)
             }
-            Kind::Depth => {
-                let width = input.u16()?;
-                let height = input.u16()?;
-                let sensor_id = input.i32()?;
-                if sensor_id != 0
-                    || usize::from(width) != IMAGE_WIDTH
-                    || usize::from(height) != IMAGE_HEIGHT
-                {
-                    return Err(invalid("left depth dimensions/id"));
-                }
-                let timestamp = input.f64()?;
-                let raw = input.bytes(IMAGE_SIZE * 4)?;
-                let mut message = Box::new(DepthImageMessage {
-                    timestamp,
-                    sensor_id,
-                    width: u32::from(width),
-                    height: u32::from(height),
-                    ..DepthImageMessage::default()
-                });
-                for (index, slot) in message.data.iter_mut().enumerate() {
-                    let offset = index * 4;
-                    *slot = f32::from_le_bytes([
-                        raw[offset],
-                        raw[offset + 1],
-                        raw[offset + 2],
-                        raw[offset + 3],
-                    ]);
-                }
-                Self::Depth(message)
+            Kind::Depth => Self::Depth(Box::<DepthImageMessage>::decode_body(kind, &mut input)?),
+            Kind::ImageChunk => Self::ImageChunk(ImageChunk::decode_body(kind, &mut input)?),
+            Kind::Airframe => Self::Airframe(AirframeMessage::decode_body(kind, &mut input)?),
+            Kind::Sticks => Self::Sticks(SticksMessage::decode_body(kind, &mut input)?),
+            Kind::Odometry => Self::Odometry(OdomMessage::decode_body(kind, &mut input)?),
+            Kind::CorrectedOdometry => {
+                Self::CorrectedOdometry(OdomMessage::decode_body(kind, &mut input)?)
             }
-            Kind::ImageChunk => {
-                let body = input.bytes(body.len())?;
-                let header = ImageChunkHeader::decode(body)?;
-                let data = body[IMAGE_CHUNK_HEADER_LEN..].to_vec();
-                Self::ImageChunk(ImageChunk { header, data })
+            Kind::VioAttitude => Self::VioAttitude(AttitudeMessage::decode_body(kind, &mut input)?),
+            Kind::Command => Self::Command(CommandMessage::decode_body(kind, &mut input)?),
+            Kind::Goal => Self::Goal(GoalMessage::decode_body(kind, &mut input)?),
+            Kind::Reference => Self::Reference(ReferenceMessage::decode_body(kind, &mut input)?),
+            Kind::VioPrediction => {
+                Self::VioPrediction(VioPrediction::decode_body(kind, &mut input)?)
             }
-            Kind::Airframe => {
-                let timestamp = input.f64()?;
-                let mass = input.f64()?;
-                let inertia_x = input.f64()?;
-                let inertia_y = input.f64()?;
-                let inertia_z = input.f64()?;
-                let linear_drag = input.f64()?;
-                let angular_drag = input.f64()?;
-                let mut rotor_positions = [[0.0; 3]; 4];
-                for rotor in &mut rotor_positions {
-                    for value in rotor {
-                        *value = input.f64()?;
-                    }
-                }
-                let mut rotor_spins = [0.0; 4];
-                for value in &mut rotor_spins {
-                    *value = input.f64()?;
-                }
-                Self::Airframe(AirframeMessage {
-                    timestamp,
-                    mass,
-                    inertia_x,
-                    inertia_y,
-                    inertia_z,
-                    linear_drag,
-                    angular_drag,
-                    rotor_positions,
-                    rotor_spins,
-                    max_thrust_per_motor: input.f64()?,
-                    torque_coefficient: input.f64()?,
-                })
+            Kind::FcStatus => Self::FcStatus(FcStatusMessage::decode_body(kind, &mut input)?),
+            Kind::PlannerStatus => {
+                Self::PlannerStatus(PlannerStatusMessage::decode_body(kind, &mut input)?)
             }
-            Kind::Sticks => {
-                let state_time = input.f64()?;
-                let channels = [input.u16()?, input.u16()?, input.u16()?, input.u16()?];
-                Self::Sticks(SticksMessage {
-                    state_time,
-                    channels,
-                })
-            }
-            Kind::Odometry | Kind::CorrectedOdometry => {
-                let message = input.odom()?;
-                if kind == Kind::Odometry {
-                    Self::Odometry(message)
-                } else {
-                    Self::CorrectedOdometry(message)
-                }
-            }
-            Kind::VioAttitude => {
-                let timestamp = input.f64()?;
-                let posterior_time = input.f64()?;
-                let session = input.u64()?;
-                let mut quat_xyzw = [0.0; 4];
-                for value in &mut quat_xyzw {
-                    *value = input.f64()?;
-                }
-                let mut angular_velocity = [0.0; 3];
-                for value in &mut angular_velocity {
-                    *value = input.f64()?;
-                }
-                let mut gyro_bias = [0.0; 3];
-                for value in &mut gyro_bias {
-                    *value = input.f64()?;
-                }
-                Self::VioAttitude(AttitudeMessage {
-                    timestamp,
-                    posterior_time,
-                    session,
-                    quat_xyzw,
-                    angular_velocity,
-                    gyro_bias,
-                    stereo_landmarks: input.u32()?,
-                })
-            }
-            Kind::Command => {
-                let timestamp = input.f64()?;
-                let kind = input.u8()?;
-                let altitude = input.f64()?;
-                let sequence = input.u64()?;
-                Self::Command(CommandMessage {
-                    timestamp,
-                    kind,
-                    altitude,
-                    sequence,
-                })
-            }
-            Kind::Goal => Self::Goal(GoalMessage {
-                timestamp: input.f64()?,
-                position_x: input.f64()?,
-                position_y: input.f64()?,
-                position_z: input.f64()?,
-                yaw: input.f64()?,
-                has_yaw: input.u64()?,
-                arrival: input.u64()?,
-                next_position: input.f64s()?,
-            }),
-            Kind::Reference => Self::Reference(ReferenceMessage {
-                timestamp: input.f64()?,
-                position_x: input.f64()?,
-                position_y: input.f64()?,
-                position_z: input.f64()?,
-                velocity_x: input.f64()?,
-                velocity_y: input.f64()?,
-                velocity_z: input.f64()?,
-                acceleration_x: input.f64()?,
-                acceleration_y: input.f64()?,
-                acceleration_z: input.f64()?,
-                yaw: input.f64()?,
-                yaw_dot: input.f64()?,
-                alignment_translation: [input.f64()?, input.f64()?, input.f64()?],
-                alignment_rotation: [input.f64()?, input.f64()?, input.f64()?, input.f64()?],
-                has_alignment: input.u64()?,
-                goal_timestamp: input.f64()?,
-            }),
-            Kind::VioPrediction => Self::VioPrediction(VioPrediction {
-                timestamp: input.f64()?,
-                sequence: input.u64()?,
-                position: input.f64s()?,
-                quat_xyzw: input.f64s()?,
-                velocity: input.f64s()?,
-                angular_velocity: input.f64s()?,
-                posterior_age_s: input.f64()?,
-                has_attitude: input.u8()?,
-            }),
-            Kind::FcStatus => Self::FcStatus(FcStatusMessage {
-                timestamp: input.f64()?,
-                sequence: input.u64()?,
-                mode: input.u8()?,
-                can_arm: input.u8()?,
-            }),
-            Kind::PlannerStatus => Self::PlannerStatus(PlannerStatusMessage {
-                timestamp: input.f64()?,
-                goal_timestamp: input.f64()?,
-                finished: input.u64()?,
-                passed: input.u64()?,
-            }),
-            Kind::Navigation => Self::Navigation(NavigationMessage {
-                odom: input.odom()?,
-                translation: input.f64s()?,
-                rotation: input.f64s()?,
-                revision: input.u64()?,
-                external_map: input.u64()?,
-            }),
-            Kind::Viz => {
-                let mut message = Box::<VizMessage>::default();
-                message.kind = input.u32()?;
-                message.entity_len = input.count(ENTITY_MAX)?;
-                message.entity.copy_from_slice(input.bytes(ENTITY_MAX)?);
-                message.timestamp = input.f64()?;
-                message.sequence = input.u64()?;
-                message.color.copy_from_slice(input.bytes(3)?);
-                message.xyz = input.f64s()?;
-                message.quat_xyzw = input.f64s()?;
-                message.point_count = input.count(POINTS_MAX)?;
-                for point in &mut message.points[..message.point_count as usize] {
-                    *point = input.f64s()?;
-                }
-                message.arrow_count = input.count(ARROWS_MAX)?;
-                for (origin, vector) in message.arrow_origins[..message.arrow_count as usize]
-                    .iter_mut()
-                    .zip(&mut message.arrow_vectors[..message.arrow_count as usize])
-                {
-                    *origin = input.f64s()?;
-                    *vector = input.f64s()?;
-                }
-                message.scalar_count = input.count(SCALARS_MAX)?;
-                for value in &mut message.scalars[..message.scalar_count as usize] {
-                    *value = input.f64()?;
-                }
-                message.bin_count = input.count(BINS_MAX)?;
-                for value in &mut message.bins[..message.bin_count as usize] {
-                    *value = input.u64()?;
-                }
-                message.bin_start = input.i64()?;
-                message.bin_width = input.i64()?;
-                Self::Viz(message)
-            }
-            Kind::Voxels => {
-                let kind = input.u32()?;
-                if !matches!(
-                    kind,
-                    viz_kind::VOXELS | viz_kind::VOXELS_ADD | viz_kind::VOXELS_REMOVE
-                ) {
-                    return Err(invalid("voxel kind"));
-                }
-                let entity_len = input.count(ENTITY_MAX)?;
-                let mut message = Box::new(VoxelMessage::base(kind, -1.0, ""));
-                message.entity_len = entity_len;
-                message.entity.copy_from_slice(input.bytes(ENTITY_MAX)?);
-                message.timestamp = input.f64()?;
-                message.sequence = input.u64()?;
-                message.chunk_index = input.u32()?;
-                message.chunk_count = input.u32()?;
-                if message.chunk_count == 0 || message.chunk_index >= message.chunk_count {
-                    return Err(invalid("voxel chunk index"));
-                }
-                for value in message
-                    .voxel_size
-                    .iter_mut()
-                    .chain(&mut message.voxel_origin)
-                {
-                    *value =
-                        f32::from_le_bytes(input.bytes(4)?.try_into().map_err(|_| invalid("f32"))?);
-                }
-                message.voxel_count = input.count(VOXELS_MAX)?;
-                for index in &mut message.voxels[..message.voxel_count as usize] {
-                    for value in index {
-                        *value = input.i32()?;
-                    }
-                }
-                Self::Voxels(message)
-            }
-            Kind::Activity => {
-                let message = ActivityMessage {
-                    timestamp: input.f64()?,
-                    owner: input.u64()?,
-                    sequence: input.u64()?,
-                    mask: input.u32()?,
-                    lease_ms: input.u32()?,
-                };
-                if !message.valid() {
-                    return Err(invalid("activity lease"));
-                }
-                Self::Activity(message)
-            }
+            Kind::Navigation => Self::Navigation(NavigationMessage::decode_body(kind, &mut input)?),
+            Kind::Viz => Self::Viz(Box::<VizMessage>::decode_body(kind, &mut input)?),
+            Kind::Voxels => Self::Voxels(Box::<VoxelMessage>::decode_body(kind, &mut input)?),
+            Kind::Scalar => Self::Scalar(ScalarMessage::decode_body(kind, &mut input)?),
             Kind::LandingTarget => {
-                let timestamp = input.f64()?;
-                let session = input.u64()?;
-                let position = [input.f64()?, input.f64()?, input.f64()?];
-                let reprojection_px = input.f64()?;
-                let confidence = input.f64()?;
-                let team = input.u32()?;
-                let valid = input.u32()?;
-                let h_pose_valid = input.u32()?;
-                if team > 1 || valid > 1 || h_pose_valid > 1 {
-                    return Err(invalid("landing target flags"));
-                }
-                Self::LandingTarget(LandingTargetMessage {
-                    h_pose_valid,
-                    body_from_h_translation: input.f64s()?,
-                    body_from_h_xyzw: input.f64s()?,
-                    h_pose_reprojection_px: input.f64()?,
-                    timestamp,
-                    session,
-                    position,
-                    reprojection_px,
-                    confidence,
-                    team,
-                    valid,
-                })
+                Self::LandingTarget(LandingTargetMessage::decode_body(kind, &mut input)?)
             }
-            Kind::Scalar => {
-                let message_kind = input.u32()?;
-                let entity_len = input.u32()?;
-                if message_kind != viz_kind::SCALARS {
-                    return Err(invalid("scalar kind"));
-                }
-                let timestamp = input.f64()?;
-                let entity_slice = input.bytes(ENTITY_MAX)?;
-                let mut entity = [0_u8; ENTITY_MAX];
-                entity.copy_from_slice(entity_slice);
-                let mut scalars = [0.0; SCALARS_MAX];
-                for value in &mut scalars {
-                    *value = input.f64()?;
-                }
-                let scalar_count = input.u32()?;
-                let sequence = input.u64()?;
-                if entity_len as usize > ENTITY_MAX {
-                    return Err(invalid("scalar entity length"));
-                }
-                if scalar_count as usize > SCALARS_MAX {
-                    return Err(invalid("scalar count"));
-                }
-                Self::Scalar(ScalarMessage {
-                    kind: message_kind,
-                    entity_len,
-                    timestamp,
-                    entity,
-                    scalars,
-                    scalar_count,
-                    sequence,
-                })
-            }
-            Kind::Log => {
-                let log_level = input.u8()?;
-                let tag_len = input.u8()?;
-                let _reserved = input.u16()?;
-                let text_len = input.u32()?;
-                if text_len as usize > TEXT_MAX || tag_len as usize > TAG_MAX {
-                    return Err(invalid("log text length"));
-                }
-                let sim_time = input.f64()?;
-                let mut tag = [0_u8; TAG_MAX];
-                tag.copy_from_slice(input.bytes(TAG_MAX)?);
-                let mut text = [0_u8; TEXT_MAX];
-                text.copy_from_slice(input.bytes(TEXT_MAX)?);
-                Self::Log(LogMessage {
-                    log_level,
-                    tag_len,
-                    reserved: [0; 2],
-                    text_len,
-                    tag,
-                    text,
-                    sim_time,
-                    wall_secs: input.i64()?,
-                    wall_nanos: input.u32()?,
-                    trace_id_hi: input.u64()?,
-                    trace_id_lo: input.u64()?,
-                    sequence: input.u64()?,
-                    dropped_records: input.u64()?,
-                })
-            }
-            Kind::Stats => Self::Stats(Stats {
-                sensor_messages: input.u64()?,
-                command_messages: input.u64()?,
-                control_messages: input.u64()?,
-                telemetry_messages: input.u64()?,
-                dropped_images: input.u64()?,
-                imu_gap_seconds: input.f64()?,
-                uplink_backlog: input.u32()?,
-                since_host_data_s: input.f64()?,
-                uplink_errors: input.u64()?,
-            }),
+            Kind::Activity => Self::Activity(ActivityMessage::decode_body(kind, &mut input)?),
+            Kind::Log => Self::Log(LogMessage::decode_body(kind, &mut input)?),
+            Kind::Stats => Self::Stats(Stats::decode_body(kind, &mut input)?),
             Kind::Ping => Self::Ping(input.u64()?),
             Kind::Pong => Self::Pong(input.u64()?),
             Kind::Bye => Self::Bye(input.u8()?),
             Kind::MissionRequest | Kind::MissionReply => {
-                let id = input.u64()?;
-                if !(1..=MISSION_BODY_MAX).contains(&input.remaining()) {
-                    return Err(invalid("invalid mission frame size"));
-                }
-                let body = input.bytes(input.remaining())?.to_vec();
+                let (id, body) = decode_mission(&mut input)?;
                 if kind == Kind::MissionRequest {
                     Self::MissionRequest(id, body)
                 } else {
@@ -1225,6 +586,870 @@ impl Message {
             return Err(invalid("trailing bytes"));
         }
         Ok(message)
+    }
+}
+
+/// 任务请求/应答载荷：相关性 ID + 序列化 JSON 体，两个方向共用布局。
+fn encode_mission(id: u64, body: &[u8], out: &mut Output) {
+    put_u64(out, id);
+    out.extend_from_slice(body);
+}
+
+/// # Errors
+/// 载荷为空或超过 [`MISSION_BODY_MAX`] 时返回 [`io::ErrorKind::InvalidData`]。
+fn decode_mission(input: &mut Input<'_>) -> io::Result<(u64, Vec<u8>)> {
+    let id = input.u64()?;
+    let len = input.remaining();
+    if !(1..=MISSION_BODY_MAX).contains(&len) {
+        return Err(invalid("invalid mission frame size"));
+    }
+    Ok((id, input.bytes(len)?.to_vec()))
+}
+
+impl Wire for Hello {
+    fn encode_body(&self, out: &mut Output) {
+        put_u16(out, self.version);
+        out.push(self.role);
+        out.push(0);
+        put_u64(out, self.session);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let version = input.u16()?;
+        let role = input.u8()?;
+        let _reserved = input.u8()?;
+        Ok(Self {
+            version,
+            role,
+            session: input.u64()?,
+        })
+    }
+}
+
+impl Wire for HelloAck {
+    fn encode_body(&self, out: &mut Output) {
+        put_u16(out, self.version);
+        out.push(self.status);
+        out.push(0);
+        put_u64(out, self.board_session);
+        put_f64(out, self.uptime_s);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let version = input.u16()?;
+        let status = input.u8()?;
+        let _reserved = input.u8()?;
+        Ok(Self {
+            version,
+            status,
+            board_session: input.u64()?,
+            uptime_s: input.f64()?,
+        })
+    }
+}
+
+impl Wire for Vec<ImuMessage> {
+    fn encode_body(&self, out: &mut Output) {
+        put_u16(out, u16::try_from(self.len()).unwrap_or(0));
+        put_u16(out, 0);
+        for sample in self {
+            put_f64(out, sample.timestamp);
+            for value in [
+                sample.angular_velocity_x,
+                sample.angular_velocity_y,
+                sample.angular_velocity_z,
+                sample.linear_acceleration_x,
+                sample.linear_acceleration_y,
+                sample.linear_acceleration_z,
+            ] {
+                put_f64(out, value);
+            }
+        }
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let count = usize::from(input.u16()?);
+        let _reserved = input.u16()?;
+        if count == 0 || count > MAX_IMU_BATCH {
+            return Err(invalid("imu batch size"));
+        }
+        let mut samples = Vec::with_capacity(count);
+        for _ in 0..count {
+            let timestamp = input.f64()?;
+            samples.push(ImuMessage {
+                timestamp,
+                angular_velocity_x: input.f64()?,
+                angular_velocity_y: input.f64()?,
+                angular_velocity_z: input.f64()?,
+                linear_acceleration_x: input.f64()?,
+                linear_acceleration_y: input.f64()?,
+                linear_acceleration_z: input.f64()?,
+            });
+        }
+        Ok(samples)
+    }
+}
+
+impl Wire for Box<GrayImageMessage> {
+    fn encode_body(&self, out: &mut Output) {
+        put_u16(out, u16::try_from(self.width).unwrap_or(0));
+        put_u16(out, u16::try_from(self.height).unwrap_or(0));
+        out.push(u8::try_from(self.sensor_id).unwrap_or(0));
+        out.push(0);
+        put_f64(out, self.timestamp);
+        out.extend_from_slice(&self.data);
+    }
+
+    fn decode_body(kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let width = input.u16()?;
+        let height = input.u16()?;
+        let sensor_id = i32::from(input.u8()?);
+        let _reserved = input.u8()?;
+        if usize::from(width) != IMAGE_WIDTH || usize::from(height) != IMAGE_HEIGHT {
+            return Err(invalid("gray image size"));
+        }
+        if (sensor_id == 0) != (kind == Kind::GrayLeft) {
+            return Err(invalid("gray image sensor id"));
+        }
+        let timestamp = input.f64()?;
+        let data: [u8; IMAGE_SIZE] = input
+            .bytes(IMAGE_SIZE)?
+            .try_into()
+            .map_err(|_| invalid("gray image payload"))?;
+        Ok(Box::new(GrayImageMessage {
+            timestamp,
+            sensor_id,
+            width: u32::from(width),
+            height: u32::from(height),
+            data,
+        }))
+    }
+}
+
+impl Wire for Box<DepthImageMessage> {
+    fn encode_body(&self, out: &mut Output) {
+        put_u16(out, u16::try_from(self.width).unwrap_or(0));
+        put_u16(out, u16::try_from(self.height).unwrap_or(0));
+        put_i32(out, self.sensor_id);
+        put_f64(out, self.timestamp);
+        for &value in &self.data {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let width = input.u16()?;
+        let height = input.u16()?;
+        let sensor_id = input.i32()?;
+        if sensor_id != 0
+            || usize::from(width) != IMAGE_WIDTH
+            || usize::from(height) != IMAGE_HEIGHT
+        {
+            return Err(invalid("left depth dimensions/id"));
+        }
+        let timestamp = input.f64()?;
+        let raw = input.bytes(IMAGE_SIZE * 4)?;
+        let mut message = Box::new(DepthImageMessage {
+            timestamp,
+            sensor_id,
+            width: u32::from(width),
+            height: u32::from(height),
+            ..DepthImageMessage::default()
+        });
+        for (index, slot) in message.data.iter_mut().enumerate() {
+            let offset = index * 4;
+            *slot = f32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ]);
+        }
+        Ok(message)
+    }
+}
+
+impl Wire for ImageChunk {
+    fn encode_body(&self, out: &mut Output) {
+        out.extend_from_slice(&self.header.encode());
+        out.extend_from_slice(&self.data);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let len = input.remaining();
+        let body = input.bytes(len)?;
+        let header = ImageChunkHeader::decode(body)?;
+        let data = body[IMAGE_CHUNK_HEADER_LEN..].to_vec();
+        Ok(Self { header, data })
+    }
+}
+
+impl Wire for AirframeMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_f64(out, self.mass);
+        for value in [self.inertia_x, self.inertia_y, self.inertia_z] {
+            put_f64(out, value);
+        }
+        put_f64(out, self.linear_drag);
+        put_f64(out, self.angular_drag);
+        for rotor in self.rotor_positions {
+            for value in rotor {
+                put_f64(out, value);
+            }
+        }
+        for value in self.rotor_spins {
+            put_f64(out, value);
+        }
+        put_f64(out, self.max_thrust_per_motor);
+        put_f64(out, self.torque_coefficient);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let timestamp = input.f64()?;
+        let mass = input.f64()?;
+        let inertia_x = input.f64()?;
+        let inertia_y = input.f64()?;
+        let inertia_z = input.f64()?;
+        let linear_drag = input.f64()?;
+        let angular_drag = input.f64()?;
+        let mut rotor_positions = [[0.0; 3]; 4];
+        for rotor in &mut rotor_positions {
+            for value in rotor {
+                *value = input.f64()?;
+            }
+        }
+        let mut rotor_spins = [0.0; 4];
+        for value in &mut rotor_spins {
+            *value = input.f64()?;
+        }
+        Ok(Self {
+            timestamp,
+            mass,
+            inertia_x,
+            inertia_y,
+            inertia_z,
+            linear_drag,
+            angular_drag,
+            rotor_positions,
+            rotor_spins,
+            max_thrust_per_motor: input.f64()?,
+            torque_coefficient: input.f64()?,
+        })
+    }
+}
+
+impl Wire for SticksMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.state_time);
+        for value in self.channels {
+            put_u16(out, value);
+        }
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let state_time = input.f64()?;
+        let channels = [input.u16()?, input.u16()?, input.u16()?, input.u16()?];
+        Ok(Self {
+            state_time,
+            channels,
+        })
+    }
+}
+
+/// 里程计与修正里程计共用同一布局。
+impl Wire for OdomMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        for value in [
+            self.position_x,
+            self.position_y,
+            self.position_z,
+            self.velocity_x,
+            self.velocity_y,
+            self.velocity_z,
+            self.quat_x,
+            self.quat_y,
+            self.quat_z,
+            self.quat_w,
+        ] {
+            put_f64(out, value);
+        }
+        out.push(u8::from(self.is_initialized));
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        input.odom()
+    }
+}
+
+impl Wire for FcAttitudeMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_f64(out, self.posterior_time);
+        put_u64(out, self.session);
+        put_u64(out, self.sequence);
+        put_f64s(out, &self.quat_xyzw);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            posterior_time: input.f64()?,
+            session: input.u64()?,
+            sequence: input.u64()?,
+            quat_xyzw: input.f64s()?,
+        })
+    }
+}
+
+impl Wire for AttitudeMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_f64(out, self.posterior_time);
+        put_u64(out, self.session);
+        for value in self.quat_xyzw {
+            put_f64(out, value);
+        }
+        for value in self.angular_velocity {
+            put_f64(out, value);
+        }
+        for value in self.gyro_bias {
+            put_f64(out, value);
+        }
+        put_u32(out, self.stereo_landmarks);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let timestamp = input.f64()?;
+        let posterior_time = input.f64()?;
+        let session = input.u64()?;
+        let mut quat_xyzw = [0.0; 4];
+        for value in &mut quat_xyzw {
+            *value = input.f64()?;
+        }
+        let mut angular_velocity = [0.0; 3];
+        for value in &mut angular_velocity {
+            *value = input.f64()?;
+        }
+        let mut gyro_bias = [0.0; 3];
+        for value in &mut gyro_bias {
+            *value = input.f64()?;
+        }
+        Ok(Self {
+            timestamp,
+            posterior_time,
+            session,
+            quat_xyzw,
+            angular_velocity,
+            gyro_bias,
+            stereo_landmarks: input.u32()?,
+        })
+    }
+}
+
+impl Wire for CommandMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        out.push(self.kind);
+        put_f64(out, self.altitude);
+        put_u64(out, self.sequence);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let timestamp = input.f64()?;
+        let kind = input.u8()?;
+        Ok(Self {
+            timestamp,
+            kind,
+            altitude: input.f64()?,
+            sequence: input.u64()?,
+        })
+    }
+}
+
+impl Wire for GoalMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_f64(out, self.position_x);
+        put_f64(out, self.position_y);
+        put_f64(out, self.position_z);
+        put_f64(out, self.yaw);
+        put_u64(out, self.has_yaw);
+        put_u64(out, self.arrival);
+        put_f64s(out, &self.next_position);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            position_x: input.f64()?,
+            position_y: input.f64()?,
+            position_z: input.f64()?,
+            yaw: input.f64()?,
+            has_yaw: input.u64()?,
+            arrival: input.u64()?,
+            next_position: input.f64s()?,
+        })
+    }
+}
+
+impl Wire for ReferenceMessage {
+    fn encode_body(&self, out: &mut Output) {
+        for value in [
+            self.timestamp,
+            self.position_x,
+            self.position_y,
+            self.position_z,
+            self.velocity_x,
+            self.velocity_y,
+            self.velocity_z,
+            self.acceleration_x,
+            self.acceleration_y,
+            self.acceleration_z,
+            self.yaw,
+            self.yaw_dot,
+        ] {
+            put_f64(out, value);
+        }
+        for value in self
+            .alignment_translation
+            .into_iter()
+            .chain(self.alignment_rotation)
+        {
+            put_f64(out, value);
+        }
+        put_u64(out, self.has_alignment);
+        put_f64(out, self.goal_timestamp);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            position_x: input.f64()?,
+            position_y: input.f64()?,
+            position_z: input.f64()?,
+            velocity_x: input.f64()?,
+            velocity_y: input.f64()?,
+            velocity_z: input.f64()?,
+            acceleration_x: input.f64()?,
+            acceleration_y: input.f64()?,
+            acceleration_z: input.f64()?,
+            yaw: input.f64()?,
+            yaw_dot: input.f64()?,
+            alignment_translation: [input.f64()?, input.f64()?, input.f64()?],
+            alignment_rotation: [input.f64()?, input.f64()?, input.f64()?, input.f64()?],
+            has_alignment: input.u64()?,
+            goal_timestamp: input.f64()?,
+        })
+    }
+}
+
+impl Wire for PlannerStatusMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_f64(out, self.goal_timestamp);
+        put_u64(out, self.finished);
+        put_u64(out, self.passed);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            goal_timestamp: input.f64()?,
+            finished: input.u64()?,
+            passed: input.u64()?,
+        })
+    }
+}
+
+impl Wire for FcStatusMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_u64(out, self.sequence);
+        out.push(self.mode);
+        out.push(self.can_arm);
+        out.push(self.can_disarm);
+        put_f64(out, self.pad_command_timestamp);
+        put_f64(out, self.tracked_odom_goal);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            sequence: input.u64()?,
+            mode: input.u8()?,
+            can_arm: input.u8()?,
+            can_disarm: input.u8()?,
+            pad_command_timestamp: input.f64()?,
+            tracked_odom_goal: input.f64()?,
+        })
+    }
+}
+
+impl Wire for VioPrediction {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_u64(out, self.sequence);
+        put_f64s(out, &self.position);
+        put_f64s(out, &self.quat_xyzw);
+        put_f64s(out, &self.velocity);
+        put_f64s(out, &self.angular_velocity);
+        put_f64(out, self.posterior_age_s);
+        out.push(self.has_attitude);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            timestamp: input.f64()?,
+            sequence: input.u64()?,
+            position: input.f64s()?,
+            quat_xyzw: input.f64s()?,
+            velocity: input.f64s()?,
+            angular_velocity: input.f64s()?,
+            posterior_age_s: input.f64()?,
+            has_attitude: input.u8()?,
+        })
+    }
+}
+
+/// 导航消息以内联里程计开头，其后为原子对齐与地图元数据。
+impl Wire for NavigationMessage {
+    fn encode_body(&self, out: &mut Output) {
+        self.odom.encode_body(out);
+        put_f64s(out, &self.translation);
+        put_f64s(out, &self.rotation);
+        put_u64(out, self.revision);
+        put_u64(out, self.external_map);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            odom: input.odom()?,
+            translation: input.f64s()?,
+            rotation: input.f64s()?,
+            revision: input.u64()?,
+            external_map: input.u64()?,
+        })
+    }
+}
+
+impl Wire for Box<VizMessage> {
+    fn encode_body(&self, out: &mut Output) {
+        put_u32(out, self.kind);
+        put_u32(out, self.entity_len);
+        out.extend_from_slice(&self.entity);
+        put_f64(out, self.timestamp);
+        put_u64(out, self.sequence);
+        out.extend_from_slice(&self.color);
+        put_f64s(out, &self.xyz);
+        put_f64s(out, &self.quat_xyzw);
+        put_u32(out, self.point_count);
+        for point in &self.points[..(self.point_count as usize).min(POINTS_MAX)] {
+            put_f64s(out, point);
+        }
+        put_u32(out, self.arrow_count);
+        for (origin, vector) in self.arrow_origins[..(self.arrow_count as usize).min(ARROWS_MAX)]
+            .iter()
+            .zip(&self.arrow_vectors[..(self.arrow_count as usize).min(ARROWS_MAX)])
+        {
+            put_f64s(out, origin);
+            put_f64s(out, vector);
+        }
+        put_u32(out, self.scalar_count);
+        put_f64s(
+            out,
+            &self.scalars[..(self.scalar_count as usize).min(SCALARS_MAX)],
+        );
+        put_u32(out, self.bin_count);
+        for value in &self.bins[..(self.bin_count as usize).min(BINS_MAX)] {
+            put_u64(out, *value);
+        }
+        put_i64(out, self.bin_start);
+        put_i64(out, self.bin_width);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let mut message = Box::<VizMessage>::default();
+        message.kind = input.u32()?;
+        message.entity_len = input.count(ENTITY_MAX)?;
+        message.entity.copy_from_slice(input.bytes(ENTITY_MAX)?);
+        message.timestamp = input.f64()?;
+        message.sequence = input.u64()?;
+        message.color.copy_from_slice(input.bytes(3)?);
+        message.xyz = input.f64s()?;
+        message.quat_xyzw = input.f64s()?;
+        message.point_count = input.count(POINTS_MAX)?;
+        for point in &mut message.points[..message.point_count as usize] {
+            *point = input.f64s()?;
+        }
+        message.arrow_count = input.count(ARROWS_MAX)?;
+        for (origin, vector) in message.arrow_origins[..message.arrow_count as usize]
+            .iter_mut()
+            .zip(&mut message.arrow_vectors[..message.arrow_count as usize])
+        {
+            *origin = input.f64s()?;
+            *vector = input.f64s()?;
+        }
+        message.scalar_count = input.count(SCALARS_MAX)?;
+        for value in &mut message.scalars[..message.scalar_count as usize] {
+            *value = input.f64()?;
+        }
+        message.bin_count = input.count(BINS_MAX)?;
+        for value in &mut message.bins[..message.bin_count as usize] {
+            *value = input.u64()?;
+        }
+        message.bin_start = input.i64()?;
+        message.bin_width = input.i64()?;
+        Ok(message)
+    }
+}
+
+impl Wire for Box<VoxelMessage> {
+    fn encode_body(&self, out: &mut Output) {
+        put_u32(out, self.kind);
+        put_u32(out, self.entity_len);
+        out.extend_from_slice(&self.entity);
+        put_f64(out, self.timestamp);
+        put_u64(out, self.sequence);
+        put_u32(out, self.chunk_index);
+        put_u32(out, self.chunk_count);
+        for value in self.voxel_size.into_iter().chain(self.voxel_origin) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        put_u32(out, self.voxel_count);
+        for index in &self.voxels[..(self.voxel_count as usize).min(VOXELS_MAX)] {
+            for value in index {
+                put_i32(out, *value);
+            }
+        }
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let kind = input.u32()?;
+        if !matches!(
+            kind,
+            viz_kind::VOXELS | viz_kind::VOXELS_ADD | viz_kind::VOXELS_REMOVE
+        ) {
+            return Err(invalid("voxel kind"));
+        }
+        let entity_len = input.count(ENTITY_MAX)?;
+        let mut message = Box::new(VoxelMessage::base(kind, -1.0, ""));
+        message.entity_len = entity_len;
+        message.entity.copy_from_slice(input.bytes(ENTITY_MAX)?);
+        message.timestamp = input.f64()?;
+        message.sequence = input.u64()?;
+        message.chunk_index = input.u32()?;
+        message.chunk_count = input.u32()?;
+        if message.chunk_count == 0 || message.chunk_index >= message.chunk_count {
+            return Err(invalid("voxel chunk index"));
+        }
+        for value in message
+            .voxel_size
+            .iter_mut()
+            .chain(&mut message.voxel_origin)
+        {
+            *value = f32::from_le_bytes(input.bytes(4)?.try_into().map_err(|_| invalid("f32"))?);
+        }
+        message.voxel_count = input.count(VOXELS_MAX)?;
+        for index in &mut message.voxels[..message.voxel_count as usize] {
+            for value in index {
+                *value = input.i32()?;
+            }
+        }
+        Ok(message)
+    }
+}
+
+impl Wire for ScalarMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_u32(out, self.kind);
+        put_u32(out, self.entity_len);
+        put_f64(out, self.timestamp);
+        out.extend_from_slice(&self.entity);
+        for value in self.scalars {
+            put_f64(out, value);
+        }
+        put_u32(out, self.scalar_count);
+        put_u64(out, self.sequence);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let message_kind = input.u32()?;
+        let entity_len = input.u32()?;
+        if message_kind != viz_kind::SCALARS {
+            return Err(invalid("scalar kind"));
+        }
+        let timestamp = input.f64()?;
+        let entity_slice = input.bytes(ENTITY_MAX)?;
+        let mut entity = [0_u8; ENTITY_MAX];
+        entity.copy_from_slice(entity_slice);
+        let mut scalars = [0.0; SCALARS_MAX];
+        for value in &mut scalars {
+            *value = input.f64()?;
+        }
+        let scalar_count = input.u32()?;
+        let sequence = input.u64()?;
+        if entity_len as usize > ENTITY_MAX {
+            return Err(invalid("scalar entity length"));
+        }
+        if scalar_count as usize > SCALARS_MAX {
+            return Err(invalid("scalar count"));
+        }
+        Ok(Self {
+            kind: message_kind,
+            entity_len,
+            timestamp,
+            entity,
+            scalars,
+            scalar_count,
+            sequence,
+        })
+    }
+}
+
+impl Wire for LandingTargetMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_u64(out, self.session);
+        for value in self.position {
+            put_f64(out, value);
+        }
+        put_f64(out, self.reprojection_px);
+        put_f64(out, self.confidence);
+        put_u32(out, self.team);
+        put_u32(out, self.valid);
+        put_u32(out, self.h_pose_valid);
+        put_f64s(out, &self.body_from_h_translation);
+        put_f64s(out, &self.body_from_h_xyzw);
+        put_f64(out, self.h_pose_reprojection_px);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let timestamp = input.f64()?;
+        let session = input.u64()?;
+        let position = [input.f64()?, input.f64()?, input.f64()?];
+        let reprojection_px = input.f64()?;
+        let confidence = input.f64()?;
+        let team = input.u32()?;
+        let valid = input.u32()?;
+        let h_pose_valid = input.u32()?;
+        if team > 1 || valid > 1 || h_pose_valid > 1 {
+            return Err(invalid("landing target flags"));
+        }
+        Ok(Self {
+            h_pose_valid,
+            body_from_h_translation: input.f64s()?,
+            body_from_h_xyzw: input.f64s()?,
+            h_pose_reprojection_px: input.f64()?,
+            timestamp,
+            session,
+            position,
+            reprojection_px,
+            confidence,
+            team,
+            valid,
+        })
+    }
+}
+
+impl Wire for ActivityMessage {
+    fn encode_body(&self, out: &mut Output) {
+        put_f64(out, self.timestamp);
+        put_u64(out, self.owner);
+        put_u64(out, self.sequence);
+        put_u32(out, self.mask);
+        put_u32(out, self.lease_ms);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let message = Self {
+            timestamp: input.f64()?,
+            owner: input.u64()?,
+            sequence: input.u64()?,
+            mask: input.u32()?,
+            lease_ms: input.u32()?,
+        };
+        if !message.valid() {
+            return Err(invalid("activity lease"));
+        }
+        Ok(message)
+    }
+}
+
+impl Wire for LogMessage {
+    fn encode_body(&self, out: &mut Output) {
+        out.push(self.log_level);
+        out.push(self.tag_len);
+        put_u16(out, self.reserved[0].into());
+        put_u32(out, self.text_len);
+        put_f64(out, self.sim_time);
+        out.extend_from_slice(&self.tag);
+        out.extend_from_slice(&self.text);
+        put_i64(out, self.wall_secs);
+        put_u32(out, self.wall_nanos);
+        put_u64(out, self.trace_id_hi);
+        put_u64(out, self.trace_id_lo);
+        put_u64(out, self.sequence);
+        put_u64(out, self.dropped_records);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        let log_level = input.u8()?;
+        let tag_len = input.u8()?;
+        let _reserved = input.u16()?;
+        let text_len = input.u32()?;
+        if text_len as usize > TEXT_MAX || tag_len as usize > TAG_MAX {
+            return Err(invalid("log text length"));
+        }
+        let sim_time = input.f64()?;
+        let mut tag = [0_u8; TAG_MAX];
+        tag.copy_from_slice(input.bytes(TAG_MAX)?);
+        let mut text = [0_u8; TEXT_MAX];
+        text.copy_from_slice(input.bytes(TEXT_MAX)?);
+        Ok(Self {
+            log_level,
+            tag_len,
+            reserved: [0; 2],
+            text_len,
+            tag,
+            text,
+            sim_time,
+            wall_secs: input.i64()?,
+            wall_nanos: input.u32()?,
+            trace_id_hi: input.u64()?,
+            trace_id_lo: input.u64()?,
+            sequence: input.u64()?,
+            dropped_records: input.u64()?,
+        })
+    }
+}
+
+impl Wire for Stats {
+    fn encode_body(&self, out: &mut Output) {
+        put_u64(out, self.sensor_messages);
+        put_u64(out, self.command_messages);
+        put_u64(out, self.control_messages);
+        put_u64(out, self.telemetry_messages);
+        put_u64(out, self.dropped_images);
+        put_f64(out, self.imu_gap_seconds);
+        put_u32(out, self.uplink_backlog);
+        put_f64(out, self.since_host_data_s);
+        put_u64(out, self.uplink_errors);
+    }
+
+    fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
+        Ok(Self {
+            sensor_messages: input.u64()?,
+            command_messages: input.u64()?,
+            control_messages: input.u64()?,
+            telemetry_messages: input.u64()?,
+            dropped_images: input.u64()?,
+            imu_gap_seconds: input.f64()?,
+            uplink_backlog: input.u32()?,
+            since_host_data_s: input.f64()?,
+            uplink_errors: input.u64()?,
+        })
     }
 }
 

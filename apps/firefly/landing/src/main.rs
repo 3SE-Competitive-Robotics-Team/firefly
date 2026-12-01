@@ -1,6 +1,7 @@
 mod config;
 mod model;
 mod offline;
+mod pad;
 mod runtime;
 mod takeoff_replay;
 mod tracking;

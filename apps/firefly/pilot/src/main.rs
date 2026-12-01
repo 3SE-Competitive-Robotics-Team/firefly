@@ -1,5 +1,5 @@
-mod attitude;
 mod config;
+mod fc_attitude;
 mod frames;
 mod imu;
 mod landing_motion;
@@ -20,10 +20,13 @@ use firefly_flight::{
     FailsafeAction, FailsafeFlags, FlightFsm, FsmParams, Health, PositionSetpoint, QuadParams,
     QuadState, Reject,
 };
+use firefly_pubsub::activity::{ACTIVITY_TOPIC, ActivityReceiver, LANDING};
 use firefly_pubsub::attitude::{ATTITUDE_TOPIC, AttitudeMessage};
 use firefly_pubsub::command::{CommandMessage, kind as command_kind};
 use firefly_pubsub::fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage};
-use firefly_pubsub::landing::{LANDING_TARGET_TOPIC, LandingTargetMessage};
+use firefly_pubsub::landing::{
+    LANDING_TARGET_TOPIC, LandingTargetMessage, PAD_ODOMETRY_TOPIC, PAD_REFERENCE_TOPIC,
+};
 use firefly_pubsub::node::{IpcNode, create_node};
 use firefly_pubsub::odom::{CORRECTED_ODOM_TOPIC, ODOM_TOPIC, OdomMessage};
 use firefly_pubsub::plant::{
@@ -46,6 +49,8 @@ fn default_config() -> PathBuf {
 const SPIN_MARGIN: Duration = Duration::from_micros(150);
 /// 里程计到达新鲜窗口（墙钟）；超时触发姿态降级。
 const ODOM_STALE_LIMIT: Duration = Duration::from_millis(500);
+/// Short H reacquisition bridge. IMU discontinuities immediately invalidate it.
+const PAD_REACQUIRE_LIMIT: Duration = Duration::from_millis(3500);
 /// IMU 陈旧阈值（墙钟）；陈旧则不得解锁。
 const IMU_STALE_LIMIT: Duration = Duration::from_millis(50);
 /// 参考流到达新鲜窗口（墙钟）；断流后由状态机的 `reference_timeout` 计时回落位置保持。
@@ -80,6 +85,64 @@ struct Estimate {
     initialized: bool,
 }
 
+struct PadInertial {
+    measurement: Estimate,
+    feedback: Estimate,
+    epoch: u64,
+    time: f64,
+    impulse: Vector3<f64>,
+}
+
+impl PadInertial {
+    fn update(&mut self, sensors: imu::Snapshot) -> Option<Estimate> {
+        if self.epoch != sensors.motion_epoch
+            || self.measurement.received_at.elapsed() > PAD_REACQUIRE_LIMIT
+            || !(0.0..=0.05).contains(&(sensors.timestamp - self.time))
+        {
+            return None;
+        }
+        let dt = (sensors.timestamp - self.time) as f32;
+        let velocity = self.feedback.velocity + (sensors.impulse - self.impulse).cast::<f32>();
+        self.feedback.position += (self.feedback.velocity + velocity) * (0.5 * dt);
+        self.feedback.velocity = velocity;
+        self.feedback.received_at = Instant::now();
+        self.time = sensors.timestamp;
+        self.impulse = sensors.impulse;
+        Some(self.feedback)
+    }
+}
+
+impl Estimate {
+    fn from_odom(m: &OdomMessage, received_at: Instant) -> Option<Self> {
+        let position = Vector3::new(
+            m.position_x as f32,
+            m.position_y as f32,
+            m.position_z as f32,
+        );
+        let velocity = Vector3::new(
+            m.velocity_x as f32,
+            m.velocity_y as f32,
+            m.velocity_z as f32,
+        );
+        (m.timestamp.is_finite()
+            && position
+                .iter()
+                .chain(velocity.iter())
+                .all(|v| v.is_finite()))
+        .then_some(Self {
+            timestamp: m.timestamp,
+            position,
+            velocity,
+            received_at,
+            initialized: m.is_initialized,
+        })
+    }
+
+    fn fresh(self) -> bool {
+        self.initialized && self.received_at.elapsed() <= ODOM_STALE_LIMIT
+    }
+}
+
 #[derive(Default)]
 struct Inputs {
     landing: Option<(LandingTargetMessage, Instant)>,
@@ -87,17 +150,72 @@ struct Inputs {
     plant: Option<(PlantStateMessage, Instant)>,
     vehicle: Option<(QuadParams, Airframe)>,
     estimate: Option<Estimate>,
+    pad_estimate: Option<Estimate>,
+    pad_inertial: Option<PadInertial>,
+    pad_prediction: Option<Estimate>,
+    pad_reference: Option<(ReferenceMessage, Instant)>,
+    pad_requested: bool,
+    pad_lease_started: Option<Instant>,
+    pad_in_control: bool,
     frames: frames::ControlFrames,
-    /// 最新 IMU 传感器时间（秒），作为控制与诊断时间轴。
-    imu_time: f64,
-    attitude: Option<imu::Snapshot>,
-    primary: attitude::Input,
+    sensors: imu::Snapshot,
+    vio: frames::VioPosition,
+    level_from_fc: Option<UnitQuaternion<f32>>,
     /// 参考（位置/速度/偏航/偏航角速度）与到达墙钟时刻（判新鲜）。
     reference: Option<(ReferenceMessage, Instant)>,
     command: Option<ReceivedCommand>,
 }
 
 impl Inputs {
+    fn update_pad_prediction(&mut self) {
+        self.pad_prediction = None;
+        let Some(measurement) = self.pad_estimate else {
+            return;
+        };
+        let sensors = self.sensors;
+        if self
+            .pad_inertial
+            .as_ref()
+            .is_none_or(|old| old.measurement.timestamp != measurement.timestamp)
+            && measurement.fresh()
+        {
+            self.pad_inertial = Some(PadInertial {
+                measurement,
+                feedback: measurement,
+                epoch: sensors.motion_epoch,
+                time: sensors.timestamp,
+                impulse: sensors.impulse,
+            });
+        }
+        if self.pad_in_control {
+            self.pad_prediction = self.pad_inertial.as_mut().and_then(|a| a.update(sensors));
+        }
+    }
+
+    fn imu_time(&self) -> f64 {
+        self.sensors.timestamp
+    }
+
+    fn odometry_alive(&self) -> bool {
+        if self.pad_in_control {
+            self.control_estimate().is_some_and(Estimate::fresh)
+        } else {
+            self.estimate.is_some_and(Estimate::fresh)
+                && self.vio.fresh_or_waiting(self.imu_time())
+                && self.level_from_fc.is_some()
+        }
+    }
+
+    fn control_estimate(&self) -> Option<Estimate> {
+        if self.pad_in_control {
+            self.pad_estimate
+                .filter(|e| e.fresh())
+                .or(self.pad_prediction)
+        } else {
+            self.estimate
+        }
+    }
+
     fn receive_command(&mut self, message: &CommandMessage) {
         if self
             .command
@@ -113,9 +231,11 @@ struct Ports {
     plant: Subscriber<PlantStateMessage>,
     airframe: Subscriber<AirframeMessage>,
     odom: Subscriber<OdomMessage>,
+    pad_odom: Subscriber<OdomMessage>,
     corrected: Subscriber<OdomMessage>,
-    attitude: Subscriber<AttitudeMessage>,
+    vio: Subscriber<AttitudeMessage>,
     reference: Subscriber<ReferenceMessage>,
+    pad_reference: Subscriber<ReferenceMessage>,
     command: Subscriber<CommandMessage>,
     sticks: Publisher<SticksMessage>,
     status: Publisher<FcStatusMessage>,
@@ -137,9 +257,11 @@ impl Ports {
                 AIRFRAME_BUFFER_SIZE,
             )?,
             odom: Subscriber::with_topic(node, ODOM_TOPIC)?,
+            pad_odom: Subscriber::with_topic(node, PAD_ODOMETRY_TOPIC)?,
             corrected: Subscriber::with_topic(node, CORRECTED_ODOM_TOPIC)?,
-            attitude: Subscriber::with_topic(node, ATTITUDE_TOPIC)?,
+            vio: Subscriber::with_topic(node, ATTITUDE_TOPIC)?,
             reference: Subscriber::with_topic(node, REFERENCE_TOPIC)?,
+            pad_reference: Subscriber::with_topic(node, PAD_REFERENCE_TOPIC)?,
             command: CommandMessage::subscriber(node)?,
             sticks: Publisher::with_topic_and_buffer(
                 node,
@@ -161,7 +283,6 @@ impl Ports {
     }
 
     /// 非阻塞排空控制输入，保留每个话题的最新有效消息。
-    #[allow(clippy::too_many_lines)]
     fn drain(&self, inputs: &mut Inputs) -> Result<(), firefly_error::Error> {
         while let Some(sample) = self.landing.receive()? {
             if sample.timestamp.is_finite()
@@ -172,8 +293,16 @@ impl Ports {
                 inputs.landing = Some((*sample, Instant::now()));
             }
         }
-        while let Some(sample) = self.attitude.receive()? {
-            inputs.primary.observe(*sample, Instant::now());
+        while let Some(sample) = self.vio.receive()? {
+            if inputs.pad_requested && inputs.vio.session_changed(sample.session) {
+                inputs.vio = frames::VioPosition::default();
+                inputs.frames = frames::ControlFrames::default();
+                inputs.estimate = None;
+                inputs.level_from_fc = None;
+            }
+            if inputs.vio.observe(&sample, Instant::now()) {
+                inputs.level_from_fc = None;
+            }
         }
         while let Some(sample) = self.plant.receive()? {
             inputs.plant = Some((*sample, Instant::now()));
@@ -181,6 +310,36 @@ impl Ports {
         while let Some(sample) = self.airframe.receive()? {
             inputs.vehicle = Some(airframe_to_params(&sample));
         }
+        self.drain_odometry(inputs)?;
+        while let Some(sample) = self.pad_odom.receive()? {
+            if inputs
+                .pad_estimate
+                .is_none_or(|old| sample.timestamp > old.timestamp)
+                && let Some(estimate) = Estimate::from_odom(&sample, Instant::now())
+            {
+                inputs.pad_estimate = Some(estimate);
+            }
+        }
+        drain_reference(&self.reference, &mut inputs.reference)?;
+        drain_reference(&self.pad_reference, &mut inputs.pad_reference)?;
+        inputs.pad_in_control = inputs.pad_requested
+            && (inputs.pad_in_control
+                || inputs
+                    .pad_estimate
+                    .zip(inputs.pad_reference)
+                    .is_some_and(|(pose, (r, at))| {
+                        pose.fresh()
+                            && inputs.pad_lease_started.is_some_and(|start| at >= start)
+                            && at.elapsed() <= IMU_STALE_LIMIT
+                            && (pose.timestamp - r.timestamp).abs() <= 0.15
+                    }));
+        while let Some(sample) = self.command.receive()? {
+            inputs.receive_command(&sample);
+        }
+        Ok(())
+    }
+
+    fn drain_odometry(&self, inputs: &mut Inputs) -> Result<(), firefly_error::Error> {
         while let Some(sample) = self.odom.receive()? {
             let m = *sample;
             let received_at = Instant::now();
@@ -196,50 +355,30 @@ impl Ports {
             if !inputs.frames.observe_odom(&m, received_at) {
                 continue;
             }
-            let position = Vector3::new(
-                m.position_x as f32,
-                m.position_y as f32,
-                m.position_z as f32,
-            );
-            let velocity = Vector3::new(
-                m.velocity_x as f32,
-                m.velocity_y as f32,
-                m.velocity_z as f32,
-            );
-            if !position
-                .iter()
-                .chain(velocity.iter())
-                .all(|v| v.is_finite())
-            {
-                continue;
+            if let Some(estimate) = Estimate::from_odom(&m, received_at) {
+                inputs.estimate = Some(estimate);
             }
-            inputs.estimate = Some(Estimate {
-                timestamp: m.timestamp,
-                position,
-                velocity,
-                initialized: m.is_initialized,
-                received_at,
-            });
         }
         while let Some(sample) = self.corrected.receive()? {
             inputs.frames.observe_corrected(*sample, Instant::now());
         }
-        while let Some(sample) = self.reference.receive()? {
-            let m = *sample;
-            if valid_reference(&m)
-                && m.timestamp >= 0.0
-                && inputs
-                    .reference
-                    .is_none_or(|(old, _)| m.timestamp > old.timestamp)
-            {
-                inputs.reference = Some((m, Instant::now()));
-            }
-        }
-        while let Some(sample) = self.command.receive()? {
-            inputs.receive_command(&sample);
-        }
         Ok(())
     }
+}
+
+fn drain_reference(
+    subscriber: &Subscriber<ReferenceMessage>,
+    latest: &mut Option<(ReferenceMessage, Instant)>,
+) -> firefly_error::Result<()> {
+    while let Some(sample) = subscriber.receive()? {
+        if valid_reference(&sample)
+            && sample.timestamp >= 0.
+            && latest.is_none_or(|(old, _)| sample.timestamp > old.timestamp)
+        {
+            *latest = Some((*sample, Instant::now()));
+        }
+    }
+    Ok(())
 }
 
 fn valid_reference(m: &ReferenceMessage) -> bool {
@@ -259,46 +398,56 @@ fn valid_reference(m: &ReferenceMessage) -> bool {
 }
 
 fn health_of(inputs: &Inputs) -> Health {
+    let imu = inputs
+        .sensors
+        .imu
+        .filter(|s| s.ready && s.received.elapsed() <= IMU_STALE_LIMIT);
     Health {
-        estimator_ready: inputs.estimate.is_some_and(|e| e.initialized)
-            && inputs.primary.fresh(inputs.imu_time),
+        estimator_ready: inputs.sensors.attitude.fresh(inputs.imu_time()).is_some(),
         airframe_ready: inputs.vehicle.is_some(),
-        attitude_session_ok: inputs.primary.session_ok(),
+        attitude_session_ok: inputs.sensors.attitude.session_ok(),
         landing_thrust_low: false,
         landing_horizontal: firefly_flight::LandingHorizontalMotion::Unavailable,
-        landing_motion_low: inputs.attitude.is_some_and(|s| {
-            s.ready
-                && s.received.elapsed() <= IMU_STALE_LIMIT
-                && (s.specific_force - f64::from(firefly_flight::G)).abs() < 1.
-                && s.rate.norm() < 0.15
+        landing_motion_low: imu.is_some_and(|s| {
+            (s.specific_force - f64::from(firefly_flight::G)).abs() < 1. && s.rate.norm() < 0.15
         }),
-        odometry_alive: inputs
-            .estimate
-            .is_some_and(|e| e.received_at.elapsed() <= ODOM_STALE_LIMIT),
-        imu_alive: inputs
-            .attitude
-            .is_some_and(|s| s.ready && s.received.elapsed() <= IMU_STALE_LIMIT)
-            || inputs.primary.fresh(inputs.imu_time),
+        odometry_alive: inputs.odometry_alive(),
+        imu_alive: imu.is_some(),
     }
 }
 
 /// 参考外推上限（仿真秒）：超过就认为参考流本身有问题，不做外推。
 const REFERENCE_EXTRAPOLATE_LIMIT_S: f64 = 0.3;
 /// 为 `Track` 模式提供位置参考。样本过期时返回 `None`，由状态机计算失联时长。
-fn fresh_reference(inputs: &Inputs) -> Option<PositionSetpoint> {
-    let (msg, at) = inputs.reference?;
+fn fresh_reference(inputs: &Inputs) -> Option<(PositionSetpoint, Option<f64>)> {
+    let (msg, at) = if inputs.pad_in_control {
+        inputs.pad_reference
+    } else {
+        inputs.reference
+    }?;
     if at.elapsed() > REFERENCE_STALE_LIMIT {
         return None;
     }
-    let now_sim = if inputs.attitude.is_some() {
-        inputs.imu_time
+    let now_sim = if inputs.sensors.count > 0 {
+        inputs.imu_time()
     } else {
         msg.timestamp
     };
-    let dt = (now_sim - msg.timestamp).clamp(0.0, REFERENCE_EXTRAPOLATE_LIMIT_S);
-    inputs
-        .frames
-        .reference(&msg, Instant::now(), ODOM_STALE_LIMIT, dt)
+    let age = now_sim - msg.timestamp;
+    let dt = age.clamp(0.0, REFERENCE_EXTRAPOLATE_LIMIT_S);
+    let converted = if inputs.pad_in_control {
+        frames::ControlFrames::default().reference(&msg, Instant::now(), ODOM_STALE_LIMIT, dt)
+    } else {
+        inputs
+            .frames
+            .reference(&msg, Instant::now(), ODOM_STALE_LIMIT, dt)
+    }?;
+    let tracked_goal = (!inputs.pad_in_control
+        && (-0.1..=REFERENCE_EXTRAPOLATE_LIMIT_S).contains(&age)
+        && msg.goal_timestamp.is_finite()
+        && msg.goal_timestamp > 0.)
+        .then_some(msg.goal_timestamp);
+    Some((converted, tracked_goal))
 }
 
 #[derive(Clone, Copy)]
@@ -361,15 +510,15 @@ impl CommandSequence {
 }
 
 struct Controller {
+    pad_in_control: bool,
+    pad_ground_z: Option<f32>,
     landing_motion: landing_motion::Observer,
     contact_sample: Option<[f64; 4]>,
     team: u32,
     landing_identity: Option<(u64, f64)>,
-    /// 最近一次控制使用的姿态；所属航向系由 source 决定。
+    /// 最近一次有效飞控姿态，用于锁存降级航向。
     attitude: UnitQuaternion<f32>,
     attitude_ready: bool,
-    source: attitude::Source,
-    standby_yaw: f32,
     position_error: Vector3<f32>,
     position_target: Vector3<f32>,
     fsm: FlightFsm,
@@ -380,8 +529,10 @@ struct Controller {
     last_status: f64,
     status_sequence: u64,
     last_thrust: Option<f32>,
+    can_disarm: bool,
+    tracked_odom_goal: Option<f64>,
     /// 最近一次控制使用的机体系角速度（FLU，rad/s），供诊断。
-    ang_vel: Vector3<f32>,
+    ang_vel: Option<Vector3<f32>>,
     multirotor: MultirotorController,
     /// 解锁前首个失败项的位掩码（未解锁时有效）。
     arming_failed: u32,
@@ -392,14 +543,14 @@ struct Controller {
 impl Controller {
     fn new(fsm: FsmParams, params: ControlParams) -> Self {
         Self {
+            pad_in_control: false,
+            pad_ground_z: None,
             landing_motion: landing_motion::Observer::default(),
             contact_sample: None,
             team: firefly_config::game::Team::Red.code(),
             landing_identity: None,
             attitude: UnitQuaternion::identity(),
             attitude_ready: false,
-            source: attitude::Source::Unavailable,
-            standby_yaw: 0.,
             position_error: Vector3::zeros(),
             position_target: Vector3::zeros(),
             fsm: FlightFsm::new(fsm),
@@ -408,7 +559,9 @@ impl Controller {
             last_status: f64::NEG_INFINITY,
             status_sequence: 0,
             last_thrust: None,
-            ang_vel: Vector3::zeros(),
+            can_disarm: false,
+            tracked_odom_goal: None,
+            ang_vel: None,
             multirotor: MultirotorController::new(params),
             arming_failed: 0,
             failsafe_flags: FailsafeFlags::default(),
@@ -451,59 +604,71 @@ impl Controller {
         }
     }
 
-    /// 空中失联只用 IMU 维持姿态支持；禁止陈旧位置进入控制律。
+    fn update_feedback_frame(&mut self, inputs: &Inputs, state: &QuadState) {
+        if self.pad_in_control != inputs.pad_in_control && self.fsm.state().motors_enabled() {
+            let ground = if inputs.pad_in_control {
+                self.pad_ground_z
+            } else {
+                self.pad_ground_z
+                    .zip(inputs.pad_estimate)
+                    .map(|(ground, pad)| ground + (state.position.z - pad.position.z))
+            };
+            if let Some(ground) = ground {
+                self.fsm.rebase_position_feedback(ground, state);
+            }
+        }
+        self.pad_in_control = inputs.pad_in_control;
+    }
+
+    /// 位置失联时沿用飞控姿态维持水平和锁存航向。
     fn demand(&mut self, inputs: &Inputs, dt: f32) -> Option<AngleDemand> {
+        self.tracked_odom_goal = None;
         let mut health = health_of(inputs);
+        if self.fsm.state() == firefly_flight::FlightState::Disarmed
+            && inputs.pad_requested
+            && !inputs.pad_in_control
+        {
+            health.odometry_alive = false;
+        }
         health.landing_thrust_low = self
             .last_thrust
             .is_some_and(|value| self.multirotor.low_collective(value));
-        let recovering = self.fsm.state() == firefly_flight::FlightState::AttitudeFallback
-            && health.estimator_ready
-            && health.odometry_alive
-            && inputs.command.is_some_and(|m| {
-                self.commands.is_new(m.sequence)
-                    && matches!(m.command, Ok(Command::Hold | Command::Land))
-            });
-        let standby = !health.estimator_ready
-            || !health.odometry_alive
-            || (self.fsm.state() == firefly_flight::FlightState::AttitudeFallback && !recovering);
-        let (attitude, ang_vel) = self.attitude_and_rates(inputs, standby);
+        self.observe_attitude(inputs);
         let (position, velocity) = inputs
-            .estimate
+            .control_estimate()
             .map_or((Vector3::zeros(), Vector3::zeros()), |est| {
                 (est.position, est.velocity)
             });
+        self.ang_vel = inputs
+            .sensors
+            .imu
+            .filter(|_| health.imu_alive)
+            .map(|s| s.rate);
         let mut state = QuadState {
             position,
             velocity,
-            attitude,
-            ang_vel,
+            attitude: self.attitude,
+            ang_vel: self.ang_vel.unwrap_or_default(),
         };
-        self.ang_vel = state.ang_vel;
-        let mut arm_health = health;
-        arm_health.estimator_ready &= inputs
-            .attitude
-            .is_some_and(|s| s.ready && s.received.elapsed() <= IMU_STALE_LIMIT);
+        self.update_feedback_frame(inputs, &state);
+        self.can_disarm = health.odometry_alive
+            && (!inputs.pad_in_control || inputs.pad_estimate.is_some_and(Estimate::fresh))
+            && self.fsm.on_ground(&state);
         self.arming_failed = if self.fsm.state().motors_enabled() {
             0
         } else {
             self.fsm
-                .arming_check(arm_health, &state)
+                .arming_check(health, &state)
                 .err()
                 .map_or(0, ArmingCheck::bit)
         };
-        let command_health = if inputs
-            .command
-            .is_some_and(|m| matches!(m.command, Ok(Command::Arm)))
-        {
-            arm_health
-        } else {
-            health
-        };
         self.observe_landing(inputs);
-        self.apply_command(inputs.command, command_health, &state);
+        self.apply_command(inputs.command, health, &state);
+        if self.pad_in_control && self.fsm.state() == firefly_flight::FlightState::ArmedGrounded {
+            self.pad_ground_z = self.fsm.origin_z();
+        }
         self.observe_contact(inputs, &mut state, &mut health);
-        let reference = fresh_reference(inputs);
+        let (reference, goal) = fresh_reference(inputs).unzip();
         let out = self.fsm.update(dt, &state, reference.as_ref(), health);
         self.failsafe_flags = out.flags;
         self.failsafe_action = out.failsafe;
@@ -520,7 +685,7 @@ impl Controller {
         self.multirotor.set_airframe(&quad, &airframe);
         let (roll, pitch, yaw, thrust, feedforward) =
             if self.fsm.state() == firefly_flight::FlightState::AttitudeFallback {
-                (0., 0., self.standby_yaw, self.multirotor.hover_thrust, 0.)
+                (0., 0., out.setpoint.yaw, self.multirotor.hover_thrust, 0.)
             } else {
                 if !health.estimator_ready || !health.odometry_alive {
                     return None;
@@ -545,6 +710,9 @@ impl Controller {
         let thrust = self.landing_collective(&state, health, thrust, dt);
         let error = firefly_flight::multirotor::frames::wrap_pi(yaw - state.yaw());
         self.last_thrust = Some(thrust);
+        self.tracked_odom_goal = goal
+            .flatten()
+            .filter(|_| self.fsm.state() == firefly_flight::FlightState::Track);
         Some(AngleDemand {
             roll,
             pitch,
@@ -555,7 +723,8 @@ impl Controller {
 
     fn observe_landing(&mut self, inputs: &Inputs) {
         let landing = inputs.landing.and_then(|(message, received)| {
-            let age = inputs.imu_time - message.timestamp;
+            let imu_time = inputs.imu_time();
+            let age = imu_time - message.timestamp;
             (message.valid == 1
                 && message.team == self.team
                 && received.elapsed() <= Duration::from_millis(250)
@@ -565,9 +734,9 @@ impl Controller {
                 && message.confidence.is_finite()
                 && (0.5..=1.0).contains(&message.confidence)
                 && inputs
-                    .primary
-                    .latest
-                    .is_some_and(|primary| primary.message.session == message.session))
+                    .vio
+                    .fresh(imu_time)
+                    .is_some_and(|visual| visual.session == message.session))
             .then_some(Vector3::from(message.position).cast::<f32>())
         });
         let identity = inputs
@@ -588,27 +757,34 @@ impl Controller {
         stats: &mut Stats,
     ) -> Result<(), firefly_error::Error> {
         let demand = self.demand(inputs, dt).and_then(AngleDemand::channels);
+        let imu_time = inputs.imu_time();
         let sticks = demand.map(|channels| SticksMessage {
-            state_time: inputs.imu_time,
+            state_time: imu_time,
             channels,
         });
         ports.sticks.publish(sticks.unwrap_or(SticksMessage {
-            state_time: inputs.imu_time,
+            state_time: imu_time,
             channels: [1500, 1500, 1500, 1000],
         }))?;
         stats.published += 1;
-        if inputs.imu_time - self.last_status < STATUS_PERIOD {
+        if imu_time - self.last_status < STATUS_PERIOD {
             return Ok(());
         }
-        self.last_status = inputs.imu_time;
+        self.last_status = imu_time;
         ports.status.publish(FcStatusMessage {
-            timestamp: inputs.imu_time,
+            timestamp: imu_time,
             sequence: self.status_sequence,
             mode: self.fsm.state().code(),
             can_arm: u8::from(
                 self.fsm.state() == firefly_flight::FlightState::Disarmed
                     && self.arming_failed == 0,
             ),
+            can_disarm: u8::from(self.can_disarm),
+            pad_command_timestamp: inputs
+                .pad_reference
+                .filter(|_| inputs.pad_in_control)
+                .map_or(0., |(r, _)| r.goal_timestamp),
+            tracked_odom_goal: demand.and(self.tracked_odom_goal).unwrap_or(0.),
         })?;
         self.status_sequence = self.status_sequence.wrapping_add(1);
         let truth = inputs.plant.map(|(plant, _)| {
@@ -619,7 +795,7 @@ impl Controller {
                 plant.quat_z as f32,
             ))
         });
-        self.publish_viz(ports, inputs.imu_time, self.attitude, truth);
+        self.publish_viz(ports, imu_time, truth);
         Ok(())
     }
 
@@ -636,6 +812,10 @@ impl Controller {
                 return;
             }
         };
+        if cmd == Command::Disarm && self.pad_in_control && !self.can_disarm {
+            log::warn!("Pad 上锁等待新鲜测高和飞控地面确认");
+            return;
+        }
         match self.fsm.command(cmd, health, state) {
             Ok(event) => {
                 log::info!("指令 {cmd:?} → {}", self.fsm.state().name());
@@ -648,48 +828,33 @@ impl Controller {
         }
     }
 
-    /// 主备只选择、不融合；降级锁存的航向目标属于备用 ESKF 的本地重力系。
-    fn attitude_and_rates(
-        &mut self,
-        inputs: &Inputs,
-        standby: bool,
-    ) -> (UnitQuaternion<f32>, Vector3<f32>) {
-        let selected = if standby {
-            inputs
-                .attitude
-                .filter(|s| s.ready && s.received.elapsed() <= IMU_STALE_LIMIT)
-                .map(|s| (s.rotation, s.rate, attitude::Source::Standby))
-        } else {
-            inputs
-                .primary
-                .latest
-                .filter(|_| inputs.primary.fresh(inputs.imu_time))
-                .map(|s| (s.rotation, s.rate, attitude::Source::Vio))
-        };
-        self.attitude_ready = selected.is_some();
-        let source = selected.map_or(attitude::Source::Unavailable, |(_, _, source)| source);
-        if source != self.source {
-            log::info!("姿态源 {} → {}", self.source.name(), source.name());
-            if let Some((rotation, _, attitude::Source::Standby)) = selected {
-                let forward = rotation * Vector3::x();
-                self.standby_yaw = forward.y.atan2(forward.x);
-            }
-            self.source = source;
+    fn observe_attitude(&mut self, inputs: &Inputs) {
+        let was_ready = self.attitude_ready;
+        let attitude = inputs.sensors.attitude.fresh(inputs.imu_time());
+        self.attitude_ready = attitude.is_some();
+        if let Some(sample) = attitude {
+            self.attitude = inputs
+                .level_from_fc
+                .filter(|_| !inputs.pad_in_control)
+                .map_or(sample.rotation, |offset| offset * sample.rotation);
         }
-        if let Some((rotation, rate, _)) = selected {
-            self.attitude = rotation;
-            (rotation, rate)
-        } else {
-            (self.attitude, Vector3::zeros())
+        if was_ready != self.attitude_ready {
+            log::info!("姿态源 {}", self.attitude_source());
         }
     }
 
-    #[allow(clippy::too_many_lines)] // 诊断字段按实体平铺，拆函数只会增加跳转
+    fn attitude_source(&self) -> &'static str {
+        if self.attitude_ready {
+            "飞控上报"
+        } else {
+            "不可用"
+        }
+    }
+
     fn publish_viz(
         &self,
         ports: &Ports,
         sim_time: f64,
-        attitude: UnitQuaternion<f32>,
         plant_attitude: Option<UnitQuaternion<f32>>,
     ) {
         let precision = match self.fsm.precision_stage() {
@@ -717,13 +882,7 @@ impl Controller {
             ports.viz_ref(),
             sim_time,
             "fc/imu/source",
-            &[self.source.code()],
-        );
-        publish_scalars(
-            ports.viz_ref(),
-            sim_time,
-            "fc/imu/quaternion_xyzw",
-            attitude.coords.cast::<f64>().as_slice(),
+            &[f64::from(self.attitude_ready)],
         );
         publish_scalars(
             ports.viz_ref(),
@@ -738,17 +897,9 @@ impl Controller {
             self.position_error.cast::<f64>().as_slice(),
         );
 
-        let tilt = (attitude * Vector3::z())
-            .z
-            .clamp(-1.0, 1.0)
-            .acos()
-            .to_degrees();
-        publish_scalars(
-            ports.viz_ref(),
-            sim_time,
-            "fc/debug/tilt_deg",
-            &[f64::from(tilt)],
-        );
+        if self.attitude_ready {
+            self.publish_attitude_viz(ports, sim_time, plant_attitude);
+        }
         let vertical = self.multirotor.debug_vertical();
         publish_scalars(
             ports.viz_ref(),
@@ -761,16 +912,14 @@ impl Controller {
                 f64::from(vertical[3]),
             ],
         );
-        publish_scalars(
-            ports.viz_ref(),
-            sim_time,
-            "fc/debug/rate_flu",
-            &[
-                f64::from(self.ang_vel.x),
-                f64::from(self.ang_vel.y),
-                f64::from(self.ang_vel.z),
-            ],
-        );
+        if let Some(rate) = self.ang_vel {
+            publish_scalars(
+                ports.viz_ref(),
+                sim_time,
+                "fc/debug/rate_flu",
+                rate.cast::<f64>().as_slice(),
+            );
+        }
         publish_scalars(
             ports.viz_ref(),
             sim_time,
@@ -795,23 +944,40 @@ impl Controller {
             "fc/failsafe/action",
             &[f64::from(self.failsafe_action.code())],
         );
-        if let Some(truth) = plant_attitude {
-            let error = (attitude.inverse() * Vector3::z())
-                .angle(&(truth.inverse() * Vector3::z()))
-                .to_degrees();
-            publish_scalars(
-                ports.viz_ref(),
-                sim_time,
-                "fc/debug/tilt_err_deg",
-                &[f64::from(error)],
-            );
-        }
         publish_scalars(
             ports.viz_ref(),
             sim_time,
             "fc/debug/altitude",
             &[f64::from(self.altitude)],
         );
+    }
+
+    fn publish_attitude_viz(
+        &self,
+        ports: &Ports,
+        sim_time: f64,
+        truth: Option<UnitQuaternion<f32>>,
+    ) {
+        let viz = ports.viz_ref();
+        let attitude = self.attitude;
+        publish_scalars(
+            viz,
+            sim_time,
+            "fc/imu/quaternion_xyzw",
+            attitude.coords.cast::<f64>().as_slice(),
+        );
+        let tilt = (attitude * Vector3::z())
+            .z
+            .clamp(-1., 1.)
+            .acos()
+            .to_degrees();
+        publish_scalars(viz, sim_time, "fc/debug/tilt_deg", &[f64::from(tilt)]);
+        if let Some(truth) = truth {
+            let error = (attitude.inverse() * Vector3::z())
+                .angle(&(truth.inverse() * Vector3::z()))
+                .to_degrees();
+            publish_scalars(viz, sim_time, "fc/debug/tilt_err_deg", &[f64::from(error)]);
+        }
     }
 }
 
@@ -859,7 +1025,20 @@ fn main() -> std::process::ExitCode {
     firefly_error::report("pilot", run_app())
 }
 
-#[allow(clippy::too_many_lines)] // 进程生命周期与控制节拍编排
+/// 停机状态允许 IMU 静止窗口标定，且不沿用上一架次的 VIO 会话与后验。
+/// 每架次在感知初始化时新建 VIO 会话。
+fn sync_ground_state(
+    inputs: &mut Inputs,
+    worker: &imu::Worker,
+    state: firefly_flight::FlightState,
+) {
+    let grounded = state == firefly_flight::FlightState::Disarmed;
+    worker.grounded.store(grounded, Ordering::Relaxed);
+    if grounded {
+        inputs.vio = frames::VioPosition::default();
+    }
+}
+
 fn run_app() -> firefly_error::Result<()> {
     let args = Arguments::parse();
     let config_path = args.config.unwrap_or_else(default_config);
@@ -868,9 +1047,6 @@ fn run_app() -> firefly_error::Result<()> {
         firefly_observability::init,
         config::PilotConfig::validate,
     )?;
-    let period = Duration::from_secs_f64(1.0 / cfg.rate_hz);
-    let dt = (1.0 / cfg.rate_hz) as f32;
-
     // 回调只写标志：信号上下文里不做日志/分配（异步信号安全）。
     let _signal_guard: SignalGuard = SignalHandler::register_multiple_signals(
         &vec![FetchableSignal::Interrupt, FetchableSignal::Terminate],
@@ -889,8 +1065,18 @@ fn run_app() -> firefly_error::Result<()> {
     if !args.simulation {
         return usb::run(&cfg.device);
     }
+    run_simulation(&cfg, &config_path)
+}
+
+fn run_simulation(
+    cfg: &config::PilotConfig,
+    config_path: &std::path::Path,
+) -> firefly_error::Result<()> {
+    let period = Duration::from_secs_f64(1.0 / cfg.rate_hz);
+    let dt = (1.0 / cfg.rate_hz) as f32;
     let node = create_node()?;
     let ports = Ports::open(&node)?;
+    let mut activity = ActivityReceiver::open(&node, ACTIVITY_TOPIC)?;
     let log_ipc = firefly_observability::init_ipc(&node, "pilot");
     log::info!(
         "飞控进程启动：{} Hz 控制环，配置 {}；初始 DISARMED，等 `Firefly/Command`",
@@ -898,36 +1084,41 @@ fn run_app() -> firefly_error::Result<()> {
         config_path.display()
     );
 
-    let mut imu_worker = imu::Worker::spawn(cfg.imu)?;
-    let mut imu_count = 0u64;
+    let mut imu_worker = imu::Worker::spawn(firefly_imu::Options::default())?;
     let mut inputs = Inputs::default();
     let mut controller = Controller::new(cfg.fsm, cfg.control);
     controller.team = firefly_config::game::load()?.team.code();
     let mut stats = Stats::default();
     let mut window_start = Instant::now();
-    let mut sim_time = 0.0f64;
     let mut next = Instant::now() + period;
 
     while RUNNING.load(Ordering::Relaxed) {
+        let requested = activity.poll(LANDING)?;
+        if requested != inputs.pad_requested {
+            inputs.pad_lease_started = requested.then(Instant::now);
+        }
+        inputs.pad_requested = requested;
         ports.drain(&mut inputs)?;
         if let Some(snapshot) = imu_worker.snapshot() {
-            stats.imu += snapshot.count.saturating_sub(imu_count);
-            imu_count = snapshot.count;
-            inputs.imu_time = snapshot.timestamp;
-            inputs.attitude = Some(snapshot);
+            stats.imu += snapshot.count.saturating_sub(inputs.sensors.count);
+            inputs.sensors = snapshot;
         }
-        sim_time = inputs.imu_time;
+        inputs.update_pad_prediction();
+        if inputs.level_from_fc.is_none()
+            && inputs.estimate.is_some_and(|estimate| estimate.initialized)
+            && let Some(attitude) = inputs.sensors.attitude.fresh(inputs.imu_time())
+        {
+            inputs.level_from_fc = inputs.frames.level_from_fc(attitude);
+        }
         controller.step(&ports, &inputs, dt, &mut stats)?;
-        imu_worker.grounded.store(
-            controller.fsm.state() == firefly_flight::FlightState::Disarmed,
-            Ordering::Relaxed,
-        );
+        sync_ground_state(&mut inputs, &imu_worker, controller.fsm.state());
         firefly_observability::pump_log_ipc(&log_ipc);
         stats.ticks += 1;
         pace(&mut next, period, &mut stats);
 
         let window = window_start.elapsed();
         if window >= Duration::from_secs_f64(STATS_PERIOD) {
+            let sim_time = inputs.imu_time();
             let root = Span::root("pilot-stats", SpanContext::random().sampled(false));
             let _guard = root.set_local_parent();
             log::info!(
@@ -941,7 +1132,7 @@ fn run_app() -> firefly_error::Result<()> {
                 stats.late as f64 / stats.ticks.max(1) as f64 * 100.0,
                 stats.max_late.as_secs_f64() * 1e3,
                 stats.imu as f64 / window.as_secs_f64(),
-                controller.source.name(),
+                controller.attitude_source(),
             );
             publish_scalars(
                 &ports.viz,
@@ -949,59 +1140,21 @@ fn run_app() -> firefly_error::Result<()> {
                 "fc/imu/health",
                 &[
                     f64::from(controller.attitude_ready),
-                    f64::from(inputs.primary.fresh(sim_time)),
+                    f64::from(inputs.sensors.attitude.session_ok()),
                     inputs
-                        .primary
-                        .latest
-                        .map_or(-1., |s| sim_time - s.message.posterior_time),
+                        .sensors
+                        .attitude
+                        .timestamp()
+                        .map_or(-1., |stamp| sim_time - stamp),
                 ],
             );
-            if let Some(s) = inputs.attitude {
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/health",
-                    &[f64::from(s.ready)],
-                );
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/imu_age_s",
-                    &[s.received.elapsed().as_secs_f64()],
-                );
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/accel_gate",
-                    &[f64::from(s.accel_accepted)],
-                );
-                publish_scalars(&ports.viz, sim_time, "fc/standby_eskf/accel_nis", &[s.nis]);
-                publish_scalars(&ports.viz, sim_time, "fc/standby_eskf/gyro_bias", &s.bias);
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/quaternion_xyzw",
-                    s.rotation.coords.map(f64::from).as_slice(),
-                );
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/attitude_variance",
-                    &s.covariance_diagonal[..3],
-                );
-                publish_scalars(
-                    &ports.viz,
-                    sim_time,
-                    "fc/standby_eskf/bias_variance",
-                    &s.covariance_diagonal[3..],
-                );
-            }
             window_start = Instant::now();
             stats = Stats::default();
         }
     }
 
     firefly_observability::pump_log_ipc(&log_ipc);
+    let sim_time = inputs.imu_time();
     log::info!(
         "飞控进程退出（t={sim_time:.2}，状态 {}）",
         controller.fsm.state().name()
@@ -1107,39 +1260,58 @@ mod tests {
         );
     }
 
+    fn visual_sample(time: f64, stereo_landmarks: u32) -> AttitudeMessage {
+        AttitudeMessage {
+            timestamp: time,
+            posterior_time: time,
+            session: 7,
+            quat_xyzw: UnitQuaternion::from_euler_angles(0., 0., -0.6)
+                .coords
+                .into(),
+            angular_velocity: [0.; 3],
+            gyro_bias: [0.; 3],
+            stereo_landmarks,
+        }
+    }
+
+    fn fc_samples(time: f64, yaw: f64) -> fc_attitude::FcAttitude {
+        let mut stream = fc_attitude::FcAttitude::default();
+        let rotation = UnitQuaternion::from_euler_angles(0., 0., yaw);
+        for sequence in 0u32..=2 {
+            stream.observe(
+                firefly_pubsub::attitude::FcAttitudeMessage::new(
+                    time - f64::from(2 - sequence) * 0.01,
+                    9,
+                    u64::from(sequence),
+                    rotation.coords.into(),
+                ),
+                Instant::now(),
+            );
+        }
+        stream
+    }
+
     fn sensor_inputs() -> Inputs {
-        let mut primary = attitude::Input::default();
-        primary.observe(
-            AttitudeMessage {
-                timestamp: 0.,
-                posterior_time: 0.,
-                session: 7,
-                quat_xyzw: [0., 0., 0., 1.],
-                angular_velocity: [0.; 3],
-                gyro_bias: [0.; 3],
-                stereo_landmarks: 12,
-            },
-            Instant::now(),
-        );
+        let time = 1.;
+        let mut vio = frames::VioPosition::default();
+        vio.observe(&visual_sample(time, 12), Instant::now());
         Inputs {
-            primary,
-            attitude: Some(imu::Snapshot {
-                timestamp: 0.,
-                received: Instant::now(),
-                count: 1,
-                rotation: UnitQuaternion::identity(),
-                rate: Vector3::zeros(),
-                specific_force: f64::from(firefly_flight::G),
-                impulse: Vector3::zeros(),
-                ready: true,
-                nis: 0.,
-                accel_accepted: false,
-                bias: [0.; 3],
-                covariance_diagonal: [0.; 6],
-            }),
+            vio,
+            level_from_fc: Some(UnitQuaternion::identity()),
+            sensors: imu::Snapshot {
+                attitude: fc_samples(time, 1.8),
+                timestamp: time,
+                imu: Some(imu::Sample {
+                    received: Instant::now(),
+                    rate: Vector3::zeros(),
+                    specific_force: f64::from(firefly_flight::G),
+                    ready: true,
+                }),
+                ..imu::Snapshot::default()
+            },
             vehicle: Some((QuadParams::default(), Airframe::default())),
             estimate: Some(Estimate {
-                timestamp: 0.,
+                timestamp: time,
                 position: Vector3::zeros(),
                 velocity: Vector3::zeros(),
                 initialized: true,
@@ -1159,43 +1331,42 @@ mod tests {
         inputs.estimate.as_mut().unwrap().velocity.z = -0.2;
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Odometry));
         let update = |inputs: &mut Inputs, time, landmarks| {
-            let mut message = inputs.primary.latest.unwrap().message;
-            message.timestamp = time;
-            message.posterior_time = time;
-            message.stereo_landmarks = landmarks;
-            assert!(inputs.primary.observe(message, Instant::now()));
-            inputs.attitude.as_mut().unwrap().timestamp = time;
+            inputs
+                .vio
+                .observe(&visual_sample(time, landmarks), Instant::now());
+            inputs.sensors.timestamp = time;
+            inputs.sensors.attitude = fc_samples(time, 1.8);
             inputs.estimate.as_mut().unwrap().timestamp = time;
         };
-        update(&mut inputs, 1., 12);
-        inputs.attitude.as_mut().unwrap().impulse.x = 0.05;
+        update(&mut inputs, 2., 12);
+        inputs.sensors.impulse.x = 0.05;
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Odometry));
-        update(&mut inputs, 2., 1);
-        inputs.attitude.as_mut().unwrap().impulse.x = 0.10;
-        inputs.attitude.as_mut().unwrap().impulse.z = 0.2;
+        update(&mut inputs, 3., 1);
+        inputs.sensors.impulse.x = 0.10;
+        inputs.sensors.impulse.z = 0.2;
         inputs.estimate.as_mut().unwrap().velocity.y = 0.2;
         assert!(
             matches!(observer.observe(&inputs, Some(0.05)), InertialSpeed(v) if (v-0.03).abs()<1e-5)
         );
         let stopped = observer.vertical().unwrap();
         assert!(stopped.vz.abs() < 1e-5 && (stopped.z - 0.02).abs() < 1e-5);
-        inputs.attitude.as_mut().unwrap().impulse.y = 0.18;
+        inputs.sensors.impulse.y = 0.18;
         assert!(matches!(observer.observe(&inputs, Some(0.05)), InertialSpeed(v) if v>0.17));
-        update(&mut inputs, 6.01, 0);
+        update(&mut inputs, 7.01, 0);
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Unavailable));
-        update(&mut inputs, 6.1, 6);
+        update(&mut inputs, 7.1, 6);
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Odometry));
-        update(&mut inputs, 7.11, 6);
+        update(&mut inputs, 8.11, 6);
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Odometry));
-        update(&mut inputs, 7.2, 0);
+        update(&mut inputs, 8.2, 0);
         assert!(matches!(observer.observe(&inputs, Some(0.05)), InertialSpeed(v) if v>0.17));
-        inputs.attitude.as_mut().unwrap().ready = false;
+        let imu = inputs.sensors.imu.take();
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Unavailable));
-        inputs.attitude.as_mut().unwrap().ready = true;
+        inputs.sensors.imu = imu;
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Unavailable));
-        update(&mut inputs, 7.3, 12);
+        update(&mut inputs, 8.3, 12);
         assert!(matches!(observer.observe(&inputs, Some(0.8)), Odometry));
-        update(&mut inputs, 7.4, 0);
+        update(&mut inputs, 8.4, 0);
         assert!(matches!(observer.observe(&inputs, Some(0.05)), Unavailable));
     }
 
@@ -1203,13 +1374,13 @@ mod tests {
     fn contact_support_requires_fresh_gravity_force_and_low_rotation() {
         let mut inputs = sensor_inputs();
         assert!(health_of(&inputs).landing_motion_low);
-        inputs.attitude.as_mut().unwrap().specific_force = 0.;
+        inputs.sensors.imu.as_mut().unwrap().specific_force = 0.;
         assert!(!health_of(&inputs).landing_motion_low);
-        inputs.attitude.as_mut().unwrap().specific_force = f64::from(firefly_flight::G);
-        inputs.attitude.as_mut().unwrap().rate.x = 0.3;
+        inputs.sensors.imu.as_mut().unwrap().specific_force = f64::from(firefly_flight::G);
+        inputs.sensors.imu.as_mut().unwrap().rate.x = 0.3;
         assert!(!health_of(&inputs).landing_motion_low);
-        inputs.attitude.as_mut().unwrap().rate.x = 0.;
-        inputs.attitude.as_mut().unwrap().received -= IMU_STALE_LIMIT * 2;
+        inputs.sensors.imu.as_mut().unwrap().rate.x = 0.;
+        inputs.sensors.imu.as_mut().unwrap().received -= IMU_STALE_LIMIT * 2;
         assert!(!health_of(&inputs).landing_motion_low);
     }
 
@@ -1288,80 +1459,163 @@ mod tests {
     }
 
     #[test]
-    fn primary_is_selected_and_loss_latches_independent_standby_until_command() {
+    fn stale_vio_latches_fallback_on_fc_attitude_until_explicit_recovery() {
         let mut inputs = sensor_inputs();
         let mut controller = airborne(&mut inputs);
-        inputs.attitude.as_mut().unwrap().rotation = UnitQuaternion::from_euler_angles(0., 0., 1.8);
+        inputs.sensors.imu.as_mut().unwrap().rate.z = 0.3;
         controller.demand(&inputs, 0.001);
-        assert_eq!(controller.source, attitude::Source::Vio);
-        assert!(controller.attitude.angle() < 1e-6);
-        inputs.primary = attitude::Input::default();
+        assert!((controller.attitude.angle() - 1.8).abs() < 1e-6);
+        assert_eq!(controller.ang_vel.unwrap().z, 0.3);
+        inputs.sensors.timestamp += 0.06;
+        inputs.sensors.attitude = fc_samples(inputs.imu_time(), 1.8);
         let demand = controller.demand(&inputs, 0.001).unwrap();
-        assert_eq!(controller.source, attitude::Source::Standby);
+        assert!(controller.attitude_ready);
         assert_eq!(
             controller.fsm.state(),
             firefly_flight::FlightState::AttitudeFallback
         );
-        assert!((controller.attitude.angle() - 1.8).abs() < 1e-6);
         assert!(demand.thrust > 0.);
-        assert_eq!((demand.roll, demand.pitch), (0., 0.));
-        inputs.primary = sensor_inputs().primary;
+        assert_eq!((demand.roll, demand.pitch, demand.yaw_rate), (0., 0., 0.));
+        inputs
+            .vio
+            .observe(&visual_sample(inputs.imu_time(), 12), Instant::now());
         controller.demand(&inputs, 0.001);
-        assert_eq!(controller.source, attitude::Source::Standby);
+        assert_eq!(
+            controller.fsm.state(),
+            firefly_flight::FlightState::AttitudeFallback
+        );
         inputs.command = Some(ReceivedCommand {
             command: Ok(Command::Hold),
             sequence: 3,
         });
         controller.demand(&inputs, 0.001);
-        assert_eq!(controller.source, attitude::Source::Vio);
+        assert!(controller.attitude_ready);
         assert_eq!(controller.fsm.state(), firefly_flight::FlightState::Hold);
-        assert!((inputs.attitude.unwrap().rotation.angle() - 1.8).abs() < 1e-6);
     }
 
     #[test]
-    fn unavailable_standby_cuts_thrust_and_new_session_cannot_recover() {
+    fn new_fc_session_cuts_demand_and_prevents_recovery() {
         let mut inputs = sensor_inputs();
         let mut controller = airborne(&mut inputs);
-        let mut restarted = inputs.primary.latest.unwrap().message;
-        restarted.session += 1;
-        restarted.timestamp += 0.01;
-        inputs.primary.observe(restarted, Instant::now());
+        inputs.sensors.attitude.observe(
+            firefly_pubsub::attitude::FcAttitudeMessage::new(1.01, 10, 0, [0., 0., 0., 1.]),
+            Instant::now(),
+        );
         inputs.command = Some(ReceivedCommand {
             command: Ok(Command::Hold),
             sequence: 3,
         });
-        controller.demand(&inputs, 0.001);
-        assert_eq!(controller.source, attitude::Source::Standby);
+        assert!(controller.demand(&inputs, 0.001).is_none());
         assert_eq!(
             controller.fsm.state(),
             firefly_flight::FlightState::AttitudeFallback
         );
-        inputs.attitude.as_mut().unwrap().received =
-            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
-        assert_eq!(
+        assert!(!controller.attitude_ready);
+    }
+
+    #[test]
+    fn track_reports_only_the_odom_goal_used_by_the_position_controller() {
+        let mut inputs = sensor_inputs();
+        let mut controller = Controller::new(FsmParams::default(), ControlParams::default());
+        let mut reference = ReferenceMessage {
+            timestamp: inputs.imu_time(),
+            goal_timestamp: 42.,
+            has_alignment: 1,
+            ..Default::default()
+        };
+        inputs.reference = Some((reference, Instant::now()));
+        inputs.command = Some(ReceivedCommand {
+            command: Ok(Command::Arm),
+            sequence: 1,
+        });
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.tracked_odom_goal, None);
+        inputs.command = Some(ReceivedCommand {
+            command: Ok(Command::Track),
+            sequence: 2,
+        });
+        assert!(
             controller
                 .demand(&inputs, 0.001)
-                .and_then(AngleDemand::channels),
-            None
+                .and_then(AngleDemand::channels)
+                .is_some()
         );
-        assert_eq!(controller.source, attitude::Source::Unavailable);
+        assert_eq!(controller.tracked_odom_goal, Some(42.));
+
+        inputs.reference = None;
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.fsm.state(), firefly_flight::FlightState::Track);
+        assert_eq!(controller.tracked_odom_goal, None);
+        reference.alignment_rotation = [0.; 4];
+        inputs.reference = Some((reference, Instant::now()));
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.tracked_odom_goal, None);
+        reference.alignment_rotation[3] = 1.;
+        reference.timestamp -= 0.4;
+        inputs.sensors.count = 1;
+        inputs.reference = Some((reference, Instant::now()));
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.tracked_odom_goal, None);
+        reference.timestamp = inputs.imu_time();
+        reference.goal_timestamp = 41.;
+        inputs.reference = Some((reference, Instant::now()));
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.tracked_odom_goal, Some(41.));
     }
 
     #[test]
-    fn arm_requires_ready_standby_even_with_valid_vio() {
+    fn pad_arming_uses_fc_and_imu_without_vio() {
         let mut inputs = sensor_inputs();
-        inputs.attitude.as_mut().unwrap().ready = false;
+        inputs.vio = frames::VioPosition::SessionChanged;
+        inputs.pad_requested = true;
+        inputs.pad_in_control = true;
+        let mut controller = Controller::new(FsmParams::default(), ControlParams::default());
+        let estimate = inputs.estimate.take();
+        inputs.level_from_fc = None;
+        let health = health_of(&inputs);
+        assert!(health.estimator_ready && health.attitude_session_ok);
+        assert_eq!(
+            controller.fsm.arming_check(health, &QuadState::default()),
+            Err(ArmingCheck::OdometryAlive)
+        );
+        inputs.pad_estimate = estimate;
+        inputs.pad_reference = Some((
+            ReferenceMessage {
+                timestamp: inputs.imu_time(),
+                position_z: 0.2,
+                has_alignment: 1,
+                ..Default::default()
+            },
+            Instant::now(),
+        ));
+        inputs.command = Some(ReceivedCommand {
+            command: Ok(Command::Arm),
+            sequence: 1,
+        });
+        controller.demand(&inputs, 0.001);
+        assert_eq!(
+            controller.fsm.state(),
+            firefly_flight::FlightState::ArmedGrounded
+        );
+        inputs.command = Some(ReceivedCommand {
+            command: Ok(Command::Track),
+            sequence: 2,
+        });
+        controller.demand(&inputs, 0.001);
+        assert_eq!(controller.fsm.state(), firefly_flight::FlightState::Track);
+    }
+
+    #[test]
+    fn arm_requires_fresh_fc_attitude_even_with_valid_vio() {
+        let mut inputs = sensor_inputs();
+        inputs.sensors.attitude = fc_attitude::FcAttitude::default();
         inputs.command = Some(ReceivedCommand {
             command: Ok(Command::Arm),
             sequence: 1,
         });
         let mut controller = Controller::new(FsmParams::default(), ControlParams::default());
-        assert_eq!(
-            controller
-                .demand(&inputs, 0.001)
-                .and_then(AngleDemand::channels),
-            None
-        );
+        assert!(controller.demand(&inputs, 0.001).is_none());
+        assert_eq!(controller.arming_failed, ArmingCheck::EstimatorReady.bit());
         assert_eq!(
             controller.fsm.state(),
             firefly_flight::FlightState::Disarmed

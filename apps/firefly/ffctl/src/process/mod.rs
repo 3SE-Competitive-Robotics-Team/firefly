@@ -10,8 +10,6 @@ use std::process::ExitCode;
 
 use protocol::Request;
 
-pub(crate) const SOCKET: &str = "/run/firefly/supervisor.sock";
-
 pub(crate) use crate::ipc::report;
 
 pub(crate) fn request(request: &Request) -> ExitCode {

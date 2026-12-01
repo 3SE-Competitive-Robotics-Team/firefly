@@ -60,7 +60,7 @@ pub enum FlightState {
     Track,
     /// 自动降落：按下降率降到起飞点地面，落地后自动上锁。
     Land,
-    /// 位置估计失效：仅用 IMU 稳定姿态与标称悬停推力；不保证保高或定点。
+    /// 位置估计失效：以可用的飞控姿态维持水平和锁存航向，使用标称悬停推力。
     AttitudeFallback,
 }
 
@@ -125,12 +125,12 @@ pub enum LandingHorizontalMotion {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Health {
-    /// 状态估计就绪（`Firefly/Odometry` 的 `is_initialized`）。
+    /// 飞控姿态新鲜。
     pub estimator_ready: bool,
     pub airframe_ready: bool,
     pub odometry_alive: bool,
     pub imu_alive: bool,
-    /// VIO 姿态会话未改变（会话改变后不可恢复）。
+    /// 飞控姿态会话及序号连续。
     pub attitude_session_ok: bool,
     /// 最近控制输出低于最小推力到悬停推力区间的触地门限。
     pub landing_thrust_low: bool,
@@ -398,6 +398,14 @@ impl FlightFsm {
         self.origin_z
     }
 
+    /// Rebase the ground and fallback hold when the active position feedback changes frames.
+    pub fn rebase_position_feedback(&mut self, ground_z: f32, state: &QuadState) {
+        self.origin_z = Some(ground_z);
+        self.target = state.position;
+        self.ramp_z = state.position.z;
+        self.target_yaw = crate::state::yaw_of(state.attitude);
+    }
+
     /// 相对起飞点高度（m；未锁存起飞点时为 0）。
     #[must_use]
     pub fn altitude_above_origin(&self, state: &QuadState) -> f32 {
@@ -552,7 +560,9 @@ impl FlightFsm {
     ) -> Event {
         let prev = self.state;
         // 先处理失效状态，避免位置依赖的自动转移使用陈旧高度。
-        if self.state.motors_enabled() && (!health.estimator_ready || !health.odometry_alive) {
+        if self.state.motors_enabled()
+            && (!health.estimator_ready || !health.attitude_session_ok || !health.odometry_alive)
+        {
             if self.state == FlightState::ArmedGrounded {
                 self.state = FlightState::Disarmed;
                 return Event::FailsafeEstimatorLost;
@@ -852,8 +862,8 @@ impl FlightFsm {
 
     fn track(&mut self) -> Result<(), Reject> {
         match self.state {
-            FlightState::Hold | FlightState::Track => {}
-            FlightState::Disarmed | FlightState::ArmedGrounded => return Err(Reject::NotArmed),
+            FlightState::ArmedGrounded | FlightState::Hold | FlightState::Track => {}
+            FlightState::Disarmed => return Err(Reject::NotArmed),
             FlightState::Takeoff | FlightState::Land | FlightState::AttitudeFallback => {
                 return Err(Reject::WrongState);
             }
@@ -1267,6 +1277,16 @@ mod tests {
             rig.fsm.update(DT, &rig.state, None, ok_health());
         }
         assert_eq!(rig.fsm.state(), FlightState::Disarmed);
+    }
+
+    #[test]
+    fn armed_grounded_requires_fresh_external_reference_before_tracking() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Arm).unwrap();
+        assert_eq!(rig.cmd(Command::Track), Err(Reject::ReferenceNotReady));
+        rig.fsm.reference_fresh = true;
+        assert_eq!(rig.cmd(Command::Track), Ok(()));
+        assert_eq!(rig.fsm.state(), FlightState::Track);
     }
 
     #[test]

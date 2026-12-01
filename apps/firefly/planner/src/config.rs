@@ -264,7 +264,16 @@ impl DepthOptions {
     }
 }
 impl MappingOptions {
+    #[cfg(test)]
     pub fn build(&self, clearance: f64) -> Result<firefly_map::GridMap> {
+        self.build_with_field(clearance).map(|(map, _)| map)
+    }
+
+    /// 构建在线滚动地图，并返回配置的固定场地层供交接 A 重新绑定。
+    pub fn build_with_field(
+        &self,
+        clearance: f64,
+    ) -> Result<(firefly_map::GridMap, Option<firefly_map::MapFile>)> {
         if !self.resolution.is_finite()
             || self.resolution <= 0.
             || self.range.iter().any(|v| !v.is_finite() || *v <= 0.)
@@ -281,7 +290,7 @@ impl MappingOptions {
             .with_obstacles_inflation(clearance)
             .build()?;
         map.move_ring_buffer(nalgebra::Vector3::zeros());
-        if let Some(field) = &self.field {
+        let file = if let Some(field) = &self.field {
             let transform = firefly_base::RigidTransform::from_parts(
                 firefly_base::FrameId::ODOM,
                 firefly_base::FrameId::MAP,
@@ -291,7 +300,10 @@ impl MappingOptions {
             let path = firefly_config::paths::root().join(&field.path);
             let file = firefly_map::MapFile::from_file(path)?;
             file.install_fixed(&mut map, transform.isometry())?;
-        }
-        Ok(map)
+            Some(file)
+        } else {
+            None
+        };
+        Ok((map, file))
     }
 }

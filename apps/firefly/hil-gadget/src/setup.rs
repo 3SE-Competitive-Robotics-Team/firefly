@@ -7,8 +7,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::watchdog::{BIND_TIMEOUT, HilTimer, Watchdog, bind, controller_name};
+use crate::watchdog::{
+    BIND_TIMEOUT, HilTimer, RESTORE_SERVICE_TIMEOUT, Watchdog, bind, controller_name,
+    restore_firefly,
+};
 use firefly_hil::gadget::{HIL, HOST_SEEN, write_descriptors};
+use firefly_mission::hil_lifecycle::{BOARD_ROOT, BOARD_STATE, Session};
 
 const GADGET: &str = "/sys/kernel/config/usb_gadget/g1";
 const FFS_ROOT: &str = "/dev/usb-ffs";
@@ -54,13 +58,14 @@ fn up_inner() -> Result<()> {
     remove_file(READY)?;
     remove_file(UP_MARKER)?;
     remove_file(HOST_SEEN)?;
-    stop_firefly();
+    stop_for_hil_transition()?;
     kill_serve();
     kill_adbd();
     set_device_role();
     switch_processes_to_hil()?;
     rebuild(true)?;
-    start_firefly();
+    Session::begin(Path::new(BOARD_ROOT), Path::new(BOARD_STATE))?;
+    firefly_service("start", Some(RESTORE_SERVICE_TIMEOUT))?;
     fs::write(UP_MARKER, format!("{}\n", now_seconds()))
         .at_path("write HIL marker", Path::new(UP_MARKER))?;
     remove_file(PENDING)?;
@@ -89,7 +94,7 @@ pub fn diag() -> Result<()> {
     let _transition = crate::transition::lock(Path::new(STATE_DIR))?;
     begin_transition()?;
     note("diag：单个 hil 功能");
-    stop_firefly();
+    stop_for_hil_transition()?;
     kill_serve();
     kill_adbd();
     let result = diag_inner(&[&HIL]);
@@ -409,13 +414,19 @@ fn begin_transition() -> Result<()> {
 fn restore_adb_inner() -> Result<()> {
     begin_transition()?;
     note("restore：停止 HIL 进程，重建 adb-only gadget");
-    stop_firefly();
-    kill_serve();
-    kill_adbd();
-    set_device_role();
-    restore_processes()?;
-    rebuild(false)?;
-    start_firefly();
+    restore_firefly(
+        Path::new(BOARD_ROOT),
+        Path::new(BOARD_STATE),
+        |timeout| firefly_service("stop", Some(timeout)),
+        || {
+            kill_serve();
+            kill_adbd();
+            set_device_role();
+            restore_processes()?;
+            rebuild(false)?;
+            firefly_service("start", Some(RESTORE_SERVICE_TIMEOUT))
+        },
+    )?;
     note("adb gadget 已恢复");
     remove_file(UP_MARKER)?;
     remove_file(PENDING)?;
@@ -591,22 +602,42 @@ fn set_device_role() {
     ));
 }
 
-fn start_firefly() {
-    let _ = Command::new("systemctl")
-        .args(["start", "firefly.service"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_millis(500));
+fn stop_for_hil_transition() -> Result<()> {
+    let state = Path::new(BOARD_STATE);
+    let session = Session::current(Path::new(BOARD_ROOT), state);
+    if let Some(session) = session {
+        session.request_stop(state)?;
+    }
+    firefly_service("stop", session.map(|_| RESTORE_SERVICE_TIMEOUT))?;
+    Session::clear(state)?;
+    Ok(())
 }
 
-fn stop_firefly() {
-    let _ = Command::new("systemctl")
-        .args(["stop", "firefly.service"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_millis(300));
+fn firefly_service(action: &str, timeout: Option<Duration>) -> Result<()> {
+    let mut command = if let Some(timeout) = timeout {
+        // Bound the systemctl client. systemd retains ownership of the stop job and service.
+        let mut command = Command::new("/usr/bin/timeout");
+        command.args([format!("{}s", timeout.as_secs()), "systemctl".to_owned()]);
+        command
+    } else {
+        Command::new("systemctl")
+    };
+    command.args([action, "firefly.service"]);
+    if action == "stop" {
+        command.arg("firefly-daemon.service");
+    }
+    let status = command.status()?;
+    if !status.success() {
+        return Err(Error::new(
+            if status.code() == Some(124) {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::Unavailable
+            },
+            format!("systemctl {action} firefly.service: {status}"),
+        ));
+    }
+    Ok(())
 }
 
 fn kill_adbd() {

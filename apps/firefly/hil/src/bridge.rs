@@ -19,7 +19,7 @@ use firefly_pubsub::viz::ScalarMessage;
 use crate::config::Config;
 use crate::host::HostLink;
 
-/// 下行发送队列深度；满时图像丢帧、IMU/指令阻塞。
+/// 优先下行队列深度，IMU、飞控姿态与指令等待可用槽位。
 const DOWNLINK_QUEUE: usize = 64;
 const UPLINK_QUEUE: usize = 1024;
 /// IPC 轮询间隔。
@@ -302,6 +302,10 @@ fn ipc_loop(
                 .last()
                 .map_or(last_imu_stamp, |sample| sample.timestamp);
             send_blocking(priority_tx, Message::Imu(std::mem::take(&mut imu_batch)))?;
+            activity = true;
+        }
+        while let Some(sample) = down.fc_attitude.receive()? {
+            send_blocking(priority_tx, Message::FcAttitude(*sample))?;
             activity = true;
         }
         // 图像按周期节流：板端 VIO 处理不过来的帧在主机侧丢弃，不排队进 USB。

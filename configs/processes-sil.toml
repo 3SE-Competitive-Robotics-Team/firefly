@@ -1,0 +1,9 @@
+[[process]]
+name = "firefly-rootslam"
+command = ["env", "RAYON_NUM_THREADS=4", "bin/firefly-rootslam"]
+autostart = false
+
+[[process]]
+name = "depth"
+command = ["bin/depth"]
+autostart = false

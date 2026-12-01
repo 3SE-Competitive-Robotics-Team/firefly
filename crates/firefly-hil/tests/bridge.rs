@@ -1,12 +1,15 @@
 use firefly_hil::{
     FrameReader, FrameWriter, Message,
     ingress::SensorIngress,
-    protocol::{IMAGE_CHUNK_DATA_MAX, ImageChunk, ImageChunkHeader},
-    topics::{RequestsPublishers, RequestsSubscribers, TelemetryPublishers, TelemetrySubscribers},
+    protocol::{IMAGE_CHUNK_DATA_MAX, ImageChunk, ImageChunkHeader, Kind, Link},
+    topics::{
+        RequestsPublishers, RequestsSubscribers, SensorPublishers, SensorSubscribers,
+        TelemetryPublishers, TelemetrySubscribers,
+    },
 };
 use firefly_pubsub::{
     activity::{ActivityMessage, LANDING},
-    attitude::AttitudeMessage,
+    attitude::{AttitudeMessage, FC_ATTITUDE_BUFFER_SIZE, FcAttitudeMessage},
     camera::{DOWN_SIZE, DownImageMessage},
     command::CommandMessage,
     event::TopicListener,
@@ -261,6 +264,50 @@ fn cif_chunks_preserve_pixels_and_interleaved_imu_wakes_consumers() {
 }
 
 #[test]
+fn fc_attitude_downlink_preserves_capture_time_and_source_sequence() {
+    let node = create_node().unwrap();
+    let host = prefix("fc-attitude-host");
+    let board = prefix("fc-attitude-board");
+    let source = SensorPublishers::open(&node, &host).unwrap();
+    let downlink = SensorSubscribers::open(&node, &host).unwrap();
+    let pilot = Subscriber::<FcAttitudeMessage>::with_options(
+        &node,
+        &format!("{board}/FcAttitude"),
+        SubscriberOptions {
+            buffer_size: FC_ATTITUDE_BUFFER_SIZE,
+            service_max_buffer_size: Some(FC_ATTITUDE_BUFFER_SIZE),
+            max_publishers: Some(1),
+        },
+    )
+    .unwrap();
+    let mut ingress = SensorIngress::open(&node, &board).unwrap();
+    let expected = [
+        FcAttitudeMessage::new(1.25, 19, 6, [0.5, -0.5, 0.5, 0.5]),
+        FcAttitudeMessage::new(1.27, 19, 8, [0.5, 0.5, -0.5, 0.5]),
+    ];
+    for attitude in expected {
+        source.fc_attitude.publish(attitude).unwrap();
+    }
+    let messages: Vec<_> = expected
+        .iter()
+        .map(|_| Message::FcAttitude(*downlink.fc_attitude.receive().unwrap().unwrap()))
+        .collect();
+    assert_eq!(Kind::FcAttitude.link(), Link::Sensor);
+    assert_eq!(messages[0].capture_time(), expected[0].timestamp);
+    let body = messages[0].encode();
+    assert_eq!(body.len(), 64);
+    assert!(Message::decode(Kind::FcAttitude, &body[..63]).is_err());
+    assert_eq!(ingest(&mut ingress, &messages), 0);
+    for attitude in expected {
+        assert_eq!(
+            Message::FcAttitude(*pilot.receive().unwrap().unwrap()),
+            Message::FcAttitude(attitude)
+        );
+    }
+    assert!(pilot.receive().unwrap().is_none());
+}
+
+#[test]
 fn every_uplink_route_roundtrips_through_ipc_and_wire() {
     let node = create_node().unwrap();
     let board = prefix("board");
@@ -275,6 +322,9 @@ fn every_uplink_route_roundtrips_through_ipc_and_wire() {
             sequence: 0,
             mode: 3,
             can_arm: 0,
+            can_disarm: 1,
+            pad_command_timestamp: 42.,
+            tracked_odom_goal: 0.,
         }),
         Message::VioPrediction(firefly_pubsub::odom::VioPrediction {
             timestamp: 12.5,

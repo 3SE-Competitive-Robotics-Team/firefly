@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 pub struct Watchdog {
     socket: UnixDatagram,
-    interval: Duration,
+    interval: Option<Duration>,
     last: Instant,
+    last_stop_notice: Option<Instant>,
 }
 
 impl Watchdog {
@@ -32,18 +33,36 @@ impl Watchdog {
         socket.set_nonblocking(true)?;
         socket.connect_addr(&address)?;
         socket.send(b"READY=1")?;
-        Ok(timeout.map(|timeout| Self {
+        Ok(Some(Self {
             socket,
-            interval: timeout / 2,
+            interval: timeout.map(|timeout| timeout / 2),
             last: Instant::now(),
+            last_stop_notice: None,
         }))
     }
 
     pub fn completed_iteration(&mut self) -> io::Result<()> {
-        if self.last.elapsed() >= self.interval {
+        if self
+            .interval
+            .is_some_and(|interval| self.last.elapsed() >= interval)
+        {
             self.socket.send(b"WATCHDOG=1")?;
             self.last = Instant::now();
         }
+        Ok(())
+    }
+
+    pub fn waiting_for_pad_ground(&mut self) -> io::Result<()> {
+        if self
+            .last_stop_notice
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        {
+            return Ok(());
+        }
+        self.last_stop_notice = Some(Instant::now());
+        self.socket.send(
+            b"STOPPING=1\nSTATUS=Waiting for confirmed DISARMED before releasing Pad control\nEXTEND_TIMEOUT_USEC=10000000\nWATCHDOG=1",
+        )?;
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 firefly-error.workspace = true
+firefly-mission.workspace = true
 usage-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -279,14 +279,12 @@ fn launch_stack(
     if hil {
         stack.launch(program(release.join("hil"), &[]))?;
     } else {
-        let mut vio = program(release.join("firefly-rootslam"), &[]);
-        vio.env("RAYON_NUM_THREADS", "4");
-        stack.launch(vio)?;
+        fs::copy(release.join("ffctl"), prefix.join("bin/ffctl"))?;
+        let mut supervisor = program(prefix.join("bin/ffctl"), &["process", "supervise"]);
+        supervisor.current_dir(prefix);
+        stack.launch(supervisor)?;
         stack.launch(program(release.join("pilot"), &["--simulation"]))?;
-        stack.launch(program(release.join("depth"), &[]))?;
-        if plans.iter().any(|p| p.precision_land) {
-            stack.launch(program(release.join("landing"), &["--simulation"]))?;
-        }
+        stack.launch(program(release.join("landing"), &["--simulation"]))?;
         if navigates {
             stack.launch(program(release.join("traj"), &[]))?;
             let high = plans
@@ -374,11 +372,31 @@ fn claim_environment(root: &Path) -> firefly_error::Result<fs::File> {
 
 fn install_daemon(root: &Path, prefix: &Path) -> io::Result<PathBuf> {
     fs::create_dir(prefix.join("bin"))?;
-    std::os::unix::fs::symlink(root.join("configs"), prefix.join("configs"))?;
+    fs::create_dir(prefix.join("configs"))?;
+    std::os::unix::fs::symlink(root.join("logs"), prefix.join("logs"))?;
+    for entry in fs::read_dir(root.join("configs"))? {
+        let entry = entry?;
+        if entry.file_name() != "processes.toml" {
+            std::os::unix::fs::symlink(
+                entry.path(),
+                prefix.join("configs").join(entry.file_name()),
+            )?;
+        }
+    }
+    fs::copy(
+        root.join("configs/processes-sil.toml"),
+        prefix.join("configs/processes.toml"),
+    )?;
     fs::copy(
         root.join("target/release/firefly-daemon"),
         prefix.join("bin/firefly-daemon"),
     )?;
+    for binary in ["firefly-rootslam", "depth"] {
+        std::os::unix::fs::symlink(
+            root.join("target/release").join(binary),
+            prefix.join("bin").join(binary),
+        )?;
+    }
     Ok(firefly_mission::runtime_dir_for(prefix).join("mission.sock"))
 }
 
@@ -388,7 +406,101 @@ fn program(path: impl AsRef<Path>, args: &[&str]) -> Command {
     cmd
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn console_locked(
+    users: &[Value],
+    root_lock: Option<bool>,
+) -> std::result::Result<bool, &'static str> {
+    let mut active = users.iter().filter(|user| {
+        user["kCGSSessionOnConsoleKey"] == true && user["kCGSessionLoginDoneKey"] == true
+    });
+    let session = active
+        .next()
+        .ok_or("no logged-in GUI session on the local console")?;
+    if active.next().is_some() {
+        return Err("multiple logged-in GUI sessions claim the local console");
+    }
+    let screen_lock = session["CGSSessionScreenIsLocked"].as_bool();
+    if screen_lock == Some(true) || root_lock == Some(true) {
+        return Ok(true);
+    }
+    screen_lock
+        .or(root_lock)
+        .ok_or("IORegistry did not report the console lock state")
+}
+
+#[cfg(target_os = "macos")]
+fn require_unlocked_console() -> firefly_error::Result<()> {
+    use std::io::Write;
+
+    let unknown = |reason: &str| {
+        Error::new(
+            ErrorKind::Unavailable,
+            "cannot determine the macOS console lock state",
+        )
+        .with_context("reason", reason)
+    };
+    let ioreg = Command::new("/usr/sbin/ioreg")
+        .args(["-n", "Root", "-d", "1", "-a"])
+        .output()
+        .map_err(|e| unknown(&format!("ioreg: {e}")))?;
+    if !ioreg.status.success() {
+        return Err(unknown(&format!(
+            "ioreg {}: {}",
+            ioreg.status,
+            String::from_utf8_lossy(&ioreg.stderr).trim()
+        )));
+    }
+    let extract = |key: &str, format: &str| -> io::Result<std::process::Output> {
+        let mut child = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, format, "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("plutil stdin missing"))?
+            .write_all(&ioreg.stdout)?;
+        child.wait_with_output()
+    };
+    let users = extract("IOConsoleUsers", "json")
+        .map_err(|e| unknown(&format!("plutil IOConsoleUsers: {e}")))?;
+    if !users.status.success() {
+        return Err(unknown(&format!(
+            "plutil IOConsoleUsers {}: {}{}",
+            users.status,
+            String::from_utf8_lossy(&users.stdout).trim(),
+            String::from_utf8_lossy(&users.stderr).trim()
+        )));
+    }
+    let users: Vec<Value> = serde_json::from_slice(&users.stdout)
+        .map_err(|e| unknown(&format!("decode IOConsoleUsers: {e}")))?;
+    let root = extract("IOConsoleLocked", "raw")
+        .map_err(|e| unknown(&format!("plutil IOConsoleLocked: {e}")))?;
+    let root_lock = root
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&root.stdout)
+                .trim()
+                .parse::<bool>()
+                .ok()
+        })
+        .flatten();
+    if console_locked(&users, root_lock).map_err(unknown)? {
+        return Err(Error::new(
+            ErrorKind::Unavailable,
+            "macOS console is locked; SIL/HIL was skipped",
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(hil: bool, paths: &[PathBuf], seed: u64) -> firefly_error::Result<()> {
+    #[cfg(target_os = "macos")]
+    require_unlocked_console()?;
     let root = super::target::workspace_root();
     std::env::set_current_dir(&root)?;
     let mut plans = Vec::with_capacity(paths.len());
@@ -492,6 +604,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mac_console_gate_requires_a_known_unlocked_local_session() {
+        let active = |locked: Option<bool>| {
+            json!({
+                "kCGSSessionOnConsoleKey": true,
+                "kCGSessionLoginDoneKey": true,
+                "CGSSessionScreenIsLocked": locked,
+            })
+        };
+        assert_eq!(console_locked(&[active(Some(true))], None), Ok(true));
+        assert_eq!(console_locked(&[active(Some(false))], None), Ok(false));
+        assert_eq!(console_locked(&[active(Some(false))], Some(true)), Ok(true));
+        assert_eq!(console_locked(&[active(None)], Some(false)), Ok(false));
+        assert!(console_locked(&[active(None)], None).is_err());
+        assert!(console_locked(&[], Some(false)).is_err());
+        assert!(console_locked(&[active(None), active(None)], Some(false)).is_err());
+    }
+
+    #[test]
     fn readiness_retries_and_reports_the_latest_blocker() {
         let dir =
             tempfile::tempdir_in(super::super::target::workspace_root().join("target")).unwrap();
@@ -574,6 +704,7 @@ mod tests {
             hover_seconds: 20.,
             precision_land: false,
             return_offset: [0.; 2],
+            pad_hold: [0., 0., 1.],
             waypoints: vec![],
         };
         let submit = || {

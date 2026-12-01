@@ -12,6 +12,7 @@ ExecStart=/opt/firefly/bin/firefly-daemon
 Environment=RUST_LOG=info
 WatchdogSec=4s
 TimeoutStartSec=30s
+# The notifying daemon extends this deadline while it still owns a Pad stop.
 TimeoutStopSec=10s
 TimeoutAbortSec=5s
 Restart=on-failure

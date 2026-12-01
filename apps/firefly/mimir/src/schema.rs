@@ -196,12 +196,9 @@ pub fn fields(name: &str) -> Result<&'static [&'static str]> {
         | "vio/posterior/gyro_bias_imu"
         | "vio/prediction/angular_velocity_body"
         | "vio/gyro_bias"
-        | "fc/standby_eskf/gyro_bias"
         | "fc/debug/rate_flu" => &["x_rad_s", "y_rad_s", "z_rad_s"],
         "vio/input/accel_m_s2" | "vio/posterior/accel_bias_imu" => &["x_m_s2", "y_m_s2", "z_m_s2"],
-        "vio/prediction/posterior_age_s"
-        | "fc/imu/posterior_age_s"
-        | "fc/standby_eskf/imu_age_s" => &["age_s"],
+        "vio/prediction/posterior_age_s" | "fc/imu/posterior_age_s" => &["age_s"],
         "fc/loop/timing" => &[
             "tick",
             "feedback_age_ms",
@@ -223,10 +220,8 @@ pub fn fields(name: &str) -> Result<&'static [&'static str]> {
         "fc/loop/motors" | "fc/debug/motors" => {
             &["motor_1_N", "motor_2_N", "motor_3_N", "motor_4_N"]
         }
-        "fc/imu/quaternion_xyzw" | "fc/standby_eskf/quaternion_xyzw" => &["x", "y", "z", "w"],
-        "fc/imu/health" => &["attitude_available", "vio_fresh", "posterior_age_s"],
-        "fc/standby_eskf/attitude_variance" => &["x_rad2", "y_rad2", "z_rad2"],
-        "fc/standby_eskf/bias_variance" => &["x_rad2_s2", "y_rad2_s2", "z_rad2_s2"],
+        "fc/imu/quaternion_xyzw" => &["x", "y", "z", "w"],
+        "fc/imu/health" => &["attitude_available", "session_continuous", "age_s"],
         "fc/debug/rate_sp_frd" => &["roll_rad_s", "pitch_rad_s", "yaw_rad_s"],
         "fc/debug/torque_sp_frd" => &["roll_normalized", "pitch_normalized", "yaw_normalized"],
         "fc/debug/allocated_control" => &[
@@ -288,15 +283,11 @@ pub fn fields(name: &str) -> Result<&'static [&'static str]> {
         "map/work" => &["projected_rays", "voted_voxels", "cleared_voxels"],
         "planner/fsm_timing_ms" => &["fsm_ms", "step_ms", "period_ms"],
         "traj/timing_ms" => &["tick_ms", "sample_ms", "publish_ms", "period_ms"],
-        "fc/standby_eskf/accel_nis" => &["nis"],
         "fc/debug/saturated_ticks" => &["count"],
         "fc/arming/failed" | "fc/failsafe/flags" => &["mask"],
-        "fc/debug/state"
-        | "fc/debug/saturated"
-        | "fc/failsafe/action"
-        | "fc/imu/source"
-        | "fc/standby_eskf/accel_gate"
-        | "fc/standby_eskf/health" => &["state"],
+        "fc/debug/state" | "fc/debug/saturated" | "fc/failsafe/action" | "fc/imu/source" => {
+            &["state"]
+        }
         _ => {
             return Err(super::invalid(format!(
                 "unregistered scalar entity: {name}"
