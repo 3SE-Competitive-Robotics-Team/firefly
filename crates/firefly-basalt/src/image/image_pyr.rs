@@ -1,4 +1,65 @@
 use firefly_calibration::image::image::{Image, ImageMut, ManagedImage};
+use std::sync::Arc;
+
+/// Read-only levels used by feature detection and patch tracking.
+pub trait PyramidLevels: Sync {
+    fn lvl(&self, level: usize) -> Image<'_, u16>;
+}
+
+impl PyramidLevels for ManagedImagePyr<u16> {
+    fn lvl(&self, level: usize) -> Image<'_, u16> {
+        self.lvl(level)
+    }
+}
+
+/// The original image is shared with the mapping frontend. Reduced levels use one allocation.
+pub struct SharedImagePyr {
+    base: Arc<ManagedImage<u16>>,
+    reduced: ManagedImage<u16>,
+}
+
+impl SharedImagePyr {
+    #[must_use]
+    pub fn new(base: Arc<ManagedImage<u16>>, levels: usize) -> Self {
+        let mut reduced = ManagedImage::new(base.w / 2, if levels == 0 { 0 } else { base.h });
+        for level in 1..=levels {
+            let last = level - 1;
+            let offset = base.h - (base.h >> last);
+            let input = if last == 0 {
+                base.view()
+            } else {
+                reduced.view().sub_image(
+                    0,
+                    base.h - (base.h >> (last - 1)),
+                    base.w >> last,
+                    base.h >> last,
+                )
+            };
+            let accumulator = vertical(input, base.h >> level);
+            horizontal(
+                accumulator.view(),
+                &mut reduced
+                    .view_mut()
+                    .sub_image(0, offset, base.w >> level, base.h >> level),
+            );
+        }
+        Self { base, reduced }
+    }
+}
+
+impl PyramidLevels for SharedImagePyr {
+    fn lvl(&self, level: usize) -> Image<'_, u16> {
+        if level == 0 {
+            return self.base.view();
+        }
+        self.reduced.view().sub_image(
+            0,
+            self.base.h - (self.base.h >> (level - 1)),
+            self.base.w >> level,
+            self.base.h >> level,
+        )
+    }
+}
 
 mod sealed {
     pub trait Sealed {}

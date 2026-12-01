@@ -41,17 +41,16 @@ def build():
                    for path, color in [("/gt/traj", 0x50AAF0FF), ("/vio/traj", 0xFFA040FF),
                                        ("/vio/map/traj", 0xE66EE0FF)]},
     )
-    cameras = bp.Grid(
-        bp.Spatial2DView(name="Left camera / tracks", origin="/cameras/left",
-                         contents=["/cameras/left/image", "/cameras/left/points"]),
-        bp.Spatial2DView(name="Right camera / tracks", origin="/cameras/right",
-                         contents=["/cameras/right/image", "/cameras/right/points"]),
-        bp.Spatial2DView(name="Inferred depth · m", origin="/cameras/left/depth",
-                         contents=["/cameras/left/depth"],
-                         defaults=[rr.DepthImage.from_fields(depth_range=[0, 5], colormap="Turbo")]),
-        bp.Spatial2DView(name="Down camera / landing", origin="/cameras/down",
-                         contents=["/cameras/down/image", "/cameras/down/points"]),
-        grid_columns=2, name="Cameras",
+    cameras = bp.Vertical(
+        bp.Spatial2DView(name="Stereo / tracks", origin="/cameras/stereo",
+                         contents=["/cameras/stereo/image", "/cameras/stereo/left_points", "/cameras/stereo/right_points"]),
+        bp.Horizontal(
+            bp.Spatial2DView(name="Inferred depth · m", origin="/cameras/left/depth",
+                             contents=["/cameras/left/depth"],
+                             defaults=[rr.DepthImage.from_fields(depth_range=[0, 5], colormap="Turbo")]),
+            bp.Spatial2DView(name="Down camera / landing", origin="/cameras/down",
+                             contents=["/cameras/down/image", "/cameras/down/points"]),
+        ), name="Cameras",
     )
     tracking = bp.Horizontal(
         chart("Tracks · IDs", "/vio/diagnostics/tracks"),

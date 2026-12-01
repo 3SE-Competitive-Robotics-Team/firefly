@@ -2,7 +2,7 @@ use super::{
     AffineCompact2, KeypointId, OpticalFlowInput, OpticalFlowResult, patch::OpticalFlowPatch,
     patterns::Pattern,
 };
-use crate::image::image_pyr::ManagedImagePyr;
+use crate::image::image_pyr::{PyramidLevels, SharedImagePyr};
 use crate::utils::sophus_utils::so3_inverse;
 use crate::utils::sophus_utils::so3_product;
 use crate::utils::time_utils::{profile_clock_ns, profile_stage};
@@ -95,7 +95,7 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
         let pyramid: Vec<_> = input
             .img_data
             .par_iter()
-            .map(|v| ManagedImagePyr::new(v.img.as_ref().unwrap(), levels))
+            .map(|v| SharedImagePyr::new(Arc::clone(v.img.as_ref().unwrap()), levels))
             .collect();
         let pyramid_end = profile_stage(input.t_ns, "pyramid", begin);
         let mut next = OpticalFlowResult {
@@ -136,8 +136,8 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
     #[must_use]
     pub fn track_points(
         &self,
-        first: &ManagedImagePyr<u16>,
-        second: &ManagedImagePyr<u16>,
+        first: &impl PyramidLevels,
+        second: &impl PyramidLevels,
         transforms: &BTreeMap<KeypointId, AffineCompact2>,
     ) -> BTreeMap<KeypointId, AffineCompact2> {
         transforms
@@ -161,8 +161,8 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
     #[must_use]
     pub fn track_point(
         &self,
-        old_pyramid: &ManagedImagePyr<u16>,
-        pyramid: &ManagedImagePyr<u16>,
+        old_pyramid: &impl PyramidLevels,
+        pyramid: &impl PyramidLevels,
         old_transform: &AffineCompact2,
         transform: &mut AffineCompact2,
     ) -> bool {
@@ -222,7 +222,7 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
     fn add_points(
         &mut self,
         result: &mut OpticalFlowResult,
-        pyramid: &[ManagedImagePyr<u16>],
+        pyramid: &[impl PyramidLevels],
     ) -> Result<()> {
         let begin = profile_clock_ns();
         let existing: Vec<Vector2<f64>> = result.observations[0]

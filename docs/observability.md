@@ -35,9 +35,9 @@ Every observation change must include these steps in the same review:
 | Numeric diagnostics, enums and bit masks | Scalars plus named SeriesLines | Original measurement `sim_time`; preserve every row, including duplicate timestamps |
 | Poses, keypoints and maps | Transform3D, Points2D, VoxelGridMap | Explicit source coordinates; conversions belong to the display layer |
 | Process events | `logs/<app>` TextLog | `sim_time` if available, otherwise `wall_time` |
-| Camera images | `cameras/{left,right,down}/image` Image | Lossless grayscale at capture time. Mimir splits each complete stereo sample into two 320×240 images with the same capture timestamp. |
+| Camera images | `cameras/{stereo,down}/image` Image | Lossless grayscale at capture time. Mimir copies the packed 640×240 stereo pixels into one owned buffer and retains the shared capture timestamp. |
 | Inferred depth | `cameras/left/depth` DepthImage | Left-camera axial metres at capture time, recorded with the camera images when `images` is enabled. |
-| Keypoints | `cameras/{left,right}/points` Points2D and `track_id` | Original image timestamp, IDs and detected count retained; display coordinates add half a pixel |
+| Keypoints | `cameras/stereo/{left_points,right_points}` Points2D and `track_id` | Original image timestamp, IDs and detected count retained; display coordinates add half a pixel and right-eye x includes the 320-pixel left image |
 | Configuration and calibration | `mimir/config`, static camera components | Only data constant for the recording is static |
 
 Numeric state codes remain available for scoring; labels and enum meanings come from the producer definitions
@@ -254,7 +254,7 @@ requires registering both its payload kind and its frame. `Transform3D.parent_fr
 | `vio/{odom,traj}`, `vio/posterior/pose_imu_world`, `vio/prediction/pose_body_odom` | Local estimator `odom`; posterior “world” means the estimator's local world |
 | `vio/map/*`, `corr/*` | Navigation `map` |
 | Spatial `plan/*` | Local planner `odom`; independent of optional Navigation corrections |
-| `cameras/{left,right}` | Extrinsics relative to the moving `tf#/vio/prediction/pose_body_odom` body frame; intrinsics and pixel overlays retain camera coordinates |
+| `cameras/{left,right}` | Extrinsics relative to the moving `tf#/vio/prediction/pose_body_odom` body frame; intrinsics retain per-eye camera coordinates |
 
 The Viewer root connects to `map`. `map←odom` is recorded at the Navigation measurement time on
 alignment/revision changes. A backward timestamp/revision, an alignment change at the same revision, or
@@ -437,9 +437,9 @@ with the standard Rerun viewer.
 
 ### Default viewer layout
 
-Open a single segment with `rerun "$run/rrd/000001.rrd"`, or open the full run with `cargo xtask view "$run"`. Each native Mimir segment embeds and activates the [shared blueprint](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly.rbl). At rotation its header carries the latest available left, right, down and metric depth image chunks with their original IDs and capture timestamps. These four retained payloads use 549 KiB of pixel storage. Readers processing a complete run count each chunk ID once.
+Open a single segment with `rerun "$run/rrd/000001.rrd"`, or open the full run with `cargo xtask view "$run"`. Each native Mimir segment embeds and activates the [shared blueprint](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly.rbl). At rotation its header carries the latest available packed stereo, down and metric depth image chunks with their original IDs and capture timestamps. These three retained payloads use 549 KiB of pixel storage. Readers processing a complete run count each chunk ID once.
 
-The map shows ground truth in blue, local odometry in yellow, map-frame navigation in purple, the guide path in green and the local plan in coral. The Cameras panel shows the left and right stereo images on the top row, inferred depth at bottom left and the down camera at bottom right. The depth view uses a fixed 0–5 m Turbo color scale. Landing, Planner and Traj plots use the same measurement timeline. Controller tracking error compares the target to the estimated position. Ground-truth drift requires frame alignment.
+The map shows ground truth in blue, local odometry in yellow, map-frame navigation in purple, the guide path in green and the local plan in coral. The Cameras panel shows the packed stereo image with both eyes’ tracks on the top row, inferred depth at bottom left and the down camera at bottom right. The depth view uses a fixed 0–5 m Turbo color scale. Landing, Planner and Traj plots use the same measurement timeline. Controller tracking error compares the target to the estimated position. Ground-truth drift requires frame alignment.
 
 Numeric cards show the latest value at the cursor. Missing, nonfinite or more-than-two-second-old measurements display `—`. Camera FPS uses strictly increasing `render/capture/publish_s` timestamps over at least one second. The counter ignores repeated or out-of-order timestamps and restarts after a two-second gap. Publication latency comes from `publish_s.total_s` and the landmark count from `vio/diagnostics/tracks.landmark_ids`. The cards add at most twelve document rows per measurement second after initialization.
 

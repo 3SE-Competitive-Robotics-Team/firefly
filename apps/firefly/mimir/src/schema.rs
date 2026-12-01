@@ -3,6 +3,9 @@ use firefly_error::Result;
 use firefly_pubsub::viz::kind;
 
 pub(crate) const LEFT_DEPTH: &str = "cameras/left/depth";
+pub(crate) const STEREO_IMAGE: &str = "cameras/stereo/image";
+pub(crate) const STEREO_LEFT_POINTS: &str = "cameras/stereo/left_points";
+pub(crate) const STEREO_RIGHT_POINTS: &str = "cameras/stereo/right_points";
 
 /// Recorder-derived display documents; no additional IPC topics or raw-series filtering.
 pub(crate) const STATUS_ENTITIES: [&str; 6] = [

@@ -66,6 +66,61 @@ fn replacement_updates_mipmap_dimensions_and_pixels() {
     }
 }
 
+fn compare_shared_levels(source: ManagedImage<u16>, levels: usize) {
+    use firefly_basalt::image::image_pyr::{PyramidLevels, SharedImagePyr};
+    use std::sync::Arc;
+    let source = Arc::new(source);
+    let packed = ManagedImagePyr::new(&source, levels);
+    let shared = SharedImagePyr::new(Arc::clone(&source), levels);
+    assert_eq!(shared.lvl(0).row(0).as_ptr(), source.view().row(0).as_ptr());
+    for level in 0..=levels {
+        let old = packed.lvl(level);
+        let new = shared.lvl(level);
+        assert_eq!((old.w, old.h), (new.w, new.h));
+        for y in 0..old.h {
+            assert_eq!(old.row(y), new.row(y));
+        }
+    }
+}
+
+#[test]
+fn shared_flow_pyramid_matches_all_packed_levels() {
+    for (w, h) in [(320, 240), (61, 47)] {
+        let mut image = ManagedImage::new(w, h);
+        for (i, pixel) in image.data_mut().iter_mut().enumerate() {
+            *pixel = (i.wrapping_mul(991) % 65536) as u16;
+        }
+        compare_shared_levels(image, 3);
+    }
+}
+
+#[test]
+#[ignore = "requires the board-usb3 stereo-comparison replay fixture"]
+fn shared_flow_pyramid_matches_captured_stereo_frames() {
+    use std::path::Path;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../logs/algorithm-perf/stereo-pair/board-usb3/log_0081/stereo-comparison.bin");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len(), 240 * (8 + 640 * 240));
+    let (records, _) = bytes.as_chunks::<{ 8 + 640 * 240 }>();
+    for record in records {
+        for eye in 0..2 {
+            let mut image = ManagedImage::new(320, 240);
+            for (src, dst) in record[8..]
+                .as_chunks::<640>()
+                .0
+                .iter()
+                .zip(image.data_mut().as_chunks_mut::<320>().0)
+            {
+                for (dst, &gray) in dst.iter_mut().zip(&src[eye * 320..]) {
+                    *dst = u16::from(gray) << 8;
+                }
+            }
+            compare_shared_levels(image, 3);
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn separable_filter_matches_direct_integer_convolution(

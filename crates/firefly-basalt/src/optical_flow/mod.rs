@@ -11,7 +11,7 @@ pub use types::{
 pub mod patterns;
 
 struct TrackedFrame {
-    pyramid: Vec<crate::image::image_pyr::ManagedImagePyr<u16>>,
+    pyramid: Vec<crate::image::image_pyr::SharedImagePyr>,
     flow: std::sync::Arc<OpticalFlowResult>,
 }
 #[cfg(test)]

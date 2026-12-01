@@ -15,8 +15,7 @@ def test_default_blueprint_only_selects_registered_observations():
 
     registered = set(re.findall(r'"([a-z][a-z_/]+)"', (ROOT / "apps/firefly/mimir/src/schema.rs").read_text()))
     registered.add("logs")
-    registered.update(f"cameras/{eye}/{layer}" for eye in ("left", "right", "down")
-                      for layer in ("image", "points"))
+    registered.update(("cameras/down/image", "cameras/down/points"))
     reader = RrdReader(ROOT / "configs/firefly.rbl")
     [store] = reader.blueprints()
     assert store.application_id == "firefly"
@@ -60,18 +59,13 @@ def test_camera_grid_order_and_landing_quality_series():
                     if row is not None:
                         values.setdefault(str(chunk.entity_path), {})[name] = row
     [cameras] = [fields for fields in values.values() if fields.get("ContainerBlueprint:display_name") == ["Cameras"]]
-    assert cameras["ContainerBlueprint:grid_columns"] == [2]
-    assert [values["/" + view]["ViewBlueprint:space_origin"][0] for view in cameras["ContainerBlueprint:contents"]] == [
-        "/cameras/left", "/cameras/right", "/cameras/left/depth", "/cameras/down",
+    stereo, lower = cameras["ContainerBlueprint:contents"]
+    depth_view, down = values["/" + lower]["ContainerBlueprint:contents"]
+    assert values[f"/{stereo}/ViewContents"]["ViewContents:query"] == [
+        "/cameras/stereo/image", "/cameras/stereo/left_points", "/cameras/stereo/right_points",
     ]
-    depth_view = cameras["ContainerBlueprint:contents"][2]
-    queries = [values[f"/{view}/ViewContents"]["ViewContents:query"] for view in cameras["ContainerBlueprint:contents"]]
-    assert queries == [
-        ["/cameras/left/image", "/cameras/left/points"],
-        ["/cameras/right/image", "/cameras/right/points"],
-        ["/cameras/left/depth"],
-        ["/cameras/down/image", "/cameras/down/points"],
-    ]
+    assert values[f"/{depth_view}/ViewContents"]["ViewContents:query"] == ["/cameras/left/depth"]
+    assert values[f"/{down}/ViewContents"]["ViewContents:query"] == ["/cameras/down/image", "/cameras/down/points"]
     [scene] = [path for path, fields in values.items() if "/plan/collision" in fields.get("ViewContents:query", [])]
     assert values[scene.removesuffix("/ViewContents") + "/SpatialInformation"]["SpatialInformation:target_frame"] == ["odom"]
     assert values[f"/{depth_view}/defaults"]["DepthImage:depth_range"] == [[0., 5.]]

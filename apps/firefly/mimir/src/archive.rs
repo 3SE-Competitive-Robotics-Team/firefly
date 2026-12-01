@@ -164,11 +164,7 @@ impl Archive {
         let baseline = stamp.is_none()
             || matches!(
                 name,
-                "frames/odom"
-                    | "cameras/left/image"
-                    | "cameras/right/image"
-                    | "cameras/down/image"
-                    | schema::LEFT_DEPTH
+                "frames/odom" | schema::STEREO_IMAGE | "cameras/down/image" | schema::LEFT_DEPTH
             )
             || self.voxels.contains_key(name);
         if baseline || bytes >= self.options.batch_bytes as u64 {
@@ -410,14 +406,17 @@ impl Archive {
                 )
             }
             GeometryData::Keypoints { points, detected } => {
+                let (output, x_offset) = match name {
+                    "vio/diagnostics/keypoints/left" => (schema::STEREO_LEFT_POINTS, 0.),
+                    "vio/diagnostics/keypoints/right" => (
+                        schema::STEREO_RIGHT_POINTS,
+                        firefly_pubsub::camera::IMAGE_WIDTH as f32,
+                    ),
+                    _ => (name, 0.),
+                };
                 let pixels = points
                     .iter()
-                    .map(|p| [p[0] as f32 + 0.5, p[1] as f32 + 0.5]);
-                let output = match name {
-                    "vio/diagnostics/keypoints/left" => "cameras/left/points",
-                    "vio/diagnostics/keypoints/right" => "cameras/right/points",
-                    _ => name,
-                };
+                    .map(|p| [p[0] as f32 + x_offset + 0.5, p[1] as f32 + 0.5]);
                 self.point_times.insert(output.to_owned(), msg.timestamp);
                 self.write(
                     output,
@@ -576,18 +575,22 @@ impl Archive {
     /// Clear stale overlays without clearing points already received for this image.
     /// # Errors
     /// Invalid timestamp or a serialization/disk failure.
-    pub fn image(&mut self, camera: usize, stamp: f64, value: &rr::Image) -> Result<()> {
-        let side = match camera {
-            0 => "left",
-            1 => "right",
-            3 => "down",
-            _ => return Err(invalid("camera id")),
-        };
-        let points = format!("cameras/{side}/points");
-        if self.point_times.get(&points) != Some(&stamp) {
-            self.write(&points, Some(stamp), &rr::Clear::flat())?;
+    pub fn stereo_image(&mut self, stamp: f64, value: &rr::Image) -> Result<()> {
+        self.clear_stale_points(schema::STEREO_LEFT_POINTS, stamp)?;
+        self.clear_stale_points(schema::STEREO_RIGHT_POINTS, stamp)?;
+        self.write(schema::STEREO_IMAGE, Some(stamp), value)
+    }
+
+    fn clear_stale_points(&mut self, path: &str, stamp: f64) -> Result<()> {
+        if self.point_times.get(path) != Some(&stamp) {
+            self.write(path, Some(stamp), &rr::Clear::flat())?;
         }
-        self.write(&format!("cameras/{side}/image"), Some(stamp), value)
+        Ok(())
+    }
+
+    pub fn down_image(&mut self, stamp: f64, value: &rr::Image) -> Result<()> {
+        self.clear_stale_points("cameras/down/points", stamp)?;
+        self.write("cameras/down/image", Some(stamp), value)
     }
 
     /// Assemble every voxel chunk before publishing a complete map snapshot.
@@ -905,7 +908,7 @@ mod tests {
                 })
                 .collect();
             archive
-                .image(3, f64::from(stamp), &rr::Image::from_l8(pixels, [256, 256]))
+                .down_image(f64::from(stamp), &rr::Image::from_l8(pixels, [256, 256]))
                 .unwrap();
         }
         archive.finish(None).unwrap();

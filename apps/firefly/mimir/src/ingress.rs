@@ -14,7 +14,7 @@ use firefly_pubsub::{
     camera::{
         CAMERA_DOWN_TOPIC, CAMERA_RIG_TOPIC, CAMERA_STEREO_TOPIC, CameraRig, DEPTH_TOPIC,
         DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DepthImageMessage, DownImageMessage, IMAGE_HEIGHT,
-        IMAGE_SIZE, IMAGE_WIDTH, STEREO_WIDTH, StereoImageMessage,
+        IMAGE_WIDTH, STEREO_WIDTH, StereoImageMessage,
     },
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
     landing::{LANDING_TARGET_TOPIC, LandingTargetMessage},
@@ -59,29 +59,21 @@ enum Event {
         pixels: Vec<u8>,
     },
     Image {
-        camera: usize,
         timestamp: f64,
         resolution: [u32; 2],
         pixels: Vec<u8>,
     },
     Stereo {
         timestamp: f64,
-        eyes: [Vec<u8>; 2],
+        pixels: Vec<u8>,
     },
 }
 
 impl Event {
     fn stereo(sample: &StereoImageMessage) -> Self {
-        let mut left = Vec::with_capacity(IMAGE_SIZE);
-        let mut right = Vec::with_capacity(IMAGE_SIZE);
-        for row in sample.data.as_chunks::<STEREO_WIDTH>().0 {
-            let (left_row, right_row) = row.split_at(IMAGE_WIDTH);
-            left.extend_from_slice(left_row);
-            right.extend_from_slice(right_row);
-        }
         Self::Stereo {
             timestamp: sample.timestamp,
-            eyes: [left, right],
+            pixels: sample.data.to_vec(),
         }
     }
 
@@ -92,8 +84,9 @@ impl Event {
                 Self::Voxel(msg) => msg.heap_bytes(),
                 Self::Log(_) => size_of::<LogMessage>(),
                 Self::Rig(_) => size_of::<CameraRig>(),
-                Self::Image { pixels, .. } | Self::Depth { pixels, .. } => pixels.capacity(),
-                Self::Stereo { eyes, .. } => eyes.iter().map(Vec::capacity).sum(),
+                Self::Image { pixels, .. }
+                | Self::Depth { pixels, .. }
+                | Self::Stereo { pixels, .. } => pixels.capacity(),
                 Self::Navigation(_) => size_of::<NavigationMessage>(),
                 _ => 0,
             }
@@ -187,18 +180,14 @@ impl Event {
                 pixels,
             } => archive.inferred_depth(timestamp, resolution, pixels),
             Self::Image {
-                camera,
                 timestamp,
                 resolution,
                 pixels,
-            } => archive.image(camera, timestamp, &rr::Image::from_l8(pixels, resolution)),
-            Self::Stereo { timestamp, eyes } => {
-                for (camera, pixels) in eyes.into_iter().enumerate() {
-                    let resolution = [IMAGE_WIDTH as u32, IMAGE_HEIGHT as u32];
-                    archive.image(camera, timestamp, &rr::Image::from_l8(pixels, resolution))?;
-                }
-                Ok(())
-            }
+            } => archive.down_image(timestamp, &rr::Image::from_l8(pixels, resolution)),
+            Self::Stereo { timestamp, pixels } => archive.stereo_image(
+                timestamp,
+                &rr::Image::from_l8(pixels, [STEREO_WIDTH as u32, IMAGE_HEIGHT as u32]),
+            ),
         }
     }
 }
@@ -279,6 +268,8 @@ fn buffered<T: std::fmt::Debug + iceoryx2::prelude::ZeroCopySend>(
 
 #[allow(clippy::too_many_lines)] // Keep subscription ownership and shutdown draining in one loop.
 fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> {
+    let mut stereo_enqueue_time = Duration::ZERO;
+    let mut stereo_count = 0_u64;
     let node = create_node()?;
     let scalars =
         buffered::<ScalarMessage>(&node, SCALAR_TOPIC, SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS)?;
@@ -441,7 +432,10 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
         if let Some(subscriber) = &stereo
             && let Some(sample) = subscriber.receive()?
         {
+            let started = Instant::now();
             sender.send(Event::stereo(&sample))?;
+            stereo_enqueue_time += started.elapsed();
+            stereo_count += 1;
         }
         if let Some(subscriber) = &down
             && let Some(sample) = subscriber.receive()?
@@ -453,7 +447,6 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
                 return Err(invalid("down camera dimensions/id"));
             }
             sender.send(Event::Image {
-                camera: DOWN_SENSOR_ID as usize,
                 timestamp: sample.timestamp,
                 resolution: [sample.width, sample.height],
                 pixels: sample.data.to_vec(),
@@ -484,6 +477,10 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    eprintln!(
+        "stereo_frames={stereo_count} stereo_enqueue_ns={}",
+        stereo_enqueue_time.as_nanos()
+    );
     Ok(())
 }
 
@@ -583,7 +580,6 @@ mod tests {
         let pixels = vec![0; DOWN_WIDTH * DOWN_HEIGHT];
         let expected = size_of::<Event>() + pixels.capacity();
         let event = Event::Image {
-            camera: DOWN_SENSOR_ID as usize,
             timestamp: 1.,
             resolution: [DOWN_WIDTH as u32, DOWN_HEIGHT as u32],
             pixels,
@@ -611,27 +607,12 @@ mod tests {
             right.fill(u8::MAX - value);
         }
         let event = Event::stereo(&sample);
-        assert_eq!(event.bytes(), size_of::<Event>() + 2 * IMAGE_SIZE);
-        let Event::Stereo {
-            timestamp,
-            eyes: [left, right],
-        } = event
-        else {
-            panic!("expected a paired queue event");
+        assert_eq!(event.bytes(), size_of::<Event>() + sample.data.len());
+        let Event::Stereo { timestamp, pixels } = event else {
+            panic!("expected stereo");
         };
-        assert_eq!(timestamp, 1.25);
-        assert_eq!(left.len(), IMAGE_SIZE);
-        assert_eq!(right.len(), IMAGE_SIZE);
-        for ((left, right), y) in left
-            .as_chunks::<IMAGE_WIDTH>()
-            .0
-            .iter()
-            .zip(right.as_chunks::<IMAGE_WIDTH>().0)
-            .zip(0..u8::try_from(IMAGE_HEIGHT).unwrap())
-        {
-            assert!(left.iter().all(|&pixel| pixel == y));
-            assert!(right.iter().all(|&pixel| pixel == u8::MAX - y));
-        }
+        assert_eq!(timestamp, sample.timestamp);
+        assert_eq!(pixels, sample.data);
     }
 
     #[test]

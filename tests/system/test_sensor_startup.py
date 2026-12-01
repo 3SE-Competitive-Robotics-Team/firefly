@@ -150,7 +150,7 @@ def _verify_recording(path: Path) -> None:
     from firefly_workspace.recording import recording_chunks
 
     counts = Counter()
-    image_times = {camera: set() for camera in ("left", "right")}
+    image_times = set()
     point_times = {camera: set() for camera in ("left", "right")}
     for chunk in recording_chunks(path):
         if chunk.is_static:
@@ -158,10 +158,10 @@ def _verify_recording(path: Path) -> None:
         name = chunk.entity_path
         counts[name] += chunk.num_rows
         batch = chunk.to_record_batch()
+        if name == "/cameras/stereo/image":
+            image_times.update(batch.column("sim_time").cast("int64").to_pylist())
         for camera in ("left", "right"):
-            if name == f"/cameras/{camera}/image":
-                image_times[camera].update(batch.column("sim_time").cast("int64").to_pylist())
-            if name == f"/cameras/{camera}/points" and "track_id" in batch.schema.names:
+            if name == f"/cameras/stereo/{camera}_points" and "track_id" in batch.schema.names:
                 point_times[camera].update(
                     stamp for stamp, ids in zip(batch.column("sim_time").cast("int64").to_pylist(),
                                                batch.column("track_id").to_pylist()) if ids)
@@ -172,11 +172,11 @@ def _verify_recording(path: Path) -> None:
     for name in ("gt/pose", "vio/odom", "vio/map/pose"):
         assert counts[f"/{name}"] >= 2, f"missing pose history: {name}"
     for name in ("gt/traj", "vio/traj", "vio/map/traj", "vio/diagnostics/tracks", "rootslam/frame_processing_ms",
-                 "cameras/left/image", "cameras/right/image", "cameras/left/depth", "cameras/left/points", "cameras/right/points",
+                 "cameras/stereo/image", "cameras/left/depth", "cameras/stereo/left_points", "cameras/stereo/right_points",
                  "render/capture/publish_s"):
         assert counts[f"/{name}"], f"missing recording entity: {name}"
     for camera in ("left", "right"):
-        assert image_times[camera] & point_times[camera], f"VIO keypoints must match at least one recorded {camera} image"
+        assert image_times & point_times[camera], f"VIO keypoints must match at least one recorded {camera} image"
     assert not any(name.startswith("/world/") for name in counts), "field mesh included in recording"
     assert not any(name.startswith(("/cameras/depth", "/snapshots/", "/live/"))
                    for name in counts), "extra camera recording included"

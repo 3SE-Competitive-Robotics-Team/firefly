@@ -420,16 +420,19 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
                 assert batch["DepthImage:meter"].to_pylist() == [[1.]]
                 assert bytes(batch["DepthImage:buffer"][0].as_py()[0]) == bytes(inferred.data)
                 found_images.add("depth")
+            if chunk.entity_path == "/cameras/stereo/image":
+                assert batch["sim_time"].cast("int64").to_pylist() == [2_000_000_000]
+                assert bytes(batch["Image:buffer"][0].as_py()[0]) == b"".join(l + r for l, r in zip(left_rows, right_rows))
+                found_images.add("stereo")
             for camera, side in enumerate(("left", "right")):
-                if chunk.entity_path == f"/cameras/{side}/image":
-                    assert batch.column("sim_time").cast("int64").to_pylist() == [2_000_000_000]
-                    expected = b"".join((left_rows, right_rows)[camera])
-                    assert bytes(batch.column("Image:buffer")[0].as_py()[0]) == expected
-                    found_images.add(side)
-                if chunk.entity_path == f"/cameras/{side}/points" and "track_id" in batch.schema.names:
-                    assert batch.column("track_id").to_pylist() == [[42., 43.]]
-                    found_points.add(side)
-        assert found_images == {"left", "right", "down", "depth"}
+                if chunk.entity_path == f"/cameras/stereo/{side}_points":
+                    if "track_id" in batch.schema.names:
+                        assert batch["track_id"].to_pylist() == [[42., 43.]]
+                        found_points.add(side)
+                    if "Points2D:positions" in batch.schema.names:
+                        off = 320 * camera
+                        assert batch["Points2D:positions"].to_pylist() == [[[4.5 + off, 6.5], [8.5 + off, 10.5]]]
+        assert found_images == {"stereo", "down", "depth"}
         assert found_points == {"left","right"}
 
 
