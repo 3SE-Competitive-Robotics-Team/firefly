@@ -138,13 +138,13 @@ tar -xzf /path/to/zipdepth-metric-center-fine4-640x240.tar.gz
 shasum -a 256 -c docs/zipdepth-models.sha256
 ```
 
-将混合精度 A733 模型放入 `models/zipdepth/metric-center-fine4-640x240.nb`，校验 SHA-256 为 `017c3773b1fe76700207f0d671f3775d69f06b41abba109bd0c3d86f39e89ddf`。输入 `pair` 是一张 640×240 UINT8 灰度图，每行左目在前。NBG 图按宽度拆成两个 320×240 平面，再执行 ZipDepth 推理、双目逐帧定标、中心加权与 4×4 图块细化。输出为左目 320×240 FP32 轴向米制深度。[ZipDepth 源权重](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)
+将混合精度 A733 模型放入 `models/zipdepth/metric-center-fine4-640x240.nb`。输入 `pair` 是一张 640×240 UINT8 灰度图，每行左目在前。左右目按物理位置命名。正视差 `d = x_left − x_right`，左图每个像素在右图的 `x_left − d` 处匹配。粗匹配和 4×4 图块细化都在左侧边界屏蔽越界候选。输出为左目 320×240 FP32 轴向米制深度。[ZipDepth 源权重](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)
 
 实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。相机发布经过极线校正的 `Firefly/CameraStereo` 样本。深度进程以 15 Hz 为目标从 30 Hz 双目流选帧，将整帧复制到已绑定的 VIPLite 输入缓冲，释放 IPC 样本并刷新缓存后提交推理。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。
 
-桌面 SIL 使用 `models/zipdepth/metric-center-fine4-640x240.onnx`，SHA-256 为 `fb3d4f7cf6b3c80916a82484fb26995fe3aa5efffcc9e24c337f57f9967e1ea1`。ONNX Runtime 接收 `pair` 为 `uint8[1,1,240,640]`，输出 `metres` 为 `float32[1,1,240,320]`。SIL 和板端共用选帧和深度发布逻辑。
+桌面 SIL 使用 `models/zipdepth/metric-center-fine4-640x240.onnx`。ONNX Runtime 接收 `pair` 为 `uint8[1,1,240,640]`，输出 `metres` 为 `float32[1,1,240,320]`。SIL 和板端共用选帧和深度发布逻辑。
 
-在 `ubuntu-npu:v2.0.10.2` 的 amd64 容器中，用平面输入 ONNX 和冻结的 ACUITY 混合精度图重建两份模型。冻结目录包含 `graph.quantize.json`、`graph.data`、`graph.quantize`、`in.yml` 和 `out.yml`。脚本保留混合精度配置，修改输入和左右切片，并输出源文件及产物的 SHA-256。
+在 `ubuntu-npu:v2.0.10.2` 的 amd64 容器中，用平面输入 ONNX 和冻结的 ACUITY 混合精度图重建两份模型。冻结目录包含 `graph.quantize.json`、`graph.data`、`graph.quantize`、`in.yml` 和 `out.yml`。脚本生成横拼输入、正视差搜索和对应的边界掩码，并输出源文件及产物的 SHA-256。
 
 ```bash
 container run --rm --arch amd64 --memory 8G \

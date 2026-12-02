@@ -267,8 +267,9 @@ fn ground_depth_does_not_observe_air_above_the_camera() {
         )
     };
     assert!(is_free(camera.translation.vector));
-    assert!(is_free(Vector3::new(0.5, -0.0071, 0.8)));
-    let above = Vector3::new(0.0454, -0.0075, 1.0011);
+    let in_view = camera * nalgebra::Point3::new(0., 0., 0.45);
+    assert!(is_free(in_view.coords));
+    let above = Vector3::new(0.0454, camera.translation.vector.y, 1.0011);
     assert!(!is_free(above));
     assert!(
         !snapshot
