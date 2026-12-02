@@ -12,9 +12,9 @@ pub const BASELINE: f64 = 0.05;
 /// 双目/深度机位前移量（米，机头最前方）。
 pub const CAMERA_FORWARD_M: f64 = 0.06;
 /// 左目在机体系位置（米）。
-pub const LEFT_IN_BODY: [f64; 3] = [CAMERA_FORWARD_M, -BASELINE / 2.0, 0.0];
+pub const LEFT_IN_BODY: [f64; 3] = [CAMERA_FORWARD_M, BASELINE / 2.0, 0.0];
 /// 右目在机体系位置（米）。
-pub const RIGHT_IN_BODY: [f64; 3] = [CAMERA_FORWARD_M, BASELINE / 2.0, 0.0];
+pub const RIGHT_IN_BODY: [f64; 3] = [CAMERA_FORWARD_M, -BASELINE / 2.0, 0.0];
 /// 深度相机在机体系位置（米，与双目前脸齐平）。
 pub const DEPTH_IN_BODY: [f64; 3] = [CAMERA_FORWARD_M, 0.0, 0.0];
 /// 下视光心后移 3 cm；仿真标称高度与机体原点相同，实机外参以标定为准。
@@ -110,7 +110,8 @@ mod tests {
         let r = body_from_optical(FrameId::RIGHT_CAMERA).point(nalgebra::Point3::origin());
         let delta = r - l;
         assert!(delta.x.abs() < 1e-12 && delta.z.abs() < 1e-12);
-        assert!((delta.y - BASELINE).abs() < 1e-12);
+        let optical_right = body_from_optical(FrameId::LEFT_CAMERA).vector(Vector3::x());
+        assert!((delta.dot(&optical_right) - BASELINE).abs() < 1e-12);
         assert!(DEPTH_IN_BODY[1].abs() < 1e-12);
         assert!((DEPTH_IN_BODY[0] - CAMERA_FORWARD_M).abs() < 1e-12);
     }

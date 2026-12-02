@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pickle
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,28 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 import yaml
+
+
+def align_right_onnx(graph):
+    weights = {value.name: value for value in graph.initializer}
+
+    def replace(name, array):
+        weights[name].CopyFrom(numpy_helper.from_array(array, name))
+
+    # For a left-image pixel x, positive disparity d samples the right eye at x - d.
+    pad = numpy_helper.to_array(weights["rpad"])
+    if pad.tolist() != [0, 0, 0, 0, 0, 0, 0, 64]:
+        raise ValueError("Unexpected frozen right-eye padding")
+    width = int(pad[-1])
+    replace("rpad", np.roll(pad, 4))
+    for node in graph.node:
+        if node.op_type == "Slice" and node.input[0] == "right_padded":
+            _, start, end, _ = node.input
+            disparity = numpy_helper.to_array(weights[start])
+            replace(start, width - disparity)
+            replace(end, width - disparity + 320)
+    for name in ("border", "fine_border"):
+        replace(name, numpy_helper.to_array(weights[name])[..., ::-1].copy())
 
 
 def packed_onnx(source, output):
@@ -44,6 +67,7 @@ def packed_onnx(source, output):
     for i in reversed(range(len(graph.initializer))):
         if graph.initializer[i].name in unused:
             del graph.initializer[i]
+    align_right_onnx(graph)
     onnx.checker.check_model(model)
     onnx.save(model, str(output))
 
@@ -71,6 +95,25 @@ def packed_acuity(source, output):
         if layer["op"] != "slice" or params != {"begin": [0, 0, 0, eye], "size": [1, 240, 320, 1]}:
             raise ValueError(f"Unexpected ACUITY planar slice for {name}")
         params["begin"] = [0, 0, 320 * eye, 0]
+    names = {layer["name"]: key for key, layer in layers.items()}
+    right_pad = names["right_padded"]
+    padding = layers[right_pad]["parameters"]["padding_value"][2]
+    if padding != [0, 64]:
+        raise ValueError("Unexpected frozen ACUITY right-eye padding")
+    padding.reverse()
+    for layer in layers.values():
+        if layer["inputs"] == [f"@{right_pad}:out0"] and layer["op"] == "slice":
+            begin = layer["parameters"]["begin"]
+            begin[2] = padding[0] - begin[2]
+
+    # ACUITY stores constants in NHWC order in its pickled NumPy model data.
+    with (source / "graph.data").open("rb") as stream:
+        data = pickle.load(stream)
+    for name in ("border", "fine_border"):
+        variable = data.item()[names[name]]
+        variable["data"] = variable["data"][:, :, ::-1, :].copy()
+    with (output / "graph.data").open("wb") as stream:
+        pickle.dump(data, stream, protocol=4)
     (output / "graph.quantize.json").write_text(json.dumps(graph, indent=4) + "\n")
     meta = yaml.safe_load((source / "in.yml").read_text())
     database, = meta["input_meta"]["databases"]
@@ -80,7 +123,7 @@ def packed_acuity(source, output):
     port["shape"] = [1, 1, 240, 640]
     port["preprocess"].update(mean=[0.], scale=[1.])
     (output / "in.yml").write_text(yaml.safe_dump(meta))
-    for name in ("graph.data", "graph.quantize", "out.yml"):
+    for name in ("graph.quantize", "out.yml"):
         shutil.copyfile(source / name, output / name)
 
 
