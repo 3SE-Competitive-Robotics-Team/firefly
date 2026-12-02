@@ -27,6 +27,7 @@ dev = [
     "pytest>=9.2.0",
     "psutil>=7.2.2,<8",
     "rerun-sdk>=0.44.0,<0.45",
+    "vision-calibration==1.0.0rc2",
     "trimesh>=5.2.2",
     "scipy>=1.18.1",
 ]
