@@ -90,6 +90,7 @@ dev = [
     { name = "rerun-sdk" },
     { name = "scipy" },
     { name = "trimesh" },
+    { name = "vision-calibration" },
 ]
 docs = [
     { name = "zensical" },
@@ -110,6 +111,7 @@ dev = [
     { name = "rerun-sdk", specifier = ">=0.44.0,<0.45" },
     { name = "scipy", specifier = ">=1.18.1" },
     { name = "trimesh", specifier = ">=5.2.2" },
+    { name = "vision-calibration", specifier = "==1.0.0rc2" },
 ]
 docs = [{ name = "zensical", specifier = "==0.1.4" }]
 
@@ -982,6 +984,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
+]
+
+[[package]]
+name = "vision-calibration"
+version = "1.0.0rc2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b6/7d/b2feb4dba02956073ef6faa0a3b71bf0df8fe1a4930e313225db7222e37f/vision_calibration-1.0.0rc2.tar.gz", hash = "sha256:c85f99656dab3ce0218831a14020f9115e5c1cdc750c2e2c0a009c0b6e269f6a", size = 2022957, upload-time = "2026-12-01T17:03:51.632Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3e/90/48099577c877025ba7dff02a3d3ce897747974a3964e3aca42297783e96d/vision_calibration-1.0.0rc2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:f8bf7ca50f1b16ea06eb0f419611e4d702d6ce5126b78b9c2aca0ea87cda0fe6", size = 16779040, upload-time = "2026-12-01T17:03:44.159Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/99/22195ce795e43ca8dc457d4767085f03e3f6e957f786f7327592c7e78513/vision_calibration-1.0.0rc2-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ccca71c2c5ceaf7e4562e3ca7979d537fe4092535ba1c38d23c29ea52183ff63", size = 17228149, upload-time = "2026-12-01T17:03:46.498Z" },
+    { url = "https://files.pythonhosted.org/packages/87/b9/9f4ff73ec613e8e01cf0bd6c9e95be1600666afee443fe7995d507fca45e/vision_calibration-1.0.0rc2-cp310-abi3-win_amd64.whl", hash = "sha256:7c82cf61b08b4504bd7866e7d4182902ba693b6067de71ff8dea33b3e688d2c9", size = 16243963, upload-time = "2026-12-01T17:03:49.65Z" },
 ]
 
 [[package]]

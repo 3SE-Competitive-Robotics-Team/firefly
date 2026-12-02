@@ -42,6 +42,8 @@ enum Command {
     Processes { workspace: PathBuf },
     /// 用 Rerun 打开运行目录或 RRD 文件
     View { recording: PathBuf },
+    /// 用双目 RRD 标定相机并写入 configs/camera/stereo.json（9×6 内角点，25 mm 格长）
+    CalibrateCamera { rrd: PathBuf },
     /// 将 Python 启动器的进程输出写入工作区日志目录
     ArchiveSession { workspace: PathBuf },
     /// 解压部署包
@@ -73,6 +75,16 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::CalibrateCamera { rrd } => {
+            use std::os::unix::process::CommandExt;
+
+            let root = target::workspace_root();
+            let error = std::process::Command::new(root.join(".venv/bin/python"))
+                .arg(root.join("scripts/calibrate_camera.py"))
+                .arg(&rrd)
+                .exec();
+            Err(error).at_path("launch camera calibration", &rrd)
+        }
         Command::View { recording } => {
             session_logs::view(&recording).at_path("view recording", &recording)
         }
@@ -106,10 +118,11 @@ mod tests {
 
     #[test]
     fn archive_commands_require_one_path() {
-        for name in ["view", "archive-session"] {
+        for name in ["view", "archive-session", "calibrate-camera"] {
             let args = [name, "path with spaces"].map(OsStr::new);
             let path = match Arguments::parse_from(&args).unwrap().command {
                 Command::View { recording } if name == "view" => recording,
+                Command::CalibrateCamera { rrd } if name == "calibrate-camera" => rrd,
                 Command::ArchiveSession { workspace } if name == "archive-session" => workspace,
                 _ => panic!("unexpected command for {name}"),
             };
