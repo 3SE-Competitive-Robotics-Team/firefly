@@ -113,12 +113,20 @@ macro_rules! routes {
             /// # Errors
             /// IPC、连续性或 sink 写入错误。
             pub fn drain(&self, only: Option<Kind>, mut sink: impl FnMut(Message) -> io::Result<()>) -> io::Result<bool> {
+                self.drain_while(only, |message| { sink(message)?; Ok(true) })
+            }
+            /// Consume in route order. A sink retaining the current message can return false
+            /// to leave subsequent messages in their IPC queues.
+            /// # Errors
+            /// Returns receive, sequence validation, and sink errors.
+            pub fn drain_while(&self, only: Option<Kind>, mut sink: impl FnMut(Message) -> io::Result<bool>) -> io::Result<bool> {
                 let mut any = false;
                 $(if only.is_none_or(|kind| kind == Kind::$variant) {
                     while let Some(sample) = self.$field.receive().map_err(io::Error::other)? {
                         let mut message = Message::$variant((*sample).into());
                         self.sequences.borrow_mut().observe(&mut message, sample.header().publisher_id().value(), $publishers)?;
-                        sink(message)?; any = true;
+                        any = true;
+                        if !sink(message)? { return Ok(true); }
                     }
                 })+
                 Ok(any)

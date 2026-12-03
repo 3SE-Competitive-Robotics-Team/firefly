@@ -147,7 +147,13 @@ pub fn fields(name: &str) -> Result<&'static [&'static str]> {
             "telemetry_messages",
             "dropped_images",
         ],
-        "hil/board" => &["imu_gap_s"],
+        "hil/board" => &["imu_gap_s", "usb_read_s", "between_reads_s", "dispatch_s"],
+        "hil/control_timing" => &[
+            "sample_gap_s",
+            "host_dispatch_gap_s",
+            "sample_age_s",
+            "host_queue_wait_s",
+        ],
         "hil/camera/left" | "hil/camera/right" => {
             &["capture_s", "pixel_sum", "width_px", "height_px"]
         }

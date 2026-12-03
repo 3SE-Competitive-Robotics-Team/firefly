@@ -55,6 +55,10 @@ impl<W: Write> FrameWriter<W> {
         self.inner
     }
 
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
     /// 写入一条消息（必要时分片）。
     ///
     /// # Errors
@@ -164,6 +168,11 @@ pub struct FrameReader<R: Read> {
 }
 
 impl<R: Read> FrameReader<R> {
+    /// Access the underlying endpoint's I/O counters between complete frames.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     pub const fn new(inner: R) -> Self {
         Self {
             inner,

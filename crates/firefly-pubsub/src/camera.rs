@@ -317,26 +317,29 @@ pub struct FrameCadence {
 struct FrameSchedule {
     last: f64,
     next: f64,
-    rate: u32,
+    period: f64,
 }
 
 impl FrameCadence {
     pub fn admit(&mut self, timestamp: f64, rate: u32) -> bool {
-        if rate == 0 || !timestamp.is_finite() {
+        self.admit_period(timestamp, 1. / f64::from(rate))
+    }
+
+    pub fn admit_period(&mut self, timestamp: f64, period: f64) -> bool {
+        if !period.is_finite() || period <= 0. || !timestamp.is_finite() {
             return false;
         }
-        let period = 1. / f64::from(rate);
         let Some(schedule) = &mut self.schedule else {
             self.schedule = Some(FrameSchedule {
                 last: timestamp,
                 next: timestamp + period,
-                rate,
+                period,
             });
             return true;
         };
-        if schedule.rate != rate {
+        if schedule.period != period {
             schedule.next = schedule.last + period;
-            schedule.rate = rate;
+            schedule.period = period;
         }
         let quantum = 0.001 + 1e-9;
         if timestamp + quantum < schedule.next

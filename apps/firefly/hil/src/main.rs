@@ -25,9 +25,13 @@ fn main() -> ExitCode {
 
 fn run() -> firefly_error::Result<()> {
     let args = Arguments::parse();
+    firefly_observability::with_background_logging(None, || run_usb(&args))
+}
+
+fn run_usb(args: &Arguments) -> firefly_error::Result<()> {
     let config = firefly_config::startup(
         firefly_config::paths::config("hil.toml"),
-        firefly_observability::init,
+        || {},
         Config::validate,
     )?;
     if args.probe {

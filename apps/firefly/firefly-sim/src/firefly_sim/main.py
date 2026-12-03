@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from collections.abc import Callable, Sequence
 from enum import Enum, auto
 from functools import partial
@@ -207,6 +208,26 @@ def cli(argv: Sequence[str] | None = None, *, publish_plant_state: bool = True,
     return 0
 
 
+def _schedule_physics(period_s: float) -> None:
+    """Reserve half a physics period of CPU time per tick on the Mac HIL host."""
+    if sys.platform != "darwin":
+        return
+    mach = ctypes.CDLL(None)
+    timebase = (ctypes.c_uint32 * 2)()
+    if mach.mach_timebase_info(timebase) or not timebase[0]:
+        return
+    ticks = round(period_s * 1e9 * timebase[1] / timebase[0])
+    if not 2 <= ticks <= 0xFFFFFFFF:
+        return
+    # THREAD_TIME_CONSTRAINT_POLICY: period, computation, deadline, preemptible.
+    policy = (ctypes.c_uint32 * 4)(ticks, ticks // 2, ticks, 1)
+    mach.pthread_self.restype = ctypes.c_void_p
+    mach.pthread_mach_thread_np.argtypes = [ctypes.c_void_p]
+    port = mach.pthread_mach_thread_np(mach.pthread_self())
+    if error := mach.thread_policy_set(port, 2, policy, len(policy)):
+        log(f"physics thread time constraint returned {error}", LOG_LEVEL_WARN)
+
+
 def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory = DroneEnv,
          publish_plant_state: bool = True, seed: int | None = None,
          scene_loader: Callable[[], str] = load_scene_name) -> None:
@@ -259,9 +280,28 @@ def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory =
     next_imu = imu_period
     next_pose = 0.0
     next_airframe = 0.0
+    _schedule_physics(physics_period)
     t_start = time.perf_counter()
+    last_cycle = t_start
+    last_cpu = time.thread_time()
+    work_end = t_start
+    control_end = physics_end = imu_end = t_start
+    last_delay_report = t_start
     try:
         while True:
+            cycle_start = time.perf_counter()
+            cpu = time.thread_time()
+            if cycle_start - last_cycle >= CONTROL_STALE and cycle_start - last_delay_report >= 1:
+                log(f"physics loop interval {(cycle_start - last_cycle) * 1000:.1f} ms, "
+                    f"CPU {(cpu - last_cpu) * 1000:.1f} ms, "
+                    f"control {(control_end - last_cycle) * 1000:.1f}, "
+                    f"physics {(physics_end - control_end) * 1000:.1f}, "
+                    f"sensors {(imu_end - physics_end) * 1000:.1f}, "
+                    f"pose {(work_end - imu_end) * 1000:.1f} ms",
+                    LOG_LEVEL_WARN, env.time)
+                last_delay_report = cycle_start
+            last_cycle = cycle_start
+            last_cpu = cpu
             was_paused = control_rx_wall is NoControl.PAUSED
             while (sample := control_sub.receive()) is not None:
                 m = sample.payload().contents
@@ -269,6 +309,7 @@ def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory =
                 motor_thrusts[0], motor_thrusts[1], motor_thrusts[2], motor_thrusts[3] = m.thrust
                 control_rx_wall = time.monotonic()
 
+            control_end = time.perf_counter()
             if (
                 not isinstance(control_rx_wall, NoControl)
                 and time.monotonic() - control_rx_wall <= CONTROL_STALE
@@ -293,6 +334,7 @@ def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory =
                 log("物理失稳（NaN/Inf）@ t={:.2f}，重置到起点".format(env.time), LOG_LEVEL_ERROR, env.time)
                 env.reset(start_pos, np.array([0.0, 0.0, 0.0, 1.0]))
             t = env.time
+            physics_end = time.perf_counter()
 
             # 被控对象状态供评测；机体描述按 AIRFRAME_PERIOD 发布。
             if plant_pub is not None:
@@ -325,6 +367,7 @@ def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory =
                         t,
                     )
 
+            imu_end = time.perf_counter()
             # 仿真位姿供 render 摆放传感器及评测使用。
             if t + 1e-12 >= next_pose:
                 _publish_gt(gt_pub, cycle, env, t)
@@ -337,11 +380,14 @@ def main(argv: Sequence[str] | None = None, *, env_factory: EnvironmentFactory =
                         LOG_LEVEL_WARN,
                         t,
                     )
-            # 以仿真时刻为绝对截止时间，处理耗时计入物理周期预算。
-            wall = time.perf_counter() - t_start
+            # 长调度停顿后从当前墙钟继续，给外部飞控留出每个物理周期。
+            work_end = time.perf_counter()
+            wall = work_end - t_start
             target = t
             if wall < target:
                 time.sleep(target - wall)
+            elif wall - target >= physics_period:
+                t_start += wall - target
     except KeyboardInterrupt:
         if cycle is not None:
             ftrace.end_cycle(cycle)

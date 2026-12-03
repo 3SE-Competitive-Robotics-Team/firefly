@@ -134,20 +134,8 @@ pub fn write_descriptors(ep0: &mut impl Write, function: &Function) -> io::Resul
     ep0.flush()
 }
 
-/// 主机心跳文件：板端收到上行数据后刷新，看门狗据此判断主机是否还在。
-pub const HOST_SEEN: &str = "/opt/firefly/logs/hil/host_seen";
-
-/// 刷新主机心跳文件（只更新 mtime，内容为空）。
-pub fn touch_host_seen() {
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(HOST_SEEN)
-    {
-        let _ = file.set_len(0);
-    }
-}
+/// 看门狗在此接收板端 HIL 收帧进程的心跳数据报。
+pub const HEARTBEAT_SOCKET: &str = "/run/firefly-hil-heartbeat.sock";
 
 /// 返回已激活功能的第 `index` 个数据端点文件（按描述符顺序，跳过 `ep0`）。
 ///

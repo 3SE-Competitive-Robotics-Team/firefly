@@ -1,12 +1,114 @@
 use firefly_error::{Error, ErrorKind, Result};
-use std::time::Duration;
+use firefly_hil::protocol::{HEADER_LEN, Header, decode_header};
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
 use nusb::descriptors::TransferType;
-use nusb::io::{EndpointRead, EndpointWrite};
+use nusb::io::EndpointWrite;
 use nusb::transfer::{Bulk, In, Out};
 
 use crate::config::Config;
+
+const SLOW_TRANSFER: Duration = Duration::from_millis(20);
+// The square HIL trace peaked at 246 endpoint reads per 155 ms (the longest observed IMU gap).
+const OUT_TRANSFERS: usize = 256;
+
+pub(crate) trait FrameSink: Write {
+    fn drain(&mut self) -> io::Result<()>;
+}
+
+trait Submit: Write {
+    fn submit_frame(&mut self);
+}
+
+impl Submit for EndpointWrite<Bulk> {
+    fn submit_frame(&mut self) {
+        self.submit();
+    }
+}
+
+struct Transfer {
+    header: Header,
+    ended: Instant,
+    durations: [Duration; 3],
+    worst: Duration,
+}
+
+/// Each frame boundary submits the buffered bytes. Session drain checks all outstanding transfers.
+pub struct OutEndpoint<W = EndpointWrite<Bulk>> {
+    usb: W,
+    first: Option<(Instant, [u8; HEADER_LEN])>,
+    last_submission: Option<Instant>,
+    report_time: Instant,
+    peak: Option<Transfer>,
+}
+
+impl<W: Submit> Write for OutEndpoint<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.first.is_none()
+            && let Some(header) = buf.first_chunk()
+        {
+            self.first = Some((Instant::now(), *header));
+        }
+        self.usb.write(buf).inspect_err(|error| {
+            if let Some((start, raw)) = &self.first
+                && let Ok(h) = decode_header(raw)
+            {
+                log::error!(
+                    "HIL OUT write failed while sending session={} seq={} kind={} elapsed_us={}: {error}",
+                    h.session, h.seq, h.kind.name(), start.elapsed().as_micros()
+                );
+            }
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let enter = Instant::now();
+        self.usb.submit_frame();
+        let done = Instant::now();
+        if let Some((start, raw)) = self.first.take() {
+            let idle = self
+                .last_submission
+                .map_or(Duration::ZERO, |last| start - last);
+            let worst = idle.max(done - start);
+            if worst >= SLOW_TRANSFER
+                && self.peak.as_ref().is_none_or(|p| p.worst < worst)
+                && let Ok(header) = decode_header(&raw)
+            {
+                self.peak = Some(Transfer {
+                    header,
+                    ended: done,
+                    worst,
+                    durations: [idle, enter - start, done - enter],
+                });
+            }
+        }
+        self.last_submission = Some(done);
+        if done - self.report_time >= Duration::from_secs(1)
+            && let Some(peak) = self.peak.take()
+        {
+            let [idle, write, submit] = peak.durations.map(|d| d.as_micros());
+            let h = peak.header;
+            log::warn!(
+                "HIL OUT send session={} seq={} kind={} capture_s={:.3} idle_us={idle} buffer_write_us={write} submit_us={submit} ended_ago_us={}",
+                h.session,
+                h.seq,
+                h.kind.name(),
+                h.capture_time,
+                (done - peak.ended).as_micros()
+            );
+            self.report_time = done;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Submit> FrameSink for OutEndpoint<W> {
+    fn drain(&mut self) -> io::Result<()> {
+        self.usb.flush()
+    }
+}
 
 pub struct HostLink {
     /// 设备句柄；接口必须活到端点线程结束。
@@ -90,12 +192,7 @@ impl HostLink {
         self,
         write_buffer: usize,
         read_buffer: usize,
-    ) -> Result<(
-        EndpointWrite<Bulk>,
-        EndpointRead<Bulk>,
-        nusb::Device,
-        nusb::Interface,
-    )> {
+    ) -> Result<(OutEndpoint, impl Read + Send, nusb::Device, nusb::Interface)> {
         let writer = self
             .interface
             .endpoint::<Bulk, Out>(self.out_endpoint)
@@ -104,6 +201,7 @@ impl HostLink {
                     .with_context("endpoint", self.out_endpoint)
             })?
             .writer(write_buffer)
+            .with_num_transfers(OUT_TRANSFERS)
             .with_write_timeout(Duration::from_millis(100));
         let reader = self
             .interface
@@ -111,12 +209,65 @@ impl HostLink {
             .map_err(|error| {
                 Error::caused_by(ErrorKind::Unavailable, "open USB endpoint", error)
                     .with_context("endpoint", self.in_endpoint)
-            })?
-            .reader(read_buffer)
-            .with_num_transfers(2)
-            .with_read_timeout(Duration::from_millis(100));
+            })?;
+        let transfer_size = read_buffer
+            .max(1)
+            .checked_next_multiple_of(reader.max_packet_size())
+            .filter(|&size| u32::try_from(size).is_ok())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::OutOfRange, "USB IN transfer length exceeds u32")
+            })?;
+        let reader = input_stream(reader, transfer_size);
+        let writer = OutEndpoint {
+            usb: writer,
+            first: None,
+            last_submission: None,
+            report_time: Instant::now(),
+            peak: None,
+        };
         Ok((writer, reader, self.device, self.interface))
     }
+}
+
+#[cfg(target_os = "macos")]
+struct NativeInput {
+    endpoint: nusb::Endpoint<Bulk, In>,
+    transfer_size: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl Read for NativeInput {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let len = dst.len().min(self.transfer_size);
+        if len == 0 {
+            return Ok(0);
+        }
+        let timeout = std::num::NonZeroU32::new(100).expect("constant nonzero timeout");
+        match self.endpoint.read_bulk_sync(&mut dst[..len], timeout)? {
+            // An empty USB packet carries no frame bytes. Let the reader check for shutdown.
+            0 => Err(io::ErrorKind::Interrupted.into()),
+            n => Ok(n),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn input_stream(endpoint: nusb::Endpoint<Bulk, In>, transfer_size: usize) -> impl Read + Send {
+    io::BufReader::with_capacity(
+        transfer_size,
+        NativeInput {
+            endpoint,
+            transfer_size,
+        },
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn input_stream(endpoint: nusb::Endpoint<Bulk, In>, size: usize) -> impl Read + Send {
+    endpoint
+        .reader(size)
+        .with_num_transfers(2)
+        .with_read_timeout(Duration::from_millis(100))
 }
 
 fn bulk_endpoint(alt: &nusb::descriptors::InterfaceDescriptor<'_>, out: bool) -> Result<u8> {
@@ -210,5 +361,62 @@ pub fn probe(config: &Config) -> Result<()> {
                 config.usb.vendor, config.usb.product
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firefly_hil::frame::{FrameReader, FrameWriter};
+    use firefly_hil::protocol::Message;
+
+    #[derive(Default)]
+    struct DelayedCompletion {
+        buffered: Vec<u8>,
+        delivered: Vec<u8>,
+        submissions: usize,
+    }
+
+    impl Write for DelayedCompletion {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.buffered.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "completion withheld",
+            ))
+        }
+    }
+
+    impl Submit for DelayedCompletion {
+        fn submit_frame(&mut self) {
+            self.delivered.append(&mut self.buffered);
+            self.submissions += 1;
+        }
+    }
+
+    #[test]
+    fn next_frame_reaches_receiver_before_previous_completion() {
+        let sink = OutEndpoint {
+            usb: DelayedCompletion::default(),
+            first: None,
+            last_submission: None,
+            report_time: Instant::now(),
+            peak: None,
+        };
+        let mut writer = FrameWriter::new(sink);
+        writer.write_message(&Message::Ping(17)).unwrap();
+        writer.write_message(&Message::Ping(18)).unwrap();
+        let mut sink = writer.into_inner();
+        assert_eq!(sink.usb.submissions, 2);
+        let mut reader = FrameReader::new(sink.usb.delivered.as_slice());
+        for (seq, value) in [(0, 17), (1, 18)] {
+            let frame = reader.read_frame().unwrap();
+            assert_eq!(frame.header.seq, seq);
+            assert_eq!(frame.message, Message::Ping(value));
+        }
+        assert_eq!(sink.drain().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -1,7 +1,10 @@
+mod background;
 pub mod rate;
+pub use background::with_background_logging;
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use fastrace::prelude::*;
@@ -11,11 +14,15 @@ use firefly_pubsub::publish::Publisher;
 use logforth::filter::rustlog::RustLogFilterBuilder;
 
 pub fn init() {
+    init_with_stderr(logforth::append::Stderr::default(), None);
+}
+
+fn init_with_stderr(stderr: impl logforth::Append, fixed_tag: Option<&'static str>) {
     logforth::starter_log::builder()
         .dispatch(|d| {
             d.filter(RustLogFilterBuilder::from_default_env().build())
                 .diagnostic(logforth::diagnostic::FastraceDiagnostic::default())
-                .append(logforth::append::Stderr::default())
+                .append(stderr)
         })
         .dispatch(|d| {
             d.filter(RustLogFilterBuilder::from_default_env().build())
@@ -23,7 +30,7 @@ pub fn init() {
         })
         .dispatch(|d| {
             d.filter(RustLogFilterBuilder::from_default_env().build())
-                .append(IpcAppend)
+                .append(IpcAppend { fixed_tag })
         })
         .apply();
 
@@ -59,9 +66,7 @@ fn sim_time_bits() -> u64 {
 
 static TAG: Mutex<String> = Mutex::new(String::new());
 
-/// 日志聚合句柄（调用方持有：主循环作用域，与 `node` 同生命周期）。
-/// 发布端只活在创建线程（主循环线程）——调用方每 tick 把句柄传给
-/// [`pump_log_ipc`]，从构造上不可能跨线程触碰，无 `unsafe`。
+/// 日志聚合句柄由创建发布端的线程持有，随节点使用，由该线程调用 [`pump_log_ipc`]。
 /// `None` = 纯 stderr 模式（`init_ipc` 建端失败时）。
 pub struct LogIpc {
     publisher: Option<Publisher<LogMessage>>,
@@ -69,11 +74,11 @@ pub struct LogIpc {
     reported_loss: Cell<u64>,
 }
 
-static IPC_ARMED: Mutex<bool> = Mutex::new(false);
+static IPC_ARMED: AtomicBool = AtomicBool::new(false);
 
 struct QueuedLog {
     log_level: u8,
-    tag: String,
+    tag: Cow<'static, str>,
     text: String,
     sim_time_bits: u64,
     wall_secs: i64,
@@ -89,7 +94,7 @@ static DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
 static LOG_QUEUE: OnceLock<Queue> = OnceLock::new();
 
 struct Queue {
-    tx: Mutex<std::sync::mpsc::SyncSender<QueuedLog>>,
+    tx: std::sync::mpsc::SyncSender<QueuedLog>,
     rx: Mutex<std::sync::mpsc::Receiver<QueuedLog>>,
 }
 
@@ -97,18 +102,17 @@ fn log_queue() -> &'static Queue {
     LOG_QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_CAP);
         Queue {
-            tx: Mutex::new(tx),
+            tx,
             rx: Mutex::new(rx),
         }
     })
 }
 
-/// 挂载 IPC 聚合链路：记下进程标签，同线程建端并返回 [`LogIpc`] 句柄
-/// （调用方在主循环作用域持有，每 tick 传给 [`pump_log_ipc`]）。
+/// 记下进程标签，在调用线程建端并返回供 [`pump_log_ipc`] 使用的句柄。
 /// 建端失败时返回 `LogIpc { publisher: None }` = 纯 stderr 模式（记一条 warn）。
 ///
 /// # Panics
-/// 内部标签锁或武装锁中毒时。
+/// 内部标签锁中毒时。
 #[must_use]
 pub fn init_ipc(node: &IpcNode, tag: &str) -> LogIpc {
     tag.clone_into(&mut TAG.lock().expect("log tag mutex"));
@@ -120,7 +124,7 @@ pub fn init_ipc(node: &IpcNode, tag: &str) -> LogIpc {
         Some(LOG_MAX_PUBLISHERS),
     ) {
         Ok(publisher) => {
-            *IPC_ARMED.lock().expect("ipc armed mutex") = true;
+            IPC_ARMED.store(true, Ordering::Release);
             log::info!("日志聚合已挂载（tag={tag}，Firefly/Log → mimir）");
             LogIpc {
                 publisher: Some(publisher),
@@ -139,7 +143,7 @@ pub fn init_ipc(node: &IpcNode, tag: &str) -> LogIpc {
     }
 }
 
-/// 主循环驱动：排空日志队列并零拷贝发布（每 tick 调用一次，见模块文档）。
+/// 持有发布端的线程定期排空日志队列并零拷贝发布。
 ///
 /// # Panics
 /// 内部队列锁中毒时。
@@ -218,7 +222,9 @@ impl LogIpc {
 /// `try_send` 进有界队列；队列满时累计完整性故障，永不阻塞计算线程。
 /// `target` 丢弃：实体检索走进程 `tag`，不走模块 `target`。
 #[derive(Debug, Default)]
-pub struct IpcAppend;
+pub struct IpcAppend {
+    fixed_tag: Option<&'static str>,
+}
 
 impl logforth::append::Append for IpcAppend {
     fn append(
@@ -226,7 +232,7 @@ impl logforth::append::Append for IpcAppend {
         record: &logforth::record::Record,
         _diags: &[Box<dyn logforth::Diagnostic>],
     ) -> Result<(), logforth::Error> {
-        if !*IPC_ARMED.lock().expect("ipc armed mutex") {
+        if !IPC_ARMED.load(Ordering::Acquire) {
             return Ok(());
         }
         let (trace_id_hi, trace_id_lo) = match SpanContext::current_local_parent() {
@@ -244,7 +250,10 @@ impl logforth::append::Append for IpcAppend {
                 logforth::record::Level::Debug | logforth::record::Level::Debug2 => level::DEBUG,
                 _ => level::TRACE,
             },
-            tag: TAG.lock().expect("log tag mutex").clone(),
+            tag: self.fixed_tag.map_or_else(
+                || Cow::Owned(TAG.lock().expect("log tag mutex").clone()),
+                Cow::Borrowed,
+            ),
             text: format!("{}", record.payload()),
             sim_time_bits: sim_time_bits(),
             wall_secs: now.as_second(),
@@ -252,13 +261,7 @@ impl logforth::append::Append for IpcAppend {
             trace_id_hi,
             trace_id_lo,
         };
-        if log_queue()
-            .tx
-            .lock()
-            .expect("log queue tx mutex")
-            .try_send(queued)
-            .is_err()
-        {
+        if log_queue().tx.try_send(queued).is_err() {
             DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -270,7 +273,6 @@ impl logforth::append::Append for IpcAppend {
 }
 
 pub fn flush() {
-    // 日志队列由主循环排空；此处刷新 trace。stderr sink 无缓冲。
     fastrace::flush();
 }
 
@@ -310,12 +312,12 @@ mod tests {
             sequence: Cell::new(0),
             reported_loss: Cell::new(0),
         };
-        *IPC_ARMED.lock().unwrap() = true;
+        IPC_ARMED.store(true, Ordering::Release);
         let record = logforth::record::RecordBuilder::default()
             .payload(format_args!("bounded queue probe"))
             .build();
         for _ in 0..=QUEUE_CAP {
-            IpcAppend.append(&record, &[]).unwrap();
+            IpcAppend::default().append(&record, &[]).unwrap();
         }
         assert_eq!(DROPPED_RECORDS.load(Ordering::Relaxed), 1);
         pump_log_ipc(&log_ipc);

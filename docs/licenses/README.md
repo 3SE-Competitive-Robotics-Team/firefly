@@ -16,5 +16,6 @@ Source distributions include this directory and the repository README.
 | `firefly-map` | MIT OR Apache-2.0 for the map core, GPL-3.0-only for the optional `depth` module and its EGO reference | [EGO-Planner-v2](crates/firefly-map/LICENSE-EGO) |
 | `firefly-imu-propagation` | BSD-3-Clause | [OKVIS-derived propagation attribution](third-party-notices.md#okvis2-x) |
 | Other translated or derived components | Component-specific notices | [Additional license texts and attributions](third-party-notices.md) |
+| nusb | MIT OR Apache-2.0 | [MIT](../../vendor/nusb/LICENSE-MIT), [Apache-2.0](../../vendor/nusb/LICENSE-APACHE). Firefly uses the [upstream 0.2.9 source](https://github.com/kevinmehall/nusb/tree/5dfee4c1f82a1fdf019c3b5935ee4cd887908093) with a macOS synchronous bulk IN method in `src/device.rs` and `src/platform/macos_iokit/device.rs`. |
 
 The notice document includes full license texts and component attributions.

@@ -22,11 +22,11 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-struct Checksums {
+struct Scalars {
     publisher: Publisher<ScalarMessage>,
     sequence: Cell<u64>,
 }
-impl Checksums {
+impl Scalars {
     fn publish(&self, mut message: ScalarMessage) -> Result<()> {
         message.sequence = self.sequence.get();
         self.publisher
@@ -38,7 +38,7 @@ impl Checksums {
 }
 struct IngressPorts {
     sensors: SensorPublishers,
-    scalars: Checksums,
+    scalars: Scalars,
 }
 
 /// 同一入口处理所有下行数据；USB、字节流回归测试共用此实现。
@@ -54,7 +54,7 @@ impl SensorIngress {
         Ok(Self {
             ports: IngressPorts {
                 sensors: SensorPublishers::open(node, prefix)?,
-                scalars: Checksums {
+                scalars: Scalars {
                     publisher: Publisher::with_topic_buffer_publishers(
                         node,
                         &crate::topics::topic(prefix, firefly_pubsub::viz::SCALAR_TOPIC),
@@ -69,6 +69,16 @@ impl SensorIngress {
             assembly: None,
         })
     }
+    /// Publish board-local one-second maxima at the triggering IMU batch's capture time.
+    /// # Errors
+    /// The board scalar publisher cannot deliver the measurement.
+    pub fn publish_timing(&self, timestamp: f64, maxima: [std::time::Duration; 4]) -> Result<()> {
+        let mut row = ScalarMessage::base(timestamp, "hil/board");
+        row.scalars = maxima.map(|duration| duration.as_secs_f64());
+        row.scalar_count = 4;
+        self.ports.scalars.publish(row)
+    }
+
     /// 返回本次发布的 IMU 样本数；坏格式、错误方向或板端应推断的 depth 流终止本次会话。
     /// # Errors
     /// 协议、图像重组、depth 拒收或 IPC 发布失败。

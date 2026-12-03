@@ -39,7 +39,7 @@ SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终�
 
 ### USB 硬件在环（HIL）
 
-Mac 运行 MuJoCo、render、模拟飞控和 Mimir。Orange Pi 运行任务和在线算法。Mac 与 Orange Pi 之间的 USB 连接传输仿真测量、杆量和遥测。[部署分工](architecture.md#部署与验证边界)
+Mac 运行 MuJoCo、render、模拟飞控和 Mimir。Orange Pi 运行任务和在线算法。Mac 与 Orange Pi 之间的 USB 连接传输仿真测量、杆量和遥测。Mac 枚举到 USB 接口后，等待板端第一帧遥测，再开始下发仿真测量。首帧等待上限为 20 秒。[部署分工](architecture.md#部署与验证边界)
 
 ```bash
 cargo xtask deploy-hil
@@ -71,7 +71,7 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 
 | 板端状态 | 看门狗动作 |
 |---|---|
-| HIL 已配置 | 进入 HIL 或看门狗重新启动后有 60 秒宽限。观察到新的主机心跳后重新计时。连续 60 秒没有更新，结束本次仿真并恢复实机进程清单和 ADB。 |
+| HIL 已配置 | 板端持续收到主机数据时，每 500 ms 向 `/run/firefly-hil-heartbeat.sock` 非阻塞发送一个心跳。独立看门狗合并本轮收到的心跳，使用单调时钟计时。进入 HIL、重启看门狗或观察到新心跳后有 60 秒宽限。心跳停滞后结束仿真并恢复实机进程清单和 ADB。 |
 | 本次开机的显式切换中断 | 取得锁后观察 60 秒，仍有未完成标记就执行同一恢复流程。 |
 | 唯一配置仅链接 `ffs.adb`，`ep1` 和 `ep2` 就绪，`UDC` 明确为空，唯一控制器报告 `not attached` 或 `configured` | 将控制器名称写入 `UDC`，回读确认。A733 在解绑后可能保留上次的 `configured` 链路状态。飞行进程和 `adbd` 持续运行。 |
 | ADB 仍绑定、USB 挂起、配置混合、读取失败或端点未就绪 | 保持现状。ADB 可以长期空闲。 |

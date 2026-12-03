@@ -87,7 +87,7 @@ const fn default_subclass() -> u8 {
 }
 
 const fn default_read_buffer() -> usize {
-    64 * 1024
+    4 * 1024
 }
 
 const fn default_write_buffer() -> usize {

@@ -50,6 +50,12 @@ The board USB watchdog logs a confirmed ADB rebind or a HIL timeout to the journ
 `firefly-hil-gadget`. Idle polls are silent. The supervisor archives these events with the
 current boot's system stream under the existing segment and rotation limits. [Run archive](mimir.md)
 
+In USB HIL, the host bridge and the board camera and motor processes capture log timestamps,
+level and trace context at the call site. A background worker writes stderr and, on the board,
+drains the existing log IPC queue. The stderr queue holds 128 records per process. Overflow is
+reported with a cumulative count and fails a clean exit. On shutdown the worker drains its queues
+before the process returns. The supervisor archives the output under the existing rotation budget.
+
 ## IPC topic catalog
 
 Rust layouts and capacities live in [firefly-pubsub](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-pubsub/src/lib.rs).
@@ -132,7 +138,9 @@ of subsequent business events. Known loss makes the recording fail.
 | `landing/runtime` | Always-on lifecycle evidence: active (0/1), cumulative inferences, inference requested (0/1), NPU (0/1); at most 1 Hz plus transitions, four scalars per row. Dormant releases the model/session, down subscription and odometry worker; inference count stays constant. Timestamp follows the latest VIO attitude, including during cruise. |
 | `landing/vision` | Optional `landing.toml diagnostics=true`: detections/valid/reprojection pixels/processing milliseconds, four scalars per inference, at most the configured 30 Hz; disabled by default |
 | `render/capture/*` | Capture-to-publish stage timing at the original capture timestamp |
-| `hil/link`, `hil/board` | Host USB bridge: per-wall-second traffic counts and board freshness, stamped with the latest simulated IMU time; enabled during HIL, two rows per second |
+| `hil/link` | Host USB bridge traffic counts per wall second, stamped with the latest simulated IMU time; one row per second in HIL |
+| `hil/control_timing` | Host USB bridge, at most one four-scalar row per second with control traffic. Maxima in seconds for consecutive control sample timestamps, monotonic time between host dispatches, control sample age relative to the most recently drained host IMU, and time from host frame decode through the IPC queue to dispatch. A dispatch gap of at least 50 ms also logs the maximum interval between completed control reads. On macOS the real-time receive thread reads the shared control and telemetry endpoint directly with IOKit's synchronous bulk pipe API. The default transfer size is 4 KiB and the timeout is 100 ms. A USB completion callback delay is independent of this read. |
+| `hil/board` | HIL sensor receiver, one row per wall second of IMU activity on the existing scalar topic, stamped with the triggering IMU batch's first capture time. Four maxima in monotonic seconds: time between IMU batch publications, duration of one FunctionFS read, time from the previous read's return to the next call, and complete-frame dispatch time. Each field can peak on a different frame. A gap spanning two windows is counted when the next batch arrives. |
 | `hil/camera/{left,right,down}` | Board camera bridge: capture timestamp, pixel checksum and dimensions for transport verification, one row per admitted image at its original capture time |
 | `fc/debug/vertical_ned` | FC vertical velocity target/measurement, acceleration target and thrust target in NED, at the existing FC diagnostic cadence; retained for HIL and simulation control diagnosis |
 | `corr/*` | External localization gates, disagreement and correction |
@@ -221,12 +229,12 @@ The board uses the existing 256-message spatial and 32-message voxel IPC budgets
 10 spatial publisher slots and one voxel publisher. Stick commands are drained before each diagnostic message;
 a maximum-size voxel message occupies up to 196,732 payload bytes (13 USB fragments). The existing
 16 KiB fragment, 512 KiB message and bounded USB queue limits apply. The board buffers one
-fragment plus its header and flushes at each message boundary. The Mac posts two USB reads
-so the endpoint can receive while the host decodes the preceding transfer. Sequence validation covers
+fragment plus its header and flushes at each message boundary. The Mac's dedicated USB IN thread
+reads the bulk pipe synchronously and hands decoded frames to the IPC thread. Sequence validation covers
 each source publisher; the host assigns one continuous sequence per forwarded topic.
 Log trace IDs and producer loss counts survive transport. A source gap or known producer loss
 fails the run. HIL traffic summaries
-use simulation timestamps; heartbeat deadlines use local monotonic wall time. Retain the complete
+use simulation timestamps; heartbeat deadlines use local monotonic wall time. For a stall of at least 20 ms, the receiving camera and sending host each log a peak frame's session, sequence, capture time and local stage durations in microseconds, at most once per second per side. Host timings cover idle time before the write, time buffering bytes (including backpressure and full-buffer submission), and the final submission call. Host warnings include time since the measured frame was submitted. IPC-loop warnings give idle, uplink dispatch, sensor forwarding, and image/housekeeping times for a slow iteration, at most once per second. On macOS the bridge requests the same 1 ms scheduling period as the simulated FC for the IPC, USB OUT and USB IN threads and reports scheduling failures. The host submits each frame immediately and allows up to 256 outstanding USB transfers (4 MiB at the default transfer size). The writer checks completions when it reuses slots, after 100 ms idle and at session shutdown. The board reports read, time outside read and dispatch on the chosen frame. The IMU gap spans all intervening frames. Correlate by wire session and sequence. Both warning streams use the standard log filter. Retain the complete
 RRD through shutdown and verify transport, posterior coverage and hover limits independently.
 HIL v20 carries each stereo pair as one 153,600-byte image split into ten image chunks.
 The chunks add 650 bytes per pair, for 4.6275 MB/s at 30 Hz. The default four-slot image

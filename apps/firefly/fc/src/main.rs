@@ -174,6 +174,9 @@ fn run_app() -> firefly_error::Result<()> {
     let mut summary_stamp = -1.;
     let mut window_ticks = 0u32;
     let mut window = next;
+    #[cfg(target_os = "macos")]
+    let _priority = audio_thread_priority::promote_current_thread_to_real_time(1, 1000)
+        .inspect_err(|error| log::warn!("FC real-time scheduling unavailable: {error}"));
     while RUNNING.load(Ordering::Relaxed) {
         let now = Instant::now();
         let wall_dt = now.duration_since(last_tick);

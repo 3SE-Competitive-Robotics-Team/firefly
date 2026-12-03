@@ -9,11 +9,11 @@ serial = "firefly-0001"
 subclass = 1
 
 [link]
-# 单次 USB 传输量：图像按 16KiB 分片，避免一张图挡住 IMU/控制。
-read_buffer = 65536
+# 主机每次读取至多 4 KiB。下行图像按 16 KiB 分块，块间优先提交 IMU 和指令。
+read_buffer = 4096
 write_buffer = 16384
-# 逐样本下发，控制板端 IMU 队列的突发量。
-imu_batch = 1
+# 即到即发；主机调度积压时一次追平至多 8 个 IMU 样本。
+imu_batch = 8
 image_queue = 4
 # 双目的送帧间隔（秒）；下视由 down_rate_hz 独立限频。
 image_period_s = 0.03333333333333333

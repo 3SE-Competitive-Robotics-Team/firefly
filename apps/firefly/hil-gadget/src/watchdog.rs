@@ -31,6 +31,7 @@ pub struct Watchdog<'a> {
     pub controllers: &'a Path,
     pub state: &'a Path,
     pub pending: &'a Path,
+    pub heartbeat: std::os::unix::net::UnixDatagram,
 }
 
 enum Function {
@@ -41,10 +42,7 @@ enum Function {
 #[derive(PartialEq)]
 enum HilActivity {
     Switching(SystemTime),
-    Serving {
-        up: Option<SystemTime>,
-        host_seen: Option<SystemTime>,
-    },
+    Serving { up: Option<SystemTime> },
 }
 
 #[derive(Default)]
@@ -72,14 +70,28 @@ impl Watchdog<'_> {
         let Some(_lock) = transition::try_lock(self.state, "transition.lock")? else {
             return Ok(());
         };
+        let mut heard_host = false;
+        let mut pulse = [0; 2];
+        loop {
+            match self.heartbeat.recv(&mut pulse) {
+                Ok(n) => heard_host |= pulse[..n] == [1],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let activity = if let Some(since) = modified(self.pending)? {
             HilActivity::Switching(since)
         } else {
             match self.configured_function() {
-                Some(Function::Hil) => HilActivity::Serving {
-                    up: modified(&self.state.join("up"))?,
-                    host_seen: modified(&self.state.join("host_seen"))?,
-                },
+                Some(Function::Hil) => {
+                    if heard_host {
+                        timer.0 = None;
+                    }
+                    HilActivity::Serving {
+                        up: modified(&self.state.join("up"))?,
+                    }
+                }
                 Some(Function::Adb) => {
                     timer.0 = None;
                     return self.rebind_adb();
@@ -207,7 +219,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn fixture(name: &str, run: impl FnOnce(&Watchdog<'_>)) {
+    fn fixture(name: &str, run: impl FnOnce(&Watchdog<'_>, &std::os::unix::net::UnixDatagram)) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../logs")
             .join(format!("test_watchdog_{name}_{}", std::process::id()));
@@ -232,13 +244,19 @@ mod tests {
         fs::write(controllers.join("test-udc/state"), "not attached\n").unwrap();
         fs::write(gadget.join("UDC"), "\n").unwrap();
         link(&gadget, "ffs.adb");
-        run(&Watchdog {
-            gadget: &gadget,
-            controllers: &controllers,
-            adb_endpoints: &adb_endpoints,
-            state: &state,
-            pending: &pending,
-        });
+        let (heartbeat, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        heartbeat.set_nonblocking(true).unwrap();
+        run(
+            &Watchdog {
+                gadget: &gadget,
+                controllers: &controllers,
+                adb_endpoints: &adb_endpoints,
+                state: &state,
+                pending: &pending,
+                heartbeat,
+            },
+            &sender,
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -260,11 +278,12 @@ mod tests {
 
     #[test]
     fn only_unbound_ready_adb_is_repaired_under_the_transition_lock() {
-        fixture("rebind", |w| {
+        fixture("rebind", |w, sender| {
             let udc = w.gadget.join("UDC");
-            for stale in ["up", "restored", "host_seen"] {
+            for stale in ["up", "restored"] {
                 fs::write(w.state.join(stale), "previous boot").unwrap();
             }
+            sender.send(&[1]).unwrap();
             let lock = transition::lock(w.state).unwrap();
             tick(w);
             assert_eq!(fs::read(&udc).unwrap(), b"\n");
@@ -280,7 +299,7 @@ mod tests {
 
     #[test]
     fn incomplete_mixed_and_ambiguous_adb_are_left_alone() {
-        fixture("unknown", |w| {
+        fixture("unknown", |w, _| {
             let udc = w.gadget.join("UDC");
             let untouched = || {
                 tick(w);
@@ -331,7 +350,7 @@ mod tests {
 
     #[test]
     fn detached_controller_rebinds_ready_adb() {
-        fixture("detached", |w| {
+        fixture("detached", |w, _| {
             tick(w);
             assert_eq!(fs::read(w.gadget.join("UDC")).unwrap(), b"test-udc\n");
         });
@@ -339,7 +358,7 @@ mod tests {
 
     #[test]
     fn each_hil_session_and_each_heartbeat_get_a_full_timeout() {
-        fixture("hil", |w| {
+        fixture("hil", |w, sender| {
             fs::remove_file(w.gadget.join("configs/c.1/ffs.adb")).unwrap();
             link(w.gadget, "ffs.hil");
             let mut timer = HilTimer::default();
@@ -356,8 +375,10 @@ mod tests {
             };
             poll(0, false);
             poll(59, false);
-            fs::write(w.state.join("host_seen"), "").unwrap();
+            sender.send(&[1]).unwrap();
             poll(60, false);
+            sender.send(&[0]).unwrap();
+            sender.send(&[1, 1]).unwrap();
             poll(119, false);
             poll(120, true);
             fs::write(w.state.join("up"), "new session").unwrap();
@@ -373,7 +394,7 @@ mod tests {
 
     #[test]
     fn only_an_explicit_interrupted_transition_recovers_an_incomplete_gadget() {
-        fixture("pending", |w| {
+        fixture("pending", |w, _| {
             fs::remove_dir_all(w.gadget.join("configs")).unwrap();
             tick(w);
             fs::write(w.pending, "").unwrap();
@@ -393,7 +414,7 @@ mod tests {
 
     #[test]
     fn host_loss_recovers_verified_hil_without_any_new_telemetry() {
-        fixture("stop_lost_host", |w| {
+        fixture("stop_lost_host", |w, sender| {
             fs::remove_file(w.gadget.join("configs/c.1/ffs.adb")).unwrap();
             link(w.gadget, "ffs.hil");
             let root = w.state;
@@ -405,7 +426,7 @@ mod tests {
             )
             .unwrap();
             let launched_session = Session::begin(root, w.state).unwrap();
-            fs::write(w.state.join("host_seen"), "last heartbeat").unwrap();
+            sender.send(&[1]).unwrap();
             let start = Instant::now();
             let mut timer = HilTimer::default();
             w.poll(&mut timer, start, || panic!("missing host timeout"))
@@ -446,7 +467,7 @@ mod tests {
 
     #[test]
     fn recovery_timeout_keeps_a_mismatched_stack_untouched_and_releases_lock() {
-        fixture("unproven_stop", |w| {
+        fixture("unproven_stop", |w, _| {
             let root = w.state;
             let profile = root.join("configs/processes.toml");
             fs::create_dir_all(profile.parent().unwrap()).unwrap();

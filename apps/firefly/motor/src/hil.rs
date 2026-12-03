@@ -24,7 +24,10 @@ const STATS_PERIOD: Duration = Duration::from_secs(1);
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
 pub fn run() -> firefly_error::Result<()> {
-    firefly_observability::init();
+    firefly_observability::with_background_logging(Some("motor"), run_endpoint)
+}
+
+fn run_endpoint() -> firefly_error::Result<()> {
     let _guard: SignalGuard = SignalHandler::register_multiple_signals(
         &vec![FetchableSignal::Interrupt, FetchableSignal::Terminate],
         &|_signal| RUNNING.store(false, Ordering::Relaxed),
@@ -37,12 +40,11 @@ pub fn run() -> firefly_error::Result<()> {
         )
     })?;
     let node = create_node()?;
-    let log_ipc = firefly_observability::init_ipc(&node, "motor");
     let ports = Ports::open(&node, "Firefly")?;
-    forward(&ports, &log_ipc)
+    forward(&ports)
 }
 
-fn forward(ports: &Ports, log_ipc: &firefly_observability::LogIpc) -> firefly_error::Result<()> {
+fn forward(ports: &Ports) -> firefly_error::Result<()> {
     let path = endpoint_file_at(HIL_INSTANCE, UPLINK_ENDPOINT)?;
     let file = OpenOptions::new().write(true).open(&path)?;
     log::info!("HIL 执行器端点 {}", path.display());
@@ -62,7 +64,6 @@ fn forward(ports: &Ports, log_ipc: &firefly_observability::LogIpc) -> firefly_er
     let mut stats = Stats::default();
     let mut last_stats = Instant::now();
     while RUNNING.load(Ordering::Relaxed) {
-        firefly_observability::pump_log_ipc(log_ipc);
         let mut wrote = drain_control(&mut writer, ports, &mut stats)?;
         match replies.recv(&mut packet) {
             Ok(n) if n > 8 => {
@@ -204,6 +205,7 @@ mod tests {
         let mut expected = Vec::new();
         for sequence in 0..2 {
             let mut scalar = ScalarMessage::base(1., "hil/board");
+            scalar.scalar_count = 4;
             scalar.sequence = sequence;
             let message = Message::Scalar(scalar);
             write_telemetry(&mut writer, &control, &message, &mut stats).unwrap();

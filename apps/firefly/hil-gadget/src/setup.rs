@@ -1,6 +1,7 @@
 use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,7 +12,7 @@ use crate::watchdog::{
     BIND_TIMEOUT, HilTimer, RESTORE_SERVICE_TIMEOUT, Watchdog, bind, controller_name,
     restore_firefly,
 };
-use firefly_hil::gadget::{HIL, HOST_SEEN, write_descriptors};
+use firefly_hil::gadget::{HEARTBEAT_SOCKET, HIL, write_descriptors};
 use firefly_mission::hil_lifecycle::{BOARD_ROOT, BOARD_STATE, Session};
 
 const GADGET: &str = "/sys/kernel/config/usb_gadget/g1";
@@ -57,7 +58,6 @@ pub fn up() -> Result<()> {
 fn up_inner() -> Result<()> {
     remove_file(READY)?;
     remove_file(UP_MARKER)?;
-    remove_file(HOST_SEEN)?;
     stop_for_hil_transition()?;
     kill_serve();
     kill_adbd();
@@ -183,12 +183,17 @@ pub fn watchdog() -> Result<()> {
     let state = Path::new(STATE_DIR);
     let _instance = crate::transition::try_lock(state, "watchdog.lock")?
         .ok_or_else(|| Error::new(ErrorKind::Unavailable, "USB 看门狗已运行"))?;
+    remove_file(HEARTBEAT_SOCKET)?;
+    let heartbeat = UnixDatagram::bind(HEARTBEAT_SOCKET)?;
+    fs::set_permissions(HEARTBEAT_SOCKET, fs::Permissions::from_mode(0o600))?;
+    heartbeat.set_nonblocking(true)?;
     let watchdog = Watchdog {
         gadget: Path::new(GADGET),
         controllers: Path::new(CONTROLLERS),
         adb_endpoints: &Path::new(FFS_ROOT).join(ADB),
         state,
         pending: Path::new(PENDING),
+        heartbeat,
     };
     let mut timer = HilTimer::default();
     loop {
