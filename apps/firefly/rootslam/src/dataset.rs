@@ -7,7 +7,7 @@ use firefly_basalt::{
     utils::vio_config::VioConfig,
     vi_estimator::vio_estimator::VioEstimatorBase,
 };
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::Vector3;
 use std::{

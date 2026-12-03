@@ -1,9 +1,9 @@
 //! 飞控上报姿态：控制的唯一姿态来源，角速率另取 FI 帧。
 use firefly_pubsub::attitude::FcAttitudeMessage;
 use nalgebra::UnitQuaternion;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::IMU_STALE_LIMIT;
+const FC_ATTITUDE_STALE_LIMIT: Duration = Duration::from_millis(100);
 
 // The FC publishes every 10 ms. Allow scheduling jitter while detecting a missing FA frame.
 const FC_ATTITUDE_MAX_INTERVAL: f64 = 0.015;
@@ -82,9 +82,13 @@ impl FcAttitude {
         self.latest.filter(|sample| {
             !self.session_changed
                 && self.continuous_since.is_some()
-                && sample.received.elapsed() <= IMU_STALE_LIMIT
-                && (sample.timestamp - imu_time).abs() <= IMU_STALE_LIMIT.as_secs_f64()
+                && sample.received.elapsed() <= FC_ATTITUDE_STALE_LIMIT
+                && (sample.timestamp - imu_time).abs() <= FC_ATTITUDE_STALE_LIMIT.as_secs_f64()
         })
+    }
+
+    pub fn reception_age(self) -> Option<std::time::Duration> {
+        self.latest.map(|sample| sample.received.elapsed())
     }
 
     pub fn timestamp(self) -> Option<f64> {
@@ -118,12 +122,27 @@ mod tests {
     }
 
     #[test]
+    fn freshness_checks_both_reception_and_capture_age() {
+        let mut attitude = FcAttitude::default();
+        let now = Instant::now();
+        let received = now.checked_sub(Duration::from_millis(59)).unwrap();
+        attitude.observe(sample(1., 0), received);
+        assert!(attitude.fresh(1.006).is_some());
+        assert!(attitude.fresh(1.099).is_some());
+        assert!(attitude.fresh(1.101).is_none());
+        let mut stale = FcAttitude::default();
+        let received = now.checked_sub(Duration::from_millis(101)).unwrap();
+        stale.observe(sample(1., 0), received);
+        assert!(stale.fresh(1.006).is_none());
+    }
+
+    #[test]
     fn duplicates_and_invalid_pose_cannot_renew_freshness() {
         let mut attitude = FcAttitude::default();
         let now = Instant::now();
         attitude.observe(
             sample(1.00, 0),
-            now.checked_sub(IMU_STALE_LIMIT * 2).unwrap(),
+            now.checked_sub(FC_ATTITUDE_STALE_LIMIT * 2).unwrap(),
         );
         attitude.observe(sample(1.00, 0), now);
         assert!(attitude.fresh(1.00).is_none());
@@ -133,6 +152,6 @@ mod tests {
         assert!(attitude.fresh(1.01).is_none());
         attitude.observe(sample(1.02, 2), now);
         assert!(attitude.fresh(1.02).is_some());
-        assert!(attitude.fresh(1.10).is_none());
+        assert!(attitude.fresh(1.13).is_none());
     }
 }

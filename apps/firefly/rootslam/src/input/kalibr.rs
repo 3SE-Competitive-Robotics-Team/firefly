@@ -1,6 +1,6 @@
 //! UZH's official Kalibr sensor files. Application configuration remains TOML.
 use super::{SensorModel, error};
-use firefly_calibration::{
+use firefly_camera_models::{
     calibration::Calibration,
     camera::{generic_camera::GenericCamera, kannala_brandt_camera4::KannalaBrandtCamera4},
 };

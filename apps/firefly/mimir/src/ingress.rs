@@ -488,6 +488,28 @@ fn receive(options: &Options, sender: &Sender, stop: &AtomicBool) -> Result<()> 
 /// # Errors
 /// Reports IPC, data-contract, queue-budget, writer-thread and disk failures after cleanup.
 pub fn run(options: &Options, stop: &Arc<AtomicBool>, run: firefly_archive::Run) -> Result<()> {
+    run.prepare_rrd_space()?;
+    let (done, shutdown) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let maintenance_run = run.clone();
+        let maintenance = scope.spawn(move || -> std::io::Result<()> {
+            while shutdown.recv_timeout(Duration::from_secs(10))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                maintenance_run.prepare_rrd_space()?;
+            }
+            Ok(())
+        });
+        let result = record(options, stop, run);
+        drop(done);
+        maintenance
+            .join()
+            .map_err(|_| Error::new(ErrorKind::Internal, "archive maintenance panicked"))??;
+        result
+    })
+}
+
+fn record(options: &Options, stop: &Arc<AtomicBool>, run: firefly_archive::Run) -> Result<()> {
     let mut archive = Archive::in_run(options.clone(), run)?;
     archive.log("mimir", -1., wall_time_ns(), "recording started", "INFO")?;
     let (tx, rx) = mpsc::sync_channel(options.queue_messages);

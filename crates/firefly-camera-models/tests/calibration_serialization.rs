@@ -1,4 +1,4 @@
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use serde::Deserialize;
 
 #[derive(Deserialize)]

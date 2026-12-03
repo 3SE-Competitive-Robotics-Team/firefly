@@ -7,3 +7,13 @@ autostart = false
 name = "depth"
 command = ["bin/depth"]
 autostart = false
+
+[[process]]
+name = "planner"
+command = ["bin/planner", "--config", "configs/planner.toml"]
+autostart = true
+
+[[process]]
+name = "traj"
+command = ["bin/traj"]
+autostart = true

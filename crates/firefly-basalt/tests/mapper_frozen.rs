@@ -3,7 +3,7 @@ use firefly_basalt::{
     mapper::Mapper,
     utils::{common_types::KeypointsData, vio_config::VioConfig},
 };
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::observation::TimeCamId;
 use nalgebra::Vector2;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf};

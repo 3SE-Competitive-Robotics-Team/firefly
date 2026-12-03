@@ -310,7 +310,7 @@ mod tests {
                 pid: matches!(state, ProcessState::Running | ProcessState::Stopping)
                     .then_some(std::process::id()),
                 restarts: 2,
-                state: Some(state),
+                state,
             })
             .collect();
         let config = config_with(&["fixture-0", "fixture-1", "fixture-2", "fixture-3"]);

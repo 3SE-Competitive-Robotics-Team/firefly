@@ -1,5 +1,5 @@
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DVector, Matrix4, SMatrix, SVector, Vector2, Vector4};
 use serde_json::Value;
 fn vector<S: BasaltScalar, const N: usize>(v: &Value) -> SVector<S, N> {

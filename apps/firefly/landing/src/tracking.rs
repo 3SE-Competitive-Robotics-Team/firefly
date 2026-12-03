@@ -102,7 +102,10 @@ impl Tracker {
     }
 
     /// 每幅图发布一条完整有效/无效观测，采集时间保持原值。
-    pub fn process(&mut self, observation: Observation<'_>) -> LandingTargetMessage {
+    pub fn process(
+        &mut self,
+        observation: Observation<'_>,
+    ) -> (LandingTargetMessage, Option<HOutline>) {
         let Observation {
             session,
             team,
@@ -122,7 +125,7 @@ impl Tracker {
             ..Default::default()
         };
         if !stamp.is_finite() || self.stamp.is_some_and(|previous| stamp <= previous) {
-            return message;
+            return (message, None);
         }
         if self
             .acquisition
@@ -132,27 +135,27 @@ impl Tracker {
             self.acquisition = Acquisition::Searching;
         }
         self.stamp = Some(stamp);
-        let Some(body) = pose.filter(|_| session != 0) else {
-            log::debug!(target: "landing::gates", "stamp={stamp:.3} no capture-time odometry");
+        let candidate = pose
+            .filter(|_| session != 0)
+            .and_then(|body| self.select_candidate(observation, &body));
+        let Some(candidate) = candidate else {
+            // Pad feedback uses camera-frame geometry even when odom target acquisition is pending.
             let full = Detection {
                 bounds: [0., 0., DOWN_WIDTH as f32, DOWN_HEIGHT as f32],
                 confidence: 1.,
             };
-            if let Ok(outlines) =
-                outline_candidates(observation.image, DOWN_WIDTH, DOWN_HEIGHT, full)
-                && let Some(v) = outlines
-                    .iter()
-                    .filter_map(|o| self.settings.geometry.marker_pose(o))
-                    .min_by(|a, b| a.reprojection_px.total_cmp(&b.reprojection_px))
-            {
-                self.set_raw_pose(&mut message, &v);
-            }
+            let outline = outline_candidates(observation.image, DOWN_WIDTH, DOWN_HEIGHT, full)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| Some((o, self.settings.geometry.marker_pose(&o)?)))
+                .min_by(|a, b| a.1.reprojection_px.total_cmp(&b.1.reprojection_px))
+                .map(|(o, visual)| {
+                    self.set_raw_pose(&mut message, &visual);
+                    o
+                });
             self.acquisition.missed();
-            return message;
-        };
-        let Some(candidate) = self.select_candidate(observation, &body) else {
-            self.acquisition.missed();
-            return message;
+            return (message, outline);
         };
         let target = self
             .acquisition
@@ -172,7 +175,7 @@ impl Tracker {
         if let Some(visual) = self.settings.geometry.marker_pose(&candidate.outline) {
             self.set_raw_pose(&mut message, &visual);
         }
-        message
+        (message, Some(candidate.outline))
     }
 
     fn set_raw_pose(&self, message: &mut LandingTargetMessage, visual: &MarkerPose) {
@@ -220,10 +223,7 @@ impl Tracker {
             };
             for outline in candidates {
                 gates[0] += 1;
-                let Some(plane) = self
-                    .settings
-                    .geometry
-                    .horizontal_target(outline.rectangle, &camera)
+                let Some(plane) = self.settings.geometry.horizontal_outline(&outline, &camera)
                 else {
                     continue;
                 };
@@ -307,14 +307,16 @@ mod tests {
             contact_offset_m: 0.02,
         });
         let mut process = |session, stamp, detections: &[Detection]| {
-            tracker.process(Observation {
-                session,
-                team: 0,
-                timestamp: stamp,
-                image: &image,
-                detections,
-                pose,
-            })
+            tracker
+                .process(Observation {
+                    session,
+                    team: 0,
+                    timestamp: stamp,
+                    image: &image,
+                    detections,
+                    pose,
+                })
+                .0
         };
         for i in 0..3 {
             assert_eq!(
@@ -362,7 +364,7 @@ mod tests {
         .unwrap()
         .to_luma8();
         let mut tracker = Tracker::new(crate::config::Config::default().tracking());
-        let msg = tracker.process(Observation {
+        let (msg, outline) = tracker.process(Observation {
             timestamp: 1.,
             session: 0,
             team: 0,
@@ -370,7 +372,21 @@ mod tests {
             detections: &[],
             pose: None,
         });
+        assert!(outline.is_some());
         assert_eq!((msg.h_pose_valid, msg.valid), (1, 0));
+        let (with_odom, _) = tracker.process(Observation {
+            timestamp: 2.,
+            session: 7,
+            team: 0,
+            image: image.as_raw(),
+            detections: &[],
+            pose: Some(Isometry3::identity()),
+        });
+        assert_eq!((with_odom.h_pose_valid, with_odom.valid), (1, 0));
+        assert_eq!(
+            with_odom.body_from_h_translation,
+            msg.body_from_h_translation
+        );
         assert!(msg.body_from_h_translation[2] < 0.);
         assert!((msg.body_from_h_xyzw.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-8);
     }

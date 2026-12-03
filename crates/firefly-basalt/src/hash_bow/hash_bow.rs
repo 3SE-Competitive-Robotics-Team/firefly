@@ -1,5 +1,5 @@
 use crate::utils::common_types::{FEATURE_HASH_MAX_SIZE, FeatureHash, FrameId, HashBowVector};
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::observation::TimeCamId;
 use std::{collections::HashMap, sync::RwLock};
 
 /// Inverted-index histogram retrieval with Basalt's fixed random bit permutation.

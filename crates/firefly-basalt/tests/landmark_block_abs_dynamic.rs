@@ -6,10 +6,10 @@ use firefly_basalt::{
     utils::imu_types::AbsOrderMap,
     vi_estimator::landmark_database::Keypoint,
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Matrix4, SMatrix, Vector2, Vector4};
 use serde_json::Value;
 use std::collections::HashMap;

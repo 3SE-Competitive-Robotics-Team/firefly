@@ -1,6 +1,6 @@
 //! Tangent vectors place translation before rotation, as in the reference.
 
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{
     Isometry3, Matrix3, Quaternion, SMatrix, SVector, Translation3, UnitQuaternion, Vector3,
 };

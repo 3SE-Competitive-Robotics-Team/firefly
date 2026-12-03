@@ -21,7 +21,7 @@ def pose(x):
 class ExportTests(unittest.TestCase):
     def setUp(self):
         self.problem = {
-            "format": "rootslam-global-ba-numerical-problem", "version": 1, "revision": 7,
+            "format": "rootslam-global-ba-numerical-problem", "revision": 7,
             "keyframes": [{"map_key": 10, "pose": pose(0)}, {"map_key": 20, "pose": pose(1)}],
             "landmarks": [{"map_key": 3, "position": [2, 3, 4]}],
             "edges": [{"from": 10, "to": 20, "kind": "loop"}],

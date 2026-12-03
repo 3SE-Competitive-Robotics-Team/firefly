@@ -1,5 +1,5 @@
 use super::dataset_io::{AccelData, GyroData, ImageData};
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion};
 use std::{fs, path::Path, str::FromStr, sync::Arc};

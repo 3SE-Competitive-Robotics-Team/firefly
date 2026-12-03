@@ -90,23 +90,11 @@ impl SensorPublishers {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct PendingFrames {
-    pub frames: HashMap<u64, Vec<CapturedFrame>>,
-    pub next_seq: u64,
+    frames: HashMap<u64, Vec<CapturedFrame>>,
     /// 已完成或失败的最新序号；迟到片段必须丢弃并归还缓冲。
     retired_seq: u64,
-}
-
-impl Default for PendingFrames {
-    fn default() -> Self {
-        // 序号从 1 起：`HubInner::taken_seq` 初值 0 不能被误判为「本拍已被取走」。
-        Self {
-            frames: HashMap::new(),
-            next_seq: 1,
-            retired_seq: 0,
-        }
-    }
 }
 
 #[derive(Resource, Default)]
@@ -116,6 +104,7 @@ pub struct CaptureStats {
 
 #[derive(Resource, Default)]
 pub struct SensorCapture {
+    last_seq: u64,
     /// 下一个允许触发的 sim 时刻（秒）。
     next_stamp: f64,
     /// 当前出图窗口对应的请求序号（渲染世界取走它即收起相机）。
@@ -129,9 +118,12 @@ struct CameraExposure {
     down: bool,
 }
 
+#[derive(Clone, Resource)]
+pub struct CaptureJobs(Arc<Latest<CaptureJob>>);
+
 #[derive(Resource)]
 pub struct CapturePipeline {
-    jobs: Arc<Latest<CaptureJob>>,
+    pub jobs: CaptureJobs,
     published: Arc<AtomicU32>,
     worker: Option<JoinHandle<()>>,
 }
@@ -164,7 +156,7 @@ impl CapturePipeline {
                 firefly_error::Error::from(error).with_operation("spawn sensor processor")
             })?;
         let pipeline = Self {
-            jobs,
+            jobs: CaptureJobs(jobs),
             published,
             worker: Some(worker),
         };
@@ -181,7 +173,7 @@ impl CapturePipeline {
 
 impl Drop for CapturePipeline {
     fn drop(&mut self) {
-        self.jobs.close();
+        self.jobs.0.close();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -198,7 +190,6 @@ pub fn poll_pose(
     hub: Res<CaptureHub>,
     targets: Option<Res<crate::rig::SensorTargets>>,
     mut capture: ResMut<SensorCapture>,
-    mut pending: ResMut<PendingFrames>,
     mut eyes: Query<(&CameraMount, &mut Transform)>,
     mut cameras: Query<(&Eye, &mut Camera)>,
 ) {
@@ -255,8 +246,8 @@ pub fn poll_pose(
         && pose.stamp >= capture.next_stamp
         && let Some(targets) = targets
     {
-        let seq = pending.next_seq;
-        pending.next_seq += 1;
+        capture.last_seq += 1;
+        let seq = capture.last_seq;
         let down = capture
             .down_cadence
             .admit(pose.stamp, config.capture.down_hz);
@@ -291,10 +282,10 @@ pub fn poll_pose(
 pub fn drain_captures(
     hub: Res<CaptureHub>,
     mut pending: ResMut<PendingFrames>,
-    pipeline: Res<CapturePipeline>,
+    jobs: Res<CaptureJobs>,
 ) {
     if let Some(job) = pending.assemble(hub.drain()) {
-        pipeline.jobs.replace(job);
+        jobs.0.replace(job);
     }
 }
 

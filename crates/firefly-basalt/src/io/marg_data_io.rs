@@ -6,7 +6,7 @@ use crate::{
         imu_types::{AbsOrderMap, MargData},
     },
 };
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{DMatrix, DVector};
 use std::{

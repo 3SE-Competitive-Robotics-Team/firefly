@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+/// A waypoint leg may descend this far below its lower endpoint while avoiding obstacles.
+pub const CRUISE_HEIGHT_MARGIN_M: f64 = 0.4;
+
 /// Mission milestones in operator replies, durable receipts and recorded events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

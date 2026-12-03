@@ -95,7 +95,7 @@ cargo test --locked -p firefly-map --features depth cpp_local_mapping_matches_ea
 
 碰撞膨胀计数和共享块属于派生缓存，由原始占据和净距规则重建。首版只持久化场地先验。在线层随定位会话生灭，事故复查使用同一场地资产与归档观测回放。
 
-当前比赛资产有 201 × 121 × 48 个 15 cm 体素，共 1,167,408 格，内存中的静态占据位图约 143 KiB。全场底图可以直接常驻。以相同原点和轴向按 10 cm 细分覆盖同一范围，则需 3,957,408 格。若每格在线证据按 12 字节估算，仅证据数组约 45.3 MiB，尚需另计膨胀、索引和快照。这个估算给全场在线层与局部窗口提供了可比较的起点，实际峰值由板端测量。[比赛地图文件头](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/78b85df/apps/firefly/planner/maps/rmuc2027-1.0.0.ffmap#L1-L4)
+当前比赛资产有 201 × 121 × 48 个 15 cm 体素，共 1,167,408 格，内存中的静态占据位图约 143 KiB。全场底图可以直接常驻。以相同原点和轴向按 10 cm 细分覆盖同一范围，则需 3,957,408 格。若每格在线证据按 12 字节估算，仅证据数组约 45.3 MiB，尚需另计膨胀、索引和快照。这个估算给全场在线层与局部窗口提供了可比较的起点，实际峰值由板端测量。[比赛地图文件头](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/78b85df/apps/firefly/planner/maps/rmuc2027.ffmap#L1-L4)
 
 ### 坐标与后续在线场地注册
 

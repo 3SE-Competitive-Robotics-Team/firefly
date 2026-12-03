@@ -5,7 +5,7 @@ use crate::{
     map::{MapKeyframe, MapLandmark, MapObservation, MapSnapshot, ObservationKey},
     pose_graph::{EdgeKind, PoseGraphEdge},
 };
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{Isometry3, Quaternion, SMatrix, Translation3, UnitQuaternion, Vector2, Vector3};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,6 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT_VERSION: u32 = 1;
 const FORMAT_NAME: &str = "rootslam-global-ba-numerical-problem";
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidArgument, message.into()).with_operation("rootslam.global_problem")
@@ -33,16 +32,25 @@ fn has_null(value: &serde_json::Value) -> bool {
     }
 }
 
-// Version 1 archives without a selector denote RootBA's Schur-Jacobi method.
-// Application configurations use OptimizationOptions' current defaults.
-fn archive_options<'de, D: serde::Deserializer<'de>>(
+/// A numerical replay needs every setting that was used to produce the archive.
+fn recorded_options<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<OptimizationOptions, D::Error> {
-    let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-    fields
-        .entry("preconditioner")
-        .or_insert_with(|| serde_json::Value::String("schur_jacobi".into()));
-    serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+    use serde::de::Error;
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    let options: OptimizationOptions =
+        serde_json::from_value(serde_json::Value::Object(fields.clone()))
+            .map_err(D::Error::custom)?;
+    let serialized = serde_json::to_value(&options).map_err(D::Error::custom)?;
+    if let Some(missing) = serialized
+        .as_object()
+        .and_then(|object| object.keys().find(|key| !fields.contains_key(*key)))
+    {
+        return Err(D::Error::custom(format!(
+            "missing recorded option {missing}"
+        )));
+    }
+    Ok(options)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,10 +123,9 @@ pub struct Edge {
 #[serde(deny_unknown_fields)]
 pub struct GlobalProblem {
     pub format: String,
-    pub version: u32,
     pub revision: u64,
     pub calibration: Calibration<f64>,
-    #[serde(deserialize_with = "archive_options")]
+    #[serde(deserialize_with = "recorded_options")]
     pub options: OptimizationOptions,
     pub keyframes: Vec<Keyframe>,
     pub landmarks: Vec<Landmark>,
@@ -136,7 +143,6 @@ impl GlobalProblem {
     ) -> Result<Self> {
         let result = Self {
             format: FORMAT_NAME.into(),
-            version: FORMAT_VERSION,
             revision: snapshot.revision,
             calibration: calibration.clone(),
             options: options.clone(),
@@ -193,8 +199,8 @@ impl GlobalProblem {
         Ok(result)
     }
     fn validate(&self) -> Result<()> {
-        if self.format != FORMAT_NAME || self.version != FORMAT_VERSION {
-            return Err(invalid("Unsupported global problem format/version"));
+        if self.format != FORMAT_NAME {
+            return Err(invalid("Unsupported global problem format"));
         }
         let pose_finite = |p: &Pose| {
             p.translation
@@ -233,7 +239,7 @@ impl GlobalProblem {
         write_new(path, self)
     }
     /// # Errors
-    /// Reports corrupt archives, unknown versions or nonfinite values.
+    /// Reports corrupt archives, invalid format identifiers or nonfinite values.
     pub fn load(path: &Path) -> Result<Self> {
         let archive: Self =
             serde_json::from_reader(BufReader::new(File::open(path).map_err(io_error)?))
@@ -244,7 +250,7 @@ impl GlobalProblem {
     /// Restores a snapshot for global optimization. Feature and image fields are
     /// empty; persistent mapping and loop detection use live map snapshots.
     /// # Errors
-    /// Rejects unsupported versions, invalid numeric inputs and duplicate keys.
+    /// Rejects unknown formats, invalid numeric inputs and duplicate keys.
     pub fn restore(&self) -> Result<(MapSnapshot, Calibration<f64>, OptimizationOptions)> {
         self.validate()?;
         let mut snapshot = MapSnapshot {
@@ -344,7 +350,7 @@ impl GlobalProblem {
 #[serde(deny_unknown_fields)]
 pub struct ReplayResult {
     pub revision: u64,
-    #[serde(deserialize_with = "archive_options")]
+    #[serde(deserialize_with = "recorded_options")]
     pub options: OptimizationOptions,
     pub poses: Vec<(i64, Pose)>,
     pub points: Vec<(u64, [f64; 3])>,

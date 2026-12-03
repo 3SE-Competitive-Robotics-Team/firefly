@@ -5,7 +5,7 @@ resolver = "3"
 
 # RootSLAM 的逐帧数值循环依赖跨函数内联。单代码生成单元让 LLVM 在整 crate
 # 范围内内联；其他应用保持默认并行代码生成，避免拖慢各自的 release 构建。
-[profile.release.package.firefly-calibration]
+[profile.release.package.firefly-camera-models]
 codegen-units = 1
 [profile.release.package.firefly-basalt]
 codegen-units = 1
@@ -26,7 +26,7 @@ re_log_encoding = { version = "=0.43.2", features = ["encoder", "decoder"] }
 re_log_msg = "=0.43.2"
 re_log_types = "=0.43.2"
 re_sdk_types = { version = "=0.43.2", default-features = false }
-firefly-calibration = { path = "crates/firefly-calibration" }
+firefly-camera-models = { path = "crates/firefly-camera-models" }
 firefly-basalt = { path = "crates/firefly-basalt" }
 firefly-rootslam-mapping = { path = "crates/firefly-rootslam-mapping" }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

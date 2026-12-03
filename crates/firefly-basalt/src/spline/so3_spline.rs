@@ -2,8 +2,8 @@ use crate::utils::sophus_utils::{
     hat, left_jacobian_inv_so3, left_jacobian_so3, right_jacobian_inv_so3, right_jacobian_so3,
     so3_cast, so3_exp, so3_inverse, so3_log, so3_matrix, so3_product,
 };
-use firefly_calibration::scalar::BasaltScalar;
-use firefly_calibration::spline::spline_common::{compute_blending_matrix, polynomial};
+use firefly_camera_models::scalar::BasaltScalar;
+use firefly_camera_models::spline::spline_common::{compute_blending_matrix, polynomial};
 use nalgebra::{Matrix3, SVector, UnitQuaternion, Vector3};
 use std::collections::VecDeque;
 

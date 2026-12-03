@@ -219,7 +219,7 @@ mod tests {
             &options,
             &source,
             &crate::input::SensorModel {
-                calibration: firefly_calibration::calibration::Calibration::default(),
+                calibration: firefly_camera_models::calibration::Calibration::default(),
                 gravity: nalgebra::Vector3::new(0., 0., -9.81),
             },
             &crate::config::Options::default(),

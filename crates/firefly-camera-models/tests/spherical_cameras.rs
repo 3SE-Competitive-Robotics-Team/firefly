@@ -1,9 +1,9 @@
-use firefly_calibration::camera::bal_camera::BalCamera;
-use firefly_calibration::camera::double_sphere_camera::DoubleSphereCamera;
-use firefly_calibration::camera::fov_camera::FovCamera;
-use firefly_calibration::camera::kannala_brandt_camera4::KannalaBrandtCamera4;
-use firefly_calibration::camera::unified_camera::UnifiedCamera;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::bal_camera::BalCamera;
+use firefly_camera_models::camera::double_sphere_camera::DoubleSphereCamera;
+use firefly_camera_models::camera::fov_camera::FovCamera;
+use firefly_camera_models::camera::kannala_brandt_camera4::KannalaBrandtCamera4;
+use firefly_camera_models::camera::unified_camera::UnifiedCamera;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{SMatrix, SVector, Vector2, Vector4};
 use serde_json::Value;
 

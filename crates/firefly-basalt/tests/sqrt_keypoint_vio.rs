@@ -4,7 +4,7 @@ use firefly_basalt::{
         sqrt_keypoint_vio::SqrtKeypointVioEstimator, vio_estimator::VioEstimatorEngine,
     },
 };
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use nalgebra::{Isometry3, Vector3};
 
 #[test]
@@ -176,7 +176,7 @@ fn accelerating_stereo_preserves_pose_and_bias_through_marginalization() {
         optical_flow::{AffineCompact2, OpticalFlowResult},
         vi_estimator::vio_estimator::{VioStatus, VioWorkerOutputs},
     };
-    use firefly_calibration::camera::generic_camera::GenericCamera;
+    use firefly_camera_models::camera::generic_camera::GenericCamera;
     use nalgebra::{Matrix2, Translation3, UnitQuaternion, Vector2, Vector4};
     use std::sync::Arc;
 

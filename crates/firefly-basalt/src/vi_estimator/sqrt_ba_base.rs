@@ -1,5 +1,5 @@
 use crate::utils::imu_types::{MargLinData, PoseStateWithLin, PoseVelBiasStateWithLin};
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 use std::collections::BTreeMap;
 

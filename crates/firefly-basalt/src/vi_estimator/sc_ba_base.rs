@@ -14,8 +14,8 @@ use crate::{
         ldlt::Ldlt,
     },
 };
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Matrix3, Matrix4, SMatrix, SVector, Vector2, Vector3};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};

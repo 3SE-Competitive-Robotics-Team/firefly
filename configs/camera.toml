@@ -1,15 +1,5 @@
-# firefly-camera 配置；缺键回落代码默认值（apps/firefly/camera/src/capture.rs）。
-# 设备节点随内核与接线变化，上板先核对：v4l2-ctl --list-devices。
-# 双目与下视均通过 V4L2 节点采集；OV2640 的 DVP 接口需要适配的采集桥。
-
-[left]
-device = "/dev/video0"
-
-[right]
-device = "/dev/video1"
-
-# OV2640 CIF 352×288，内核/桥接驱动须提供 YUYV 与单调采集时间戳。
-[down]
-device = "/dev/video3"
+# USB 3 双目整帧为 640×240，每行两个 320 像素视图。rate_hz 是灰度发布频率。
+[stereo]
+device = "/dev/v4l/by-id/usb-Generic_USB_Camera_20000001-video-index0"
 format = "yuyv"
-rate_hz = 15
+rate_hz = 30

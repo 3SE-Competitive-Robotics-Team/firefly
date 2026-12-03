@@ -9,7 +9,7 @@ pub type FeatureId = i32;
 pub type FrameId = i64;
 pub type CamId = usize;
 
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::observation::TimeCamId;
 
 /// Numeric hash of an image pair, matching upstream's four sequential combines.
 #[must_use]

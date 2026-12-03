@@ -82,7 +82,7 @@ fn registered_scene(lifetime: Option<f64>) -> (firefly_map::GridMap, DepthFusion
     }
     .build(0.4)
     .unwrap();
-    let field: firefly_map::MapFile = "FORMAT firefly-map 1\nRESOLUTION 0.1\nORIGIN 0 0 0\nDIMS 50 2 20\nOCCUPANCY\n4.05 0.05 1.05\n".parse().unwrap();
+    let field: firefly_map::MapFile = "FORMAT firefly-map\nRESOLUTION 0.1\nORIGIN 0 0 0\nDIMS 50 2 20\nOCCUPANCY\n4.05 0.05 1.05\n".parse().unwrap();
     field
         .install_fixed(&mut map, &Isometry3::identity())
         .unwrap();

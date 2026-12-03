@@ -353,7 +353,7 @@ impl VioEstimatorFactory {
     /// Reserved for construction failures reported by the estimator.
     pub fn create(
         config: &crate::utils::vio_config::VioConfig,
-        calibration: &firefly_calibration::calibration::Calibration<f64>,
+        calibration: &firefly_camera_models::calibration::Calibration<f64>,
         gravity: &Vector3<f64>,
         use_imu: bool,
         use_double: bool,

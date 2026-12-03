@@ -36,7 +36,7 @@ impl FcAttitudeMessage {
 /// `timestamp` 是预测的 IMU 时刻，`posterior_time` 是其 VIO 后验起点。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, ZeroCopySend)]
-#[type_name("FireflyVioAttitudeV2")]
+#[type_name("FireflyVioAttitude")]
 pub struct AttitudeMessage {
     pub timestamp: f64,
     pub posterior_time: f64,

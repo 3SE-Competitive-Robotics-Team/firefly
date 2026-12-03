@@ -1,6 +1,6 @@
-"""RMUC 物理场景：按赛季与场地版本加载聚合碰撞体、无人机、IMU 与旋翼执行器。
+"""RMUC 物理场景：按赛季加载聚合碰撞体、无人机、IMU 与旋翼执行器。
 
-视觉由 Bevy 从同坐标系的 field.glb 渲染；场景必须是注册表里的版本，碰撞资产显式存在。
+视觉由 Bevy 从同坐标系的 field.glb 渲染；场景须已注册，碰撞资产显式存在。
 """
 
 import json
@@ -13,7 +13,7 @@ from firefly_workspace.game import load_team
 ROOT = workspace_root(Path(__file__))
 
 #: 默认场景；必须与 `configs/scene.toml` 的缺省一致。
-DEFAULT_SCENE = "rmuc2027@1.0.0"
+DEFAULT_SCENE = "rmuc2027"
 
 #: 机体（微型机）：质量 219g，外观对齐 `models/drone/drone.glb`（0.16×0.118×0.043 m
 #: 包围盒）。旋翼 site 与 `firefly-flight` 默认 X 布局同构（半轴距 45mm、对角 127mm）——
@@ -65,7 +65,7 @@ class Scene:
 
     @property
     def dir(self) -> Path:
-        """`models/<赛季>/v<版本>/`。"""
+        """`models/<赛季>/`。"""
         return ROOT / self.id.dir
 
     @property
@@ -77,7 +77,7 @@ class Scene:
         return self.dir / self.id.collision
 
 
-#: 已接入的场地版本。新增版本：目录 `models/<赛季>/v<版本>/` 加一行。
+#: 已注册场景的资产目录为 `models/<赛季>/`。
 # CAD part 10, H 中心及支撑面高度。独立评分器嵌入同一份场地数据。
 SCENES = {
     name: Scene(name, {team: tuple(point) for team, point in pads.items()})
@@ -86,7 +86,7 @@ SCENES = {
 
 
 def resolve(name: str | None = None) -> Scene:
-    """按名称取场景；缺省用默认场景，未注册的版本报错。"""
+    """按名称取场景；缺省用默认场景，未注册的场景报错。"""
     resolved = name or DEFAULT_SCENE
     try:
         return SCENES[resolved]
@@ -233,7 +233,7 @@ def build_scene(*, name: str | None = None, asset_dir: Path | None = None, team:
     directory = asset_dir or scene.dir
     selected_team = team or load_team()
     collision_assets, collision = _collision_xml(directory, scene.id.collision, scene)
-    return rf"""<mujoco model="firefly-{scene.id.season}">
+    return rf"""<mujoco model="firefly-{scene.id.name}">
   <option timestep="0.001" gravity="0 0 -9.81"/>
   <asset>{collision_assets}</asset>
 

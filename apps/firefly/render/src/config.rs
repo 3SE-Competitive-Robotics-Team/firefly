@@ -99,7 +99,7 @@ impl Default for EnvConfig {
 #[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureConfig {
-    /// 采集频率（Hz）；上限受 Bevy 120Hz 调度约束。
+    /// 采集频率（Hz）；支持至多 120 Hz。
     #[serde(default = "default_capture_hz")]
     pub hz: f64,
     /// 连续下视采集频率，仅允许 15/30 FPS，实际频率受输入位姿与总采集节拍限制。
@@ -132,7 +132,7 @@ impl CaptureConfig {
     }
 
     /// # Errors
-    /// 频率非有限、非正或超过 120Hz 调度上限。
+    /// 频率非有限、非正或超过 120 Hz 采集上限。
     pub fn validate(self) -> Result<()> {
         if !self.hz.is_finite() || self.hz <= 0.0 || self.hz > 120.0 {
             return Err(Error::new(
@@ -168,7 +168,6 @@ pub struct RenderConfig {
 /// 离线资产兼容契约；算法版本与生产二进制另外记录为 provenance。
 #[derive(Serialize)]
 pub struct AssetContract {
-    schema: u32,
     depth_labels: &'static str,
     width: usize,
     height: usize,
@@ -192,7 +191,6 @@ impl RenderConfig {
 
     pub fn asset_contract(&self) -> AssetContract {
         AssetContract {
-            schema: 1,
             depth_labels: "ideal_geometry_z",
             width: firefly_pubsub::camera::IMAGE_WIDTH,
             height: firefly_pubsub::camera::IMAGE_HEIGHT,

@@ -1,5 +1,7 @@
 # Odom-axis offsets from this flight's measured home, in metres.
-altitude = 1.7
+# 返场点与 H 上方的接管点同高，两段都留出机库围挡的规划净距。
+altitude = 1.9
+pad_hold = [0, 0, 1.9]
 return_offset = [0.12, -0.08]
 hover_seconds = 1
 precision_land = true

@@ -35,6 +35,11 @@ impl Default for SubscriberOptions {
 /// 使用调用方的共享节点创建端口；线程与退出约定见 [`crate::node`]。
 pub struct Subscriber<T: Debug + IceoryxSend + ?Sized + 'static> {
     subscriber: Iox2Subscriber<ipc::Service, T, TraceContext>,
+    service: iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+        ipc::Service,
+        T,
+        TraceContext,
+    >,
 }
 
 impl<T: Debug + ZeroCopySend + 'static> Subscriber<T> {
@@ -128,7 +133,21 @@ impl<T: Debug + ZeroCopySend + 'static> Subscriber<T> {
                 Error::caused_by(ErrorKind::Unavailable, "创建订阅器失败", e)
                     .with_context("topic", topic)
             })?;
-        Ok(Self { subscriber })
+        Ok(Self {
+            subscriber,
+            service,
+        })
+    }
+
+    /// Snapshot the live publishers. A disconnected port may still have queued samples.
+    #[must_use]
+    pub fn publisher_ids(&self) -> Vec<u128> {
+        let mut ids = Vec::new();
+        self.service.dynamic_config().list_publishers(|publisher| {
+            ids.push(publisher.publisher_id.value());
+            CallbackProgression::Continue
+        });
+        ids
     }
 
     /// # Errors
@@ -175,7 +194,10 @@ impl<T: Debug + ZeroCopySend + 'static> Subscriber<[T]> {
                 Error::caused_by(ErrorKind::Unavailable, "创建切片订阅器失败", e)
                     .with_context("topic", topic)
             })?;
-        Ok(Self { subscriber })
+        Ok(Self {
+            subscriber,
+            service,
+        })
     }
 
     /// # Errors

@@ -28,7 +28,7 @@ pub(crate) fn run(config: &Config, path: &Path) -> Result<()> {
         .filter_map(|corners| {
             config
                 .geometry
-                .horizontal_target(corners.rectangle, &camera)
+                .horizontal_outline(&corners, &camera)
                 .map(|pose| (corners, pose))
         })
         .min_by(|a, b| a.1.reprojection_px.total_cmp(&b.1.reprojection_px));

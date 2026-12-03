@@ -27,6 +27,14 @@ pub fn principal_point(width: usize, height: usize) -> [f64; 2] {
     [(width as f64 - 1.0) / 2.0, (height as f64 - 1.0) / 2.0]
 }
 
+/// Nominal pinhole parameters [fx, fy, cx, cy] in pixel-center coordinates.
+#[must_use]
+pub fn nominal_intrinsics(width: usize, height: usize) -> [f64; 4] {
+    let focal = height as f64 * 0.5 / (FOV_Y_DEG.to_radians() * 0.5).tan();
+    let [cx, cy] = principal_point(width, height);
+    [focal, focal, cx, cy]
+}
+
 pub const CAMERAS: [FrameId; 4] = [
     FrameId::LEFT_CAMERA,
     FrameId::RIGHT_CAMERA,

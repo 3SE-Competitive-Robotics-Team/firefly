@@ -2,7 +2,7 @@ use firefly_basalt::utils::sophus_utils::right_jacobian_inv_se3_decoupled;
 use firefly_basalt::utils::sophus_utils::right_jacobian_se3_decoupled;
 use firefly_basalt::utils::sophus_utils::se3_matrix;
 use firefly_basalt::utils::sophus_utils::so3_matrix;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, Quaternion, SVector, Translation3, UnitQuaternion};
 use serde_json::Value;
 

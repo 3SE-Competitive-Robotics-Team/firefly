@@ -25,8 +25,8 @@ mkdir -p /opt/firefly/logs/hil && (
     rm -f /opt/firefly/logs/hil/watchdog.pid /opt/firefly/logs/hil/restored
 ) 9>>/opt/firefly/logs/hil/transition.lock"#;
 const BOARD_MODELS: &[&str] = &[
-    "h-marker-yolo26n-cif-v1/viplite.json",
-    "h-marker-yolo26n-cif-v1/h-marker.nb",
+    "h-marker-yolo26n-cif/viplite.json",
+    "h-marker-yolo26n-cif/h-marker.nb",
     "zipdepth/metric-center-fine4-640x240.nb",
 ];
 

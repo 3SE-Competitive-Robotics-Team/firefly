@@ -3,8 +3,8 @@
 //! camera operator is applied implicitly after landmark QR elimination.
 mod rootba;
 use crate::{map::MapSnapshot, pose_graph};
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::scalar::BasaltScalar;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{DMatrix, DVector, Isometry3, SMatrix, Vector2, Vector3, Vector4};
 use std::collections::{BTreeMap, BTreeSet};
@@ -483,7 +483,7 @@ fn camera_factor<S: BasaltScalar>(
     pose: &Isometry3<S>,
     point: &Vector3<S>,
     extrinsic: &Isometry3<S>,
-    camera: &firefly_calibration::camera::generic_camera::GenericCamera<S>,
+    camera: &firefly_camera_models::camera::generic_camera::GenericCamera<S>,
     pixel: &Vector2<S>,
 ) -> Option<(Vector2<S>, SMatrix<S, 2, 6>, SMatrix<S, 2, 3>)> {
     camera_factor_impl(pose, point, extrinsic, camera, pixel, false)
@@ -493,7 +493,7 @@ fn camera_factor_on_unit_ray<S: BasaltScalar>(
     pose: &Isometry3<S>,
     point: &Vector3<S>,
     extrinsic: &Isometry3<S>,
-    camera: &firefly_calibration::camera::generic_camera::GenericCamera<S>,
+    camera: &firefly_camera_models::camera::generic_camera::GenericCamera<S>,
     pixel: &Vector2<S>,
 ) -> Option<(Vector2<S>, SMatrix<S, 2, 6>, SMatrix<S, 2, 3>)> {
     camera_factor_impl(pose, point, extrinsic, camera, pixel, true)
@@ -503,7 +503,7 @@ fn camera_factor_impl<S: BasaltScalar>(
     pose: &Isometry3<S>,
     point: &Vector3<S>,
     extrinsic: &Isometry3<S>,
-    camera: &firefly_calibration::camera::generic_camera::GenericCamera<S>,
+    camera: &firefly_camera_models::camera::generic_camera::GenericCamera<S>,
     pixel: &Vector2<S>,
     unit_ray: bool,
 ) -> Option<(Vector2<S>, SMatrix<S, 2, 6>, SMatrix<S, 2, 3>)> {
@@ -1177,7 +1177,7 @@ mod tests {
         map::{MapKeyframe, MapLandmark, MapObservation, ObservationKey},
         pose_graph::{EdgeKind, PoseGraphEdge},
     };
-    use firefly_calibration::camera::generic_camera::GenericCamera;
+    use firefly_camera_models::camera::generic_camera::GenericCamera;
 
     fn scene() -> (MapSnapshot, Calibration<f64>) {
         let mut calibration = Calibration::default();

@@ -10,8 +10,8 @@ use firefly_basalt::{
     hash_bow::HashBow,
     utils::common_types::{Descriptor, HashBowVector},
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::observation::TimeCamId;
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_opengv::{
     absolute_pose::noncentral_absolute_adapter::NoncentralAbsoluteAdapter,

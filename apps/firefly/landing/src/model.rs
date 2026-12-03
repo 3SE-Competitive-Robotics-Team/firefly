@@ -18,7 +18,6 @@ pub enum Backend {
 
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
-    pub schema: u32,
     pub model: PathBuf,
     pub quantization: String,
     pub input: [usize; 4],
@@ -33,12 +32,11 @@ impl Manifest {
         if backend == Backend::Viplite && self.input != [1, 3, DOWN_HEIGHT, DOWN_WIDTH] {
             return Err(invalid("VIPLite expects the down camera resolution"));
         }
-        if self.schema != 1
-            || self.quantization
-                != match backend {
-                    Backend::Cpu => "int8_qdq",
-                    Backend::Viplite => "viplite_int8",
-                }
+        if self.quantization
+            != match backend {
+                Backend::Cpu => "int8_qdq",
+                Backend::Viplite => "viplite_int8",
+            }
             || self.camera != [DOWN_WIDTH, DOWN_HEIGHT]
             || self.input[0] != 1
             || self.input[1] != 3
@@ -212,7 +210,6 @@ mod tests {
     #[test]
     fn manifest_requires_quantization_fixed_input_and_local_artifact() {
         let mut manifest = Manifest {
-            schema: 1,
             model: "model.onnx".into(),
             quantization: "int8_qdq".into(),
             input: [1, 3, 288, 352],

@@ -7,7 +7,7 @@ use crate::{
     optimization::accumulator::DenseAccumulator,
     utils::imu_types::{AbsOrderMap, ImuLinData, PoseVelBiasStateWithLin},
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Matrix3, SMatrix, SVector};
 use std::collections::BTreeMap;
 

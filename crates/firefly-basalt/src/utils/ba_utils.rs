@@ -3,9 +3,9 @@ use crate::utils::sophus_utils::so3_inverse;
 use crate::utils::sophus_utils::so3_matrix;
 use crate::utils::sophus_utils::so3_product;
 use crate::vi_estimator::landmark_database::Keypoint;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::camera::stereographic_param::StereographicParam;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::camera::stereographic_param::StereographicParam;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, Matrix4, SMatrix, Translation3, Vector2, Vector4};
 
 fn inverse<S: BasaltScalar>(pose: &Isometry3<S>) -> Isometry3<S> {

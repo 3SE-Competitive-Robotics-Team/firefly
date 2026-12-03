@@ -4,7 +4,7 @@ use firefly_basalt::imu::preintegration::IntegratedImuMeasurement;
 use firefly_basalt::imu::preintegration::Matrix9;
 use firefly_basalt::imu::preintegration::Matrix9x3;
 use firefly_basalt::utils::sophus_utils::so3_exp;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, SMatrix, SVector, Translation3, Vector3};
 use serde_json::Value;
 

@@ -27,6 +27,8 @@ pub struct GoalMessage {
     /// STOP uses a stationary goal. PASS continues to the supplied successor.
     pub arrival: u64,
     pub next_position: [f64; 3],
+    /// Maximum planned descent below this goal in metres. Zero uses the map floor.
+    pub max_drop_below_goal_m: f64,
 }
 
 impl GoalMessage {
@@ -37,6 +39,8 @@ impl GoalMessage {
         self.timestamp.is_finite()
             && point.iter().all(|x| x.is_finite())
             && self.yaw.is_finite()
+            && self.max_drop_below_goal_m.is_finite()
+            && self.max_drop_below_goal_m >= 0.
             && match self.arrival {
                 STOP => self.has_yaw <= 1,
                 PASS => {
@@ -63,6 +67,7 @@ impl Default for GoalMessage {
             has_yaw: 0,
             arrival: STOP,
             next_position: [0.; 3],
+            max_drop_below_goal_m: 0.,
         }
     }
 }

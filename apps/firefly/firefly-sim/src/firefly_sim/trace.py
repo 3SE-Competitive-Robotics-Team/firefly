@@ -63,7 +63,6 @@ def fill_header(header: TraceContext, span: Optional[Span], _ts: float) -> None:
     if span is None:
         return
     sc = span.get_span_context()
-    header.version = 1
     header.flags = 1  # sampled
     header.trace_id_hi = (sc.trace_id >> 64) & 0xFFFFFFFFFFFFFFFF
     header.trace_id_lo = sc.trace_id & 0xFFFFFFFFFFFFFFFF

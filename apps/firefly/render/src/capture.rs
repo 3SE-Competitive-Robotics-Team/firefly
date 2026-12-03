@@ -479,14 +479,26 @@ impl Plugin for CapturePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ExtractComponentPlugin::<Eye>::default());
         let hub = app.world().resource::<CaptureHub>().clone();
+        let jobs = app
+            .world()
+            .resource::<crate::link::CapturePipeline>()
+            .jobs
+            .clone();
         let render_app = app.sub_app_mut(bevy::render::RenderApp);
         render_app
             .insert_resource(hub)
+            .insert_resource(jobs)
+            .init_resource::<crate::link::PendingFrames>()
             .init_resource::<ExtractedRequest>()
             .init_gpu_resource::<CaptureBuffers>()
             .init_gpu_resource::<GrayPackPipeline>()
             .add_systems(bevy::render::ExtractSchedule, extract_request)
-            .add_systems(RenderGraph, copy_sensors.in_set(RenderGraphSystems::Finish));
+            .add_systems(
+                RenderGraph,
+                (copy_sensors, crate::link::drain_captures)
+                    .chain()
+                    .in_set(RenderGraphSystems::Finish),
+            );
     }
 }
 

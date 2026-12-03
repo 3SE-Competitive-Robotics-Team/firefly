@@ -357,7 +357,7 @@ fn moved_box_and_unseen_free_space_in_a_registered_field() {
     }
     .build(0.25)
     .unwrap();
-    let field: MapFile = "FORMAT firefly-map 1\nRESOLUTION 0.25\nORIGIN 0 0 0\nDIMS 8 8 8\nOCCUPANCY\n0.125 0.125 1.125\n".parse().unwrap();
+    let field: MapFile = "FORMAT firefly-map\nRESOLUTION 0.25\nORIGIN 0 0 0\nDIMS 8 8 8\nOCCUPANCY\n0.125 0.125 1.125\n".parse().unwrap();
     field
         .install_fixed(&mut map, &Isometry3::identity())
         .unwrap();

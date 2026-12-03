@@ -7,7 +7,10 @@ use firefly_error::Result;
 use firefly_pubsub::{
     activity::{ACTIVITY_TOPIC, ActivityMessage, LANDING, MAX_OWNERS},
     attitude::{ATTITUDE_TOPIC, AttitudeMessage},
-    camera::{DEPTH_TOPIC, DepthImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH},
+    camera::{
+        CAMERA_DOWN_TOPIC, DEPTH_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH, DepthImageMessage,
+        DownImageMessage, IMAGE_HEIGHT, IMAGE_WIDTH,
+    },
     command::CommandMessage,
     fc_status::{FC_STATUS_BUFFER_SIZE, FC_STATUS_TOPIC, FcStatusMessage},
     goal::GoalMessage,
@@ -131,13 +134,17 @@ impl DepthHealth {
 }
 
 pub struct Bus {
+    pub supervisor: crate::supervisor::Supervisor,
     pub airframe: Input<AirframeMessage>,
     pub heartbeat: Input<PlannerHeartbeatMessage>,
     pub log: firefly_observability::LogIpc,
     pub odom: Input<OdomMessage>,
+    odom_history: VecDeque<OdomMessage>,
     pub attitude: Input<AttitudeMessage>,
     pub fc: Input<FcStatusMessage>,
     pub landing: Input<LandingStatusMessage>,
+    down_camera: Subscriber<DownImageMessage>,
+    down_frame: Option<(f64, Instant)>,
     pub planner: Input<PlannerStatusMessage>,
     pub reference: Input<ReferenceMessage>,
     pub pad_reference: Input<ReferenceMessage>,
@@ -165,6 +172,7 @@ impl Bus {
 
     pub(crate) fn open_on(node: &IpcNode) -> Result<Self> {
         Ok(Self {
+            supervisor: crate::supervisor::Supervisor::spawn(),
             airframe: Input::new(Subscriber::with_topic_and_buffer(
                 node,
                 AIRFRAME_TOPIC,
@@ -173,6 +181,7 @@ impl Bus {
             heartbeat: Input::new(Subscriber::with_topic(node, PLANNER_HEARTBEAT_TOPIC)?),
             log: firefly_observability::init_ipc(node, "flight"),
             odom: Input::new(Subscriber::with_topic_and_buffer(node, ODOM_TOPIC, 2)?),
+            odom_history: VecDeque::new(),
             attitude: Input::new(Subscriber::with_topic_and_buffer(node, ATTITUDE_TOPIC, 2)?),
             fc: Input::new(Subscriber::with_options(
                 node,
@@ -183,6 +192,8 @@ impl Bus {
                     max_publishers: Some(1),
                 },
             )?),
+            down_camera: Subscriber::with_topic(node, CAMERA_DOWN_TOPIC)?,
+            down_frame: None,
             landing: Input::new(Subscriber::with_topic_and_buffer(
                 node,
                 LANDING_STATUS_TOPIC,
@@ -216,12 +227,53 @@ impl Bus {
         self.airframe.pump(|v| v.timestamp)?;
         self.heartbeat.pump(|v| v.sequence as f64)?;
         self.fc.pump(|v| v.timestamp)?;
+        let session = self.attitude.fresh().map(|a| a.session);
         self.attitude.pump(|v| v.timestamp)?;
-        self.odom.pump(|v| v.timestamp)?;
+        if self.attitude.fresh().map(|a| a.session) != session {
+            self.odom_history.clear();
+        }
+        while let Some(sample) = self.odom.port.receive()? {
+            let stamp = sample.timestamp;
+            if !sample.is_initialized
+                || self
+                    .odom_history
+                    .back()
+                    .is_some_and(|old| old.timestamp > stamp)
+            {
+                self.odom_history.clear();
+            }
+            if self.odom.sample.is_some_and(|(old, _)| {
+                old.timestamp == stamp && old.is_initialized == sample.is_initialized
+            }) {
+                continue;
+            }
+            self.odom.sample = Some((*sample, Instant::now()));
+            if sample.is_initialized && stamp.is_finite() {
+                while self
+                    .odom_history
+                    .front()
+                    .is_some_and(|old| stamp - old.timestamp > 0.5)
+                {
+                    self.odom_history.pop_front();
+                }
+                self.odom_history.push_back(*sample);
+            }
+        }
         self.planner.pump(|v| v.timestamp)?;
         self.reference.pump(|v| v.timestamp)?;
         self.pad_reference.pump(|v| v.timestamp)?;
         self.pad_odom.pump(|v| v.timestamp)?;
+        while let Some(frame) = self.down_camera.receive()? {
+            if frame.sensor_id == DOWN_SENSOR_ID
+                && frame.width as usize == DOWN_WIDTH
+                && frame.height as usize == DOWN_HEIGHT
+                && frame.timestamp.is_finite()
+                && frame.timestamp >= 0.
+                && self.down_frame.is_none_or(|(old, _)| frame.timestamp > old)
+            {
+                self.down_frame = Some((frame.timestamp, Instant::now()));
+            }
+        }
         self.landing.pump(|v| v.timestamp)?;
         while let Some(sample) = self.depth.receive()? {
             if let Some(fc) = self.fc.within(Duration::from_millis(250)) {
@@ -229,6 +281,29 @@ impl Bus {
             }
         }
         Ok(())
+    }
+    pub fn down_camera_ready(&self, clock: f64) -> bool {
+        let age = Duration::from_millis(150);
+        self.down_frame.is_some_and(|(stamp, received)| {
+            received.elapsed() <= age && (clock - stamp).abs() <= age.as_secs_f64()
+        })
+    }
+
+    pub fn paired_pad_odometry(&self, window: Duration) -> Option<(OdomMessage, OdomMessage)> {
+        let pad = self.pad_odom.within(window)?;
+        let latest = self.odom.within(window)?;
+        if !latest.is_initialized
+            || !pad.is_initialized
+            || (latest.timestamp - pad.timestamp).abs() > window.as_secs_f64()
+        {
+            return None;
+        }
+        let distance = |odom: &OdomMessage| (odom.timestamp - pad.timestamp).abs();
+        let odom = self
+            .odom_history
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        (distance(odom) <= 0.05).then_some((*odom, pad))
     }
     pub fn navigation(&self) -> Option<(OdomMessage, u64, firefly_flight::FlightState)> {
         let pose = self.odom.fresh()?;

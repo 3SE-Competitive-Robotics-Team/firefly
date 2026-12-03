@@ -53,6 +53,7 @@ struct Daemon {
     bus: Bus,
     team: u32,
     last_flight: u64,
+    last_terminal_stamp: Option<f64>,
     hil_session: Option<HilSession>,
 }
 impl Daemon {
@@ -76,6 +77,7 @@ impl Daemon {
             session,
             last_flight,
             flight,
+            last_terminal_stamp: None,
             bus: Bus::open()?,
             team: firefly_config::game::load()?.team.code(),
             hil_session: (cfg!(target_os = "linux")
@@ -84,7 +86,7 @@ impl Daemon {
             .flatten(),
         })
     }
-    fn ground(&self) -> firefly_error::Result<()> {
+    fn ground(&self) -> firefly_error::Result<f64> {
         use firefly_error::{Error, ErrorKind};
         if self.bus.airframe.within(Duration::from_secs(3)).is_none() {
             return Err(Error::new(
@@ -104,7 +106,22 @@ impl Daemon {
                 format!("waiting for FC DISARMED, currently {}", mode.name()),
             ));
         }
-        Ok(())
+        if self
+            .last_terminal_stamp
+            .is_some_and(|end| fc.timestamp <= end)
+        {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "waiting for a new disarmed FC report after the previous mission",
+            ));
+        }
+        if !self.bus.down_camera_ready(fc.timestamp) {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "waiting for fresh down-camera frames",
+            ));
+        }
+        Ok(fc.timestamp)
     }
     fn request(&mut self, request: Request) -> io::Result<Reply> {
         let id = match &request {
@@ -174,10 +191,10 @@ impl Daemon {
                 if !plan.waypoints.is_empty() && self.bus.heartbeat.fresh().is_none() {
                     return Ok(Err("waiting for planner heartbeat".into()));
                 }
-                if let Err(e) = self.ground() {
-                    return Ok(Err(e.message().to_owned()));
-                }
-                let stamp = self.bus.fc.fresh().map_or(0., |fc| fc.timestamp);
+                let stamp = match self.ground() {
+                    Ok(stamp) => stamp,
+                    Err(e) => return Ok(Err(e.message().to_owned())),
+                };
                 let f = Flight::new(Mission {
                     id,
                     plan,
@@ -203,22 +220,12 @@ impl Daemon {
             return Ok(());
         };
         if f.mission.flight_number.is_none()
-            && matches!(f.phase(), Phase::PadTakeoff)
-            && let Some(fc) = self
-                .bus
-                .fc
-                .fresh()
-                .filter(|fc| fc.mode == Mode::Track.code())
-            && self
-                .bus
-                .landing
-                .fresh()
-                .is_some_and(|s| s.target_visible == 1 && s.height_m > 0.15)
+            && let Some(timestamp) = f.airborne_timestamp(&self.bus)
         {
             self.last_flight += 1;
             f.mission.flight_number = Some(self.last_flight);
             self.journal
-                .submit(f.receipt(), Commit::Airborne(fc.timestamp))?;
+                .submit(f.receipt(), Commit::Airborne(timestamp))?;
             return Ok(());
         }
         let before = (f.phase(), f.mission.waypoint);
@@ -242,6 +249,9 @@ impl Daemon {
                 .map_or_else(|| self.bus.odom.last_stamp(), |fc| fc.timestamp);
             self.journal
                 .submit(f.receipt(), Commit::PhaseChanged(stamp))?;
+            if f.phase().terminal() {
+                self.last_terminal_stamp = Some(stamp);
+            }
         }
         if f.phase().terminal() {
             self.bus.lease(false)?;

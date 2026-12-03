@@ -2,8 +2,8 @@ use super::{
     patch::{OpticalFlowPatch, PatchScalar},
     patterns::*,
 };
-use firefly_calibration::image::image::Image;
-use firefly_calibration::image::image::ImageScalar;
+use firefly_camera_models::image::image::Image;
+use firefly_camera_models::image::image::ImageScalar;
 use nalgebra::{Isometry2, SMatrix, SVector, Vector2};
 use serde_json::Value;
 

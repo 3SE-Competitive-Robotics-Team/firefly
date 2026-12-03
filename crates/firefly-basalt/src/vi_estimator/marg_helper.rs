@@ -4,7 +4,7 @@ use crate::utils::{
     },
     ldlt::Ldlt,
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 use std::{collections::BTreeSet, marker::PhantomData};
 

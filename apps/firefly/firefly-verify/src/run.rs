@@ -36,7 +36,7 @@ impl Attempt {
 type Groups = Vec<(u64, Vec<Event>)>;
 
 fn interrupted_ground_attempt(events: &[Event]) -> bool {
-    use Phase::{Arm, Interrupted, NeedsOperator, Recover, Takeoff};
+    use Phase::{Arm, Ground, Interrupted, NeedsOperator, Recover, Takeoff};
     let mut phases = rows(events, "phase")
         .map(|e| Phase::deserialize(&e.1["name"]).ok())
         .peekable();
@@ -50,10 +50,11 @@ fn interrupted_ground_attempt(events: &[Event]) -> bool {
     // Each daemon restart can announce the same durable recovery phase again.
     while phases.next_if_eq(&Some(Recover)).is_some() {}
     while phases.next_if_eq(&Some(NeedsOperator)).is_some() {}
+    phases.next_if_eq(&Some(Ground));
     phases.next() == Some(Some(Interrupted)) && phases.next().is_none()
 }
 
-fn native_groups(data: &Evidence, report: &mut Report) -> Option<Groups> {
+fn mission_groups(data: &Evidence, report: &mut Report) -> Option<Groups> {
     report.check(data.recording_complete, "incomplete recording");
     report.check(
         rows(&data.events, "system_run").next().is_some(),
@@ -125,38 +126,6 @@ fn native_groups(data: &Evidence, report: &mut Report) -> Option<Groups> {
     Some(groups)
 }
 
-fn legacy_groups(data: &Evidence, count: u64, report: &mut Report) -> Groups {
-    let mut groups = Groups::new();
-    let mut last = 0;
-    for e in &data.events {
-        if matches!(
-            e.1["kind"].as_str(),
-            Some("system_run" | "source" | "provenance")
-        ) {
-            continue;
-        }
-        let Some(id) = e.1["flight_id"]
-            .as_u64()
-            .filter(|n| (1..=count).contains(n))
-        else {
-            report.check(false, "missing or invalid flight identity");
-            continue;
-        };
-        report.check(id >= last, "flight events overlap or run out of order");
-        last = id;
-        if let Some(g) = groups.iter_mut().find(|g| g.0 == id) {
-            g.1.push(e.clone());
-        } else {
-            groups.push((id, vec![e.clone()]));
-        }
-    }
-    report.check(
-        groups.len() as u64 == count && groups.iter().enumerate().all(|(i, g)| g.0 == i as u64 + 1),
-        "run did not execute all declared flights in order",
-    );
-    groups
-}
-
 fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
     let mut report = Report::default();
     if let Some(timeline) = Timeline::read(data, &mut report) {
@@ -176,9 +145,7 @@ fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
             coverage && timeline.end() - last <= 0.35,
             "FC status gap or attitude fallback during flight",
         );
-        let takeoff = modes
-            .iter()
-            .position(|s| s.1[0] == if pad { 4. } else { 2. });
+        let takeoff = modes.iter().position(|s| s.1[0] == 2.);
         let land = modes.iter().position(|s| {
             if pad {
                 s.0 >= timeline.phases["land"].timestamp && s.1[0] == 4.
@@ -195,13 +162,7 @@ fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
     report
 }
 
-fn grade_groups(
-    data: &Evidence,
-    groups: &Groups,
-    count: Option<u64>,
-    board: bool,
-    report: &mut Report,
-) -> Result<()> {
+fn grade_groups(data: &Evidence, groups: &Groups, board: bool, report: &mut Report) -> Result<()> {
     let mut session = Value::Null;
     let mut frame = None;
     let mut previous = None;
@@ -217,10 +178,13 @@ fn grade_groups(
             .find(|e| e.1["name"] == "complete")
             .unwrap_or(&events[events.len() - 1])
             .0;
-        let release_end = groups
-            .iter()
-            .find(|g| id.checked_add(1) == Some(g.0))
-            .map_or(end + 0.5, |g| (end + 0.5).min(g.1[0].0));
+        let release_end = rows(&data.events, "phase")
+            .find(|(stamp, row)| {
+                *stamp >= end
+                    && row["name"] == "arm"
+                    && row["mission_id"] != events[0].1["mission_id"]
+            })
+            .map_or(end + 0.5, |(stamp, _)| (end + 0.5).min(stamp.next_down()));
         let part = FlightEvidence::new(data, events, start, end, release_end);
         let mut boundary = Report::default();
         let pad = rows(events, "phase").any(|e| e.1["name"] == "pad_takeoff");
@@ -257,27 +221,19 @@ fn grade_groups(
         } else {
             flight::grade(&part, frame, i == 0)?
         };
-        let native = settings["mission_id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty());
-        if board {
-            boundary.check(native, "missing native mission settings");
-        }
         let mut extra =
             json!({"flight_id":id,"mission_id":settings["mission_id"],"shape":settings["shape"]});
-        if native {
-            let life = lifecycle(&part, &session);
-            for msg in &life.failures {
-                if !flight_report.failures.contains(msg) {
-                    flight_report.failures.push(msg.clone());
-                }
+        let life = lifecycle(&part, &session);
+        for msg in &life.failures {
+            if !flight_report.failures.contains(msg) {
+                flight_report.failures.push(msg.clone());
             }
-            extra["lifecycle"] = life.value();
-            extra["phase"] = rows(events, "phase")
-                .last()
-                .map_or(Value::Null, |e| e.1["name"].clone());
-            extra["ground_truth_available"] = json!(!part.poses.is_empty());
         }
+        extra["lifecycle"] = life.value();
+        extra["phase"] = rows(events, "phase")
+            .last()
+            .map_or(Value::Null, |e| e.1["name"].clone());
+        extra["ground_truth_available"] = json!(!part.poses.is_empty());
         flight_report.failures.extend(boundary.failures);
         report.failures.extend(
             flight_report
@@ -295,9 +251,6 @@ fn grade_groups(
             .extend(extra.as_object().unwrap().clone());
         flights.push(result);
         previous = Some(end);
-    }
-    if let Some(n) = count {
-        report.metrics.insert("planned_flights".into(), json!(n));
     }
     report.metrics.insert("vio_session".into(), session);
     report.metrics.insert("flights".into(), json!(flights));
@@ -323,33 +276,8 @@ pub(super) fn evaluate(data: &Evidence, mode: Option<&str>) -> Result<Value> {
     }
     let board = mode == Some("board");
     let mut report = Report::default();
-    let headers: Vec<_> = rows(&data.events, "system_run").collect();
-    if board
-        || data.events.iter().any(|s| s.1.get("mission_id").is_some())
-        || headers.iter().any(|s| s.1.get("run").is_some())
-    {
-        if let Some(groups) = native_groups(data, &mut report) {
-            grade_groups(data, &groups, None, board, &mut report)?;
-        }
-    } else if headers.is_empty() && !data.events.iter().any(|s| s.1.get("flight_id").is_some()) {
-        report = flight::grade(
-            &FlightEvidence::new(
-                data,
-                &data.events,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::INFINITY,
-            ),
-            None,
-            true,
-        )?;
-    } else if headers.len() == 1
-        && let Some(count) = headers[0].1["planned_flights"].as_u64().filter(|c| *c > 0)
-    {
-        let groups = legacy_groups(data, count, &mut report);
-        grade_groups(data, &groups, Some(count), false, &mut report)?;
-    } else {
-        report.check(false, "invalid system run declaration");
+    if let Some(groups) = mission_groups(data, &mut report) {
+        grade_groups(data, &groups, board, &mut report)?;
     }
     if board {
         report

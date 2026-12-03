@@ -239,11 +239,17 @@ pub(crate) fn coordinate(
         acceleration: state.acceleration,
     };
     let direction = proposed.eval(proposed.duration()).position - start.position;
-    let desired = if direction.xy().norm() > 1e-3 {
-        direction.y.atan2(direction.x)
-    } else {
-        goal_yaw.unwrap_or(initial_yaw.x)
-    };
+    // For a terminal correction within one map cell, track the requested heading
+    // through the correction. Its millimetre-scale travel bearing is unstable.
+    let horizontal = direction.xy().norm();
+    let desired =
+        if let Some(yaw) = goal_yaw.filter(|_| reaches_goal && horizontal <= map.resolution()) {
+            yaw
+        } else if horizontal > 1e-3 {
+            direction.y.atan2(direction.x)
+        } else {
+            goal_yaw.unwrap_or(initial_yaw.x)
+        };
     let turn = (unwrap_near(context.measured_yaw, desired) - context.measured_yaw).abs()
         > context.view_half_angle;
     log_proposal(
@@ -278,6 +284,7 @@ pub(crate) fn coordinate(
         return None;
     }
     if reaches_goal
+        && proposed.eval(proposed.duration()).velocity.norm() < 1e-6
         && proposed.duration() <= horizon_seconds
         && executable(map, proposed, 0., config)
     {
@@ -307,7 +314,12 @@ pub(crate) fn coordinate(
         for i in 0..8 {
             let tail = brake(start, 0.25 * 1.5_f64.powi(i))?;
             let position = append(&head, &tail)?;
-            let yaw = yaw_trajectory(&position, initial_yaw, Some(desired))?;
+            let heading = if proposed.eval(proposed.duration()).velocity.norm() > 1e-6 {
+                goal_yaw.unwrap_or(desired)
+            } else {
+                desired
+            };
+            let yaw = yaw_trajectory(&position, initial_yaw, Some(heading))?;
             if executable(map, &position, 0., config) && angular_feasible(&yaw) {
                 return Some(Motion {
                     position,
@@ -487,6 +499,32 @@ mod tests {
             10.,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn passage_crosses_with_velocity_and_ends_with_a_checked_stop() {
+        let (map, context) = scene(10.);
+        let mut pass = endpoint(Vector3::new(2., 1., 1.));
+        pass.velocity = Vector3::new(0.6, 0., 0.);
+        let proposed = segment(endpoint(Vector3::new(1., 1., 1.)), pass, 2.).unwrap();
+        let config = PlannerConfig::default();
+        let motion = coordinate(
+            proposed,
+            &map,
+            &context,
+            Vector3::zeros(),
+            None,
+            &config,
+            5.,
+            true,
+        )
+        .unwrap();
+        let cross = motion.position.eval(2.);
+        let stop = motion.position.eval(motion.position.duration());
+        assert!((cross.position - pass.position).norm() < 1e-5);
+        assert!((cross.velocity - pass.velocity).norm() < 1e-5);
+        assert!(stop.position.x > pass.position.x && stop.velocity.norm() < 1e-5);
+        assert!(executable(&map, &motion.position, 0., &config));
     }
 
     #[test]
@@ -691,7 +729,7 @@ mod tests {
     #[test]
     fn nearby_position_goal_is_not_mistaken_for_heading_only() {
         let (map, context) = scene(10.);
-        let target = Vector3::new(1.05, 1., 1.);
+        let target = Vector3::new(0.95, 1., 1.);
         let position = segment(endpoint(Vector3::new(1., 1., 1.)), endpoint(target), 2.).unwrap();
         let motion = coordinate(
             position,
@@ -706,5 +744,6 @@ mod tests {
         .unwrap();
         assert!(motion.reaches_goal);
         assert!((motion.position.eval(motion.position.duration()).position - target).norm() < 1e-9);
+        assert!((motion.yaw.eval(motion.yaw.duration()).position.x - 0.5).abs() < 1e-9);
     }
 }

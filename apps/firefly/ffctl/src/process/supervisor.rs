@@ -450,7 +450,7 @@ fn statuses(managed: &[Managed]) -> Vec<ProcessStatus> {
             running: entry.lifecycle.child().is_some(),
             pid: entry.lifecycle.child().map(Child::id),
             restarts: entry.restarts,
-            state: Some(entry.lifecycle.state()),
+            state: entry.lifecycle.state(),
         })
         .collect()
 }
@@ -684,7 +684,7 @@ mod tests {
         stop(&mut managed, &[]).unwrap();
         assert_eq!(stop(&mut managed, &[]).unwrap(), "没有运行中的进程");
         monitor(&mut managed);
-        assert_eq!(statuses(&managed)[0].state, Some(ProcessState::Stopped));
+        assert_eq!(statuses(&managed)[0].state, ProcessState::Stopped);
     }
 
     #[test]
@@ -698,7 +698,7 @@ mod tests {
             if restart_at > Instant::now())
         );
         let status = statuses(std::slice::from_ref(&fixture.0)).remove(0);
-        assert_eq!(status.state, Some(ProcessState::Backoff));
+        assert_eq!(status.state, ProcessState::Backoff);
         assert!(!status.running);
         assert!(status.pid.is_none());
         stop(std::slice::from_mut(&mut fixture.0), &[]).unwrap();
@@ -720,7 +720,7 @@ mod tests {
             "没有需要启动的进程"
         );
         let status = statuses(std::slice::from_ref(&fixture.0)).remove(0);
-        assert_eq!(status.state, Some(ProcessState::Stopping));
+        assert_eq!(status.state, ProcessState::Stopping);
         assert_eq!(status.pid, Some(pid));
         assert!(status.running);
         fixture.exit();
@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn unix_socket_status_preserves_lifecycle_and_legacy_fields() {
+    fn unix_socket_status_reports_lifecycle() {
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -830,7 +830,7 @@ mod tests {
         serving.join().unwrap();
         let response: Response = serde_json::from_str(&text).unwrap();
         assert!(response.ok);
-        assert_eq!(response.processes[0].state, Some(ProcessState::Backoff));
+        assert_eq!(response.processes[0].state, ProcessState::Backoff);
         assert!(!response.processes[0].running);
         assert!(response.processes[0].pid.is_none());
     }

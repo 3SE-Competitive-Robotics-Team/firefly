@@ -56,33 +56,38 @@ pub(super) fn images(data: &FlightEvidence<'_>, timeline: &Timeline, report: &mu
         min_gap >= 1. / rate - 0.001_000_001,
         "down-camera exceeds the requested capture rate",
     );
-    let long_term_rate_ok = n as f64 <= (span + 0.002) * rate;
+    report.check(
+        n as f64 <= (span + 0.002) * rate,
+        "down-camera long-term rate exceeds the configured rate",
+    );
     report.metrics.insert(
         "down_rate_limit_hz".into(),
         timeline.settings["down_rate_hz"].clone(),
     );
-    landing_worker(data, timeline, report, long_term_rate_ok);
+    landing_worker(data, timeline, report);
 }
 
-fn landing_worker(
-    data: &FlightEvidence<'_>,
-    timeline: &Timeline,
-    report: &mut Report,
-    long_term_rate_ok: bool,
-) {
+fn landing_worker(data: &FlightEvidence<'_>, timeline: &Timeline, report: &mut Report) {
     let (begin_time, end_time) = (timeline.start, timeline.end());
-    let requests: Vec<_> = rows(data.events, "activity")
-        .filter(|e| begin_time <= e.0 && e.0 <= end_time)
-        .collect();
+    let events = window(data.events, begin_time, end_time, |e| e.0);
     report.check(
-        !requests.is_empty(),
+        rows(events, "activity").next().is_some(),
         "resource lifecycle requests are missing",
     );
     let mut active = false;
     let mut since = begin_time;
     let mut intervals = Vec::new();
-    for (stamp, row) in requests {
-        let enabled = row["enabled"] == true;
+    for (stamp, row) in events {
+        let enabled = match row["kind"].as_str() {
+            Some("activity") => row["enabled"] == true,
+            Some("phase")
+                if timeline.phases.contains_key("pad_approach")
+                    && matches!(row["name"].as_str(), Some("arm" | "pad_approach")) =>
+            {
+                true
+            }
+            _ => continue,
+        };
         if enabled != active {
             if *stamp > since {
                 intervals.push((since, *stamp, active));
@@ -97,10 +102,6 @@ fn landing_worker(
     report.check(
         intervals.iter().filter(|i| i.2).count() >= 2,
         "takeoff and landing require separate activations",
-    );
-    report.check(
-        long_term_rate_ok,
-        "down-camera long-term rate exceeds the configured rate",
     );
     let runtime = data.scalar("/landing/runtime", f64::NEG_INFINITY, f64::INFINITY);
     report.check(!runtime.is_empty(), "landing lifecycle evidence is missing");
@@ -210,6 +211,62 @@ pub(super) fn precision(data: &FlightEvidence<'_>, timeline: &Timeline, report: 
 mod tests {
     use super::*;
     use crate::{Evidence, timeline::Phase};
+
+    #[test]
+    fn pad_previews_run_before_the_lease_and_cruise_stays_idle() {
+        let phases =
+            [("pad_approach", 6.), ("land", 8.), ("complete", 10.)].map(|(name, timestamp)| {
+                (
+                    name,
+                    Phase {
+                        timestamp,
+                        goal: None,
+                        index: None,
+                    },
+                )
+            });
+        let timeline = Timeline {
+            settings: json!({"transport":"hil"}),
+            home: json!({}),
+            start: 0.,
+            phases: phases.into(),
+            legs: vec![],
+        };
+        let events = [
+            (0., json!({"kind":"phase","name":"arm"})),
+            (1., json!({"kind":"activity","enabled":true})),
+            (2., json!({"kind":"activity","enabled":false})),
+            (6., json!({"kind":"phase","name":"pad_approach"})),
+            (7., json!({"kind":"activity","enabled":true})),
+            (9., json!({"kind":"activity","enabled":false})),
+        ];
+        for cruise_active in [false, true] {
+            let mut data = Evidence::default();
+            let runtime = (0..=10)
+                .map(|t| {
+                    let active = t < 2 || (6..9).contains(&t) || (cruise_active && t == 4);
+                    let count = t.min(2) + t.clamp(6, 9) - 6;
+                    (
+                        f64::from(t),
+                        vec![f64::from(active), f64::from(count), 0., 1.],
+                    )
+                })
+                .collect();
+            data.scalars.insert("/landing/runtime".into(), runtime);
+            let mut report = Report::default();
+            landing_worker(
+                &FlightEvidence::new(&data, &events, 0., 10., 10.),
+                &timeline,
+                &mut report,
+            );
+            assert_eq!(
+                report.failures.is_empty(),
+                !cruise_active,
+                "{:?}",
+                report.failures
+            );
+        }
+    }
 
     #[test]
     fn nonfinite_coordinates_do_not_confirm_acquisition() {

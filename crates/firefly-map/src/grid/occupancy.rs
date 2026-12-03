@@ -166,9 +166,12 @@ impl GridMap {
     }
 
     /// 为已构建实例注入虚拟墙（覆盖已有配置，影响膨胀查询语义）。
-    pub fn set_virtual_wall(&mut self, wall: VirtualWall) {
-        self.virtual_wall = Some(wall);
-        self.touch();
+    pub fn set_virtual_wall(&mut self, wall: impl Into<Option<VirtualWall>>) {
+        let wall = wall.into();
+        if self.virtual_wall != wall {
+            self.virtual_wall = wall;
+            self.touch();
+        }
     }
 
     #[must_use]

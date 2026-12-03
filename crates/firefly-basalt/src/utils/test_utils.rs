@@ -1,5 +1,5 @@
 //! Central-difference Jacobian diagnostics returned to the caller.
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 
 #[derive(Clone, Copy, Debug)]

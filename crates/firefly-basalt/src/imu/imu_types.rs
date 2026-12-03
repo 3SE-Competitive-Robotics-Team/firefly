@@ -1,7 +1,7 @@
 //! Local increments are `[translation, rotation, velocity, gyro_bias, accel_bias]`.
 
 use crate::utils::sophus_utils::{so3_cast, so3_exp, so3_inverse, so3_log, so3_product};
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, SVector, Translation3, Vector3};
 
 pub const POSE_SIZE: usize = 6;

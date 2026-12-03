@@ -6,8 +6,8 @@ use firefly_basalt::{
         local_map::LocalMapSnapshot,
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::observation::TimeCamId;
 use nalgebra::{Isometry3, SVector, Vector2};
 use std::collections::{BTreeMap, BTreeSet};
 

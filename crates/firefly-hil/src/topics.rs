@@ -53,30 +53,22 @@ fn sequence(message: &mut Message) -> Option<&mut u64> {
 }
 
 impl Sequences {
-    fn observe(
-        &mut self,
-        message: &mut Message,
-        publisher: u128,
-        maximum: usize,
-    ) -> io::Result<()> {
+    fn observe(&mut self, message: &mut Message, publisher: u128) -> io::Result<bool> {
         let route = message.kind();
         let kind = route.id();
         let Some(sequence) = sequence(message) else {
-            return Ok(());
+            return Ok(false);
         };
         let key = (kind, publisher);
-        if let Some(previous) = self.sources.get(&key) {
-            if *sequence != previous.wrapping_add(1) {
-                return Err(io::Error::other(format!(
-                    "HIL {} sequence gap from publisher {publisher}: {previous} -> {sequence}",
-                    route.name()
-                )));
-            }
-        } else if self.sources.keys().filter(|(k, _)| *k == kind).count() >= maximum {
-            return Err(io::Error::other("HIL diagnostic publisher budget exceeded"));
+        if let Some(previous) = self.sources.get(&key)
+            && *sequence != previous.wrapping_add(1)
+        {
+            return Err(io::Error::other(format!(
+                "HIL {} sequence gap from publisher {publisher}: {previous} -> {sequence}",
+                route.name()
+            )));
         }
-        self.sources.insert(key, *sequence);
-        Ok(())
+        Ok(self.sources.insert(key, *sequence).is_none())
     }
     fn normalize(&mut self, message: &mut Message) {
         let kind = message.kind().id();
@@ -122,11 +114,18 @@ macro_rules! routes {
             pub fn drain_while(&self, only: Option<Kind>, mut sink: impl FnMut(Message) -> io::Result<bool>) -> io::Result<bool> {
                 let mut any = false;
                 $(if only.is_none_or(|kind| kind == Kind::$variant) {
+                    let mut live = None;
                     while let Some(sample) = self.$field.receive().map_err(io::Error::other)? {
                         let mut message = Message::$variant((*sample).into());
-                        self.sequences.borrow_mut().observe(&mut message, sample.header().publisher_id().value(), $publishers)?;
+                        if self.sequences.borrow_mut().observe(&mut message, sample.header().publisher_id().value())? {
+                            live = Some(self.$field.publisher_ids());
+                        }
                         any = true;
                         if !sink(message)? { return Ok(true); }
+                    }
+                    // The queue was drained after the snapshot, including disconnected ports.
+                    if let Some(live) = live {
+                        self.sequences.borrow_mut().sources.retain(|&(kind, id), _| kind != Kind::$variant.id() || live.contains(&id));
                     }
                 })+
                 Ok(any)
@@ -301,12 +300,11 @@ mod tests {
         let mut row = ScalarMessage::base(0., "test");
         row.sequence = u64::MAX;
         let mut scalar = Message::Scalar(row);
-        sequences.observe(&mut scalar, 1, 2).unwrap();
+        assert!(sequences.observe(&mut scalar, 1).unwrap());
         *sequence(&mut scalar).unwrap() = 0;
-        sequences.observe(&mut scalar, 1, 2).unwrap();
-        sequences.observe(&mut scalar, 2, 2).unwrap();
-        assert!(sequences.observe(&mut scalar, 1, 2).is_err());
-        assert!(sequences.observe(&mut scalar, 3, 2).is_err());
+        assert!(!sequences.observe(&mut scalar, 1).unwrap());
+        assert!(sequences.observe(&mut scalar, 2).unwrap());
+        assert!(sequences.observe(&mut scalar, 1).is_err());
         sequences.normalize(&mut scalar);
         assert_eq!(*sequence(&mut scalar).unwrap(), 0);
         sequences.normalize(&mut scalar);

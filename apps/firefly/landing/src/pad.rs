@@ -1,6 +1,6 @@
 //! pad 阶段闭环：由 H 观测直接产生 pad 系里程计、参考与状态。
 //!
-//! 起飞与降落期间 VIO 关停，机体位置来自 H 标记：把 `体←H` 反解成 pad 系位置。
+//! Pad 控制期间，机体位置来自 H 标记：把 `体←H` 反解成 pad 系位置。
 //! 参考与位置反馈都使用 pad 系，参考按速度上限趋近目标点。
 
 use firefly_pubsub::{
@@ -94,7 +94,7 @@ impl PadController {
         match command {
             LandingCommand::Takeoff { target } => {
                 self.target = target;
-                // 每次起飞都以解锁瞬间的航向为新参考，期间不再改写。
+                // 起飞参考保持接管时的航向。
                 self.lock_pending = !yaw.is_finite();
                 self.yaw_locked = yaw.is_finite();
                 self.yaw0 = if yaw.is_finite() { yaw } else { 0. };
@@ -343,22 +343,6 @@ impl Step {
     }
 }
 
-/// 从 `体←H` 的平移与偏航反解 pad 系机体位置。
-#[must_use]
-pub fn pad_position(body_from_h_translation: [f64; 3], yaw: f64) -> Option<Vector3<f64>> {
-    let t = Vector3::from(body_from_h_translation);
-    if !t.iter().all(|v| v.is_finite()) || !yaw.is_finite() {
-        return None;
-    }
-    let (sin, cos) = yaw.sin_cos();
-    // p_pad = -R_z(yaw) · t；竖直分量只翻转符号。
-    Some(Vector3::new(
-        -(cos * t.x - sin * t.y),
-        -(sin * t.x + cos * t.y),
-        -t.z,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,13 +448,5 @@ mod tests {
         assert!(step.velocity.norm() < 1e-12);
         assert!((step.measured.x - 0.1).abs() < 1e-12);
         assert!((step.actual_yaw - 0.25).abs() < 1e-12);
-    }
-
-    #[test]
-    fn body_translation_turns_into_pad_position() {
-        let p = pad_position([0., -1.5, -1.], 0.).unwrap();
-        assert!((p - Vector3::new(0., 1.5, 1.)).norm() < 1e-12);
-        let p = pad_position([0., -1.5, -1.], std::f64::consts::FRAC_PI_2).unwrap();
-        assert!((p - Vector3::new(-1.5, 0., 1.)).norm() < 1e-12);
     }
 }

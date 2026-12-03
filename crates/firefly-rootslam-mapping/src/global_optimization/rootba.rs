@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn kb4_global_projection_is_independent_of_point_distance_and_precision() {
-        use firefly_calibration::camera::{
+        use firefly_camera_models::camera::{
             generic_camera::GenericCamera, kannala_brandt_camera4::KannalaBrandtCamera4,
         };
         use nalgebra::{Isometry3, SVector};

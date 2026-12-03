@@ -2,9 +2,10 @@ use crate::{
     RUNNING, Result,
     config::Config,
     model,
-    pad::{PadController, PadFix, pad_position},
+    pad::{PadController, PadFix},
     tracking,
 };
+use firefly_landing::geometry::HOutline;
 use firefly_pubsub::{
     activity::{ACTIVITY_TOPIC, ActivityReceiver, LANDING},
     attitude::{
@@ -26,7 +27,7 @@ use firefly_pubsub::{
     viz::{ScalarMessage, VizPublisher},
 };
 use iceoryx2_bb_posix::signal::{FetchableSignal, SignalGuard, SignalHandler};
-use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+use nalgebra::{Quaternion, UnitQuaternion};
 use std::{
     collections::VecDeque,
     sync::atomic::Ordering,
@@ -74,7 +75,7 @@ impl Worker {
         session_start: f64,
         targets: &Publisher<LandingTargetMessage>,
         viz: Option<&VizPublisher>,
-    ) -> Result<Option<LandingTargetMessage>> {
+    ) -> Result<Option<(f64, Option<HOutline>)>> {
         if Instant::now() < self.next_inference {
             return Ok(None);
         }
@@ -104,10 +105,13 @@ impl Worker {
             if session == 0 || !RUNNING.load(Ordering::Relaxed) {
                 break None;
             }
-            let bracket = self.odometry.history().read(|history| {
+            let Some(bracket) = self.odometry.history().read(|history| {
                 firefly_odometry::PoseBracket::find(history, sample.timestamp, 0.05)
-            })?;
-            if let Some(pose) = bracket.flatten().and_then(|pair| pair.pose()) {
+            })?
+            else {
+                break None;
+            };
+            if let Some(pose) = bracket.and_then(|pair| pair.pose()) {
                 break Some(pose);
             }
             if Instant::now() >= deadline {
@@ -115,7 +119,7 @@ impl Worker {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let target = self.tracker.process(tracking::Observation {
+        let (target, outline) = self.tracker.process(tracking::Observation {
             session,
             team,
             timestamp: sample.timestamp,
@@ -138,11 +142,11 @@ impl Worker {
         // Schedule start-to-start, without a catch-up burst after a slow inference.
         self.next_inference =
             (started + Duration::from_secs_f64(1. / config.rate_hz)).max(Instant::now());
-        Ok(Some(target))
+        Ok(Some((sample.timestamp, outline)))
     }
 }
 
-fn quaternion_yaw(xyzw: [f64; 4]) -> Option<f64> {
+fn attitude_rotation(xyzw: [f64; 4]) -> Option<UnitQuaternion<f64>> {
     if !xyzw.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -150,19 +154,23 @@ fn quaternion_yaw(xyzw: [f64; 4]) -> Option<f64> {
     if q.norm_squared() < 1e-6 {
         return None;
     }
-    let forward = UnitQuaternion::new_normalize(q) * Vector3::x();
-    Some(forward.y.atan2(forward.x))
+    Some(UnitQuaternion::new_normalize(q))
 }
 
-/// 用飞控航向将 H 平移观测转到局部水平系。
-fn pad_fix(target: &LandingTargetMessage, yaw: f64) -> Option<PadFix> {
-    if target.h_pose_valid != 1 || !target.timestamp.is_finite() {
-        return None;
-    }
+/// 用拍摄时刻的重力方向约束 H 所在平面。
+fn pad_fix(
+    settings: &tracking::Settings,
+    timestamp: f64,
+    outline: HOutline,
+    rotation: UnitQuaternion<f64>,
+) -> Option<PadFix> {
+    let camera = nalgebra::Isometry3::from_parts(nalgebra::Translation3::identity(), rotation)
+        * settings.camera_in_body;
+    let plane = settings.geometry.horizontal_outline(&outline, &camera)?;
     Some(PadFix {
-        timestamp: target.timestamp,
-        position: pad_position(target.body_from_h_translation, yaw)?,
-        yaw,
+        timestamp,
+        position: -plane.center - nalgebra::Vector3::z() * settings.contact_offset_m,
+        yaw: rotation.euler_angles().2,
         visible: true,
     })
 }
@@ -211,10 +219,11 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
     let mut pad = PadController::default();
     let mut command_stamp = f64::NEG_INFINITY;
     let mut fc_yaw = None;
-    let mut yaw_history = VecDeque::new();
+    let mut attitude_history = VecDeque::new();
     let mut last_fc = None;
     let mut pad_active = false;
-    let mut last_target: Option<LandingTargetMessage> = None;
+    let settings = config.tracking();
+    let mut last_target = None;
     let mut last_target_at: Option<Instant> = None;
     let mut pad_tick = Instant::now();
     let mut status_tick = Instant::now();
@@ -231,15 +240,15 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
             if sample.timestamp.is_finite()
                 && sample.timestamp == sample.posterior_time
                 && fc_yaw.is_none_or(|(stamp, _, _)| sample.timestamp > stamp)
-                && let Some(yaw) = quaternion_yaw(sample.quat_xyzw)
+                && let Some(rotation) = attitude_rotation(sample.quat_xyzw)
             {
-                fc_yaw = Some((sample.timestamp, yaw, Instant::now()));
-                yaw_history.push_back((sample.timestamp, yaw));
-                while yaw_history
+                fc_yaw = Some((sample.timestamp, rotation.euler_angles().2, Instant::now()));
+                attitude_history.push_back((sample.timestamp, rotation));
+                while attitude_history
                     .front()
                     .is_some_and(|(t, _)| sample.timestamp - t > 0.5)
                 {
-                    yaw_history.pop_front();
+                    attitude_history.pop_front();
                 }
             }
         }
@@ -251,6 +260,11 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
             if sample.session != session && sample.session != 0 {
                 session = sample.session;
                 session_start = sample.timestamp;
+                if let Pipeline::Active(worker) = &mut pipeline {
+                    worker.odometry = firefly_odometry::OdometryReceiver::start()?;
+                }
+                last_target = None;
+                last_target_at = None;
             }
         }
         while let Some(sample) = commands.receive()? {
@@ -339,22 +353,22 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
             last_target_at = Some(Instant::now());
             inferences += 1;
         }
+        let status_stamp = fc_yaw.map_or(stamp, |(t, _, _)| t);
         if pad_active {
             let target_fresh =
                 last_target_at.is_some_and(|at| at.elapsed() < Duration::from_millis(300));
-            let fix = last_target
-                .filter(|_| target_fresh)
-                .zip(yaw)
-                .and_then(|(target, _)| {
-                    let (sample_time, heading) = yaw_history.iter().min_by(|a, b| {
-                        (a.0 - target.timestamp)
-                            .abs()
-                            .total_cmp(&(b.0 - target.timestamp).abs())
-                    })?;
-                    ((sample_time - target.timestamp).abs() <= 0.025)
-                        .then(|| pad_fix(&target, *heading))
-                        .flatten()
-                });
+            let fix =
+                last_target
+                    .filter(|_| target_fresh)
+                    .zip(yaw)
+                    .and_then(|((stamp, outline), _)| {
+                        let (sample_time, rotation) = attitude_history
+                            .iter()
+                            .min_by(|a, b| (a.0 - stamp).abs().total_cmp(&(b.0 - stamp).abs()))?;
+                        ((sample_time - stamp).abs() <= 0.025)
+                            .then(|| pad_fix(&settings, stamp, outline?, *rotation))
+                            .flatten()
+                    });
             let dt = pad_tick.elapsed().as_secs_f64();
             pad_tick = Instant::now();
             let ground_gate = last_fc.is_some_and(|(fc, at)| {
@@ -376,13 +390,12 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
             step.actual_yaw = yaw.unwrap_or(f64::NAN);
             if status_tick.elapsed() >= Duration::from_millis(50) {
                 // H 断流时仍沿用飞控采样时钟上报可见性。
-                let status_stamp = fc_yaw.map_or(stamp, |(stamp, _, _)| stamp);
                 statuses.publish(step.status(status_stamp, command_stamp))?;
                 status_tick = Instant::now();
             }
         }
-        if stamp.is_finite() && Instant::now() >= next_status {
-            let mut row = ScalarMessage::base(stamp, "landing/runtime");
+        if status_stamp.is_finite() && Instant::now() >= next_status {
+            let mut row = ScalarMessage::base(status_stamp, "landing/runtime");
             row.scalar_count = 4;
             row.scalars = [
                 f64::from(matches!(pipeline, Pipeline::Active(_))),
@@ -399,4 +412,35 @@ pub(crate) fn run(config: &Config, team: u32) -> Result<()> {
     drop(pipeline);
     firefly_observability::pump_log_ipc(&log_ipc);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::{Isometry3, Point3, Vector3};
+
+    #[test]
+    fn pad_feedback_recovers_height_and_offset_for_tilted_camera() {
+        let settings = Config::default().tracking();
+        let rotation = UnitQuaternion::from_euler_angles(0.18, -0.21, 0.7);
+        let position = Vector3::new(-0.12, 0.09, 1.9);
+        let camera = Isometry3::from_parts(position.into(), rotation) * settings.camera_in_body;
+        let [w, h] = settings.geometry.marker_size;
+        let [fx, fy, cx, cy] = settings.geometry.intrinsics;
+        let corners = [[-w, -h], [w, -h], [w, h], [-w, h]].map(|[x, y]| {
+            let p = camera.inverse_transform_point(&Point3::new(
+                x / 2.,
+                y / 2.,
+                -settings.contact_offset_m,
+            ));
+            [fx * p.x / p.z + cx, fy * p.y / p.z + cy]
+        });
+        let outline = HOutline {
+            rectangle: corners,
+            corners,
+        };
+        let fix = pad_fix(&settings, 2., outline, rotation).unwrap();
+        assert!((fix.position - position).norm() < 1e-8);
+        assert_eq!(fix.timestamp, 2.);
+    }
 }

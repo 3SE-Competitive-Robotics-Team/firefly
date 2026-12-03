@@ -26,7 +26,7 @@ impl Config {
                 model::Backend::Cpu => "manifest.json",
                 model::Backend::Viplite => "viplite.json",
             };
-            firefly_config::paths::models("h-marker-yolo26n-cif-v1").join(file)
+            firefly_config::paths::models("h-marker-yolo26n-cif").join(file)
         })
     }
 

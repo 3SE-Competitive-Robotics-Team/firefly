@@ -1,4 +1,4 @@
-use firefly_calibration::image::image::{Image, ImageMut, ManagedImage};
+use firefly_camera_models::image::image::{Image, ImageMut, ManagedImage};
 use std::sync::Arc;
 
 /// Read-only levels used by feature detection and patch tracking.

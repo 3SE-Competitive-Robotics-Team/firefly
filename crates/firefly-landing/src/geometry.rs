@@ -50,6 +50,20 @@ pub struct MarkerPose {
 }
 
 impl Geometry {
+    /// Fit the pad plane to the observed corners and the enclosing rectangle.
+    /// Hull corners retain perspective while the rectangle stabilizes small outlines.
+    #[must_use]
+    pub fn horizontal_outline(
+        &self,
+        outline: &HOutline,
+        camera: &Isometry3<f64>,
+    ) -> Option<PlaneTarget> {
+        [outline.corners, outline.rectangle]
+            .into_iter()
+            .filter_map(|corners| self.horizontal_target(corners, camera))
+            .min_by(|a, b| a.reprojection_px.total_cmp(&b.reprojection_px))
+    }
+
     /// 从四角的标定射线恢复米制矩形的平移和三轴旋转，H 的正 Z 指向坪面上方。
     #[must_use]
     pub fn marker_pose(&self, outline: &HOutline) -> Option<MarkerPose> {
@@ -299,12 +313,13 @@ fn largest_h(pixels: &[u8], rw: usize, rh: usize, threshold: u8) -> Option<HOutl
         }
         let mut stack = vec![seed];
         let mut points = Vec::new();
+        let mut count = 0;
         let mut boundary = false;
         visited[seed] = true;
         while let Some(index) = stack.pop() {
             let (x, y) = (index % rw, index / rw);
             boundary |= x == 0 || y == 0 || x + 1 == rw || y + 1 == rh;
-            points.push(Vector2::new(x as f64, y as f64));
+            count += 1;
             for neighbor in [
                 x.checked_sub(1).map(|nx| y * rw + nx),
                 (x + 1 < rw).then_some(index + 1),
@@ -314,16 +329,21 @@ fn largest_h(pixels: &[u8], rw: usize, rh: usize, threshold: u8) -> Option<HOutl
             .into_iter()
             .flatten()
             {
-                if !visited[neighbor] && pixels[neighbor] > threshold {
+                if pixels[neighbor] <= threshold {
+                    let fraction = f64::from(pixels[index] - threshold)
+                        / f64::from(pixels[index] - pixels[neighbor]);
+                    let center = Vector2::new(x as f64, y as f64);
+                    let outside = Vector2::new((neighbor % rw) as f64, (neighbor / rw) as f64);
+                    points.push(center.lerp(&outside, fraction));
+                } else if !visited[neighbor] {
                     visited[neighbor] = true;
                     stack.push(neighbor);
                 }
             }
         }
-        if boundary || points.len() < 40 {
+        if boundary || count < 40 {
             continue;
         }
-        let count = points.len();
         if best.as_ref().is_some_and(|(size, _)| *size >= count) {
             continue;
         }
@@ -397,12 +417,7 @@ fn enclosing_rectangle(hull: &[Vector2<f64>]) -> (Vector2<f64>, Vector2<f64>, Ve
         if area < best_area {
             best_area = area;
             let middle = (min + max) * 0.5;
-            // The span measures pixel centers. Include one pixel in the fitted extent.
-            rectangle = (
-                u * middle.x + v * middle.y,
-                u * (span.x + 1.),
-                v * (span.y + 1.),
-            );
+            rectangle = (u * middle.x + v * middle.y, u * span.x, v * span.y);
         }
     }
     rectangle

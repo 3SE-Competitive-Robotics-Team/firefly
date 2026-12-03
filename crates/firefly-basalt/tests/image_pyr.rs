@@ -1,6 +1,6 @@
 use firefly_basalt::image::image_pyr::ManagedImagePyr;
 use firefly_basalt::image::image_pyr::PyramidPixel;
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use proptest::prelude::*;
 use serde_json::Value;
 

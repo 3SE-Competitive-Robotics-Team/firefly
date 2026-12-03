@@ -1,7 +1,7 @@
 //! 部署包格式：zstd 压缩的简单容器。
 //!
 //! 布局（小端）：
-//! `magic "FFPKG001" | u32 条目数 | { u16 路径长度 | 路径 | u32 权限 | u64 大小 | 内容 }*`
+//! `magic "FFPKG\0" | u32 条目数 | { u16 路径长度 | 路径 | u32 权限 | u64 大小 | 内容 }*`
 //!
 //! 只接受相对路径且不含 `..`；解包先写临时文件再改名，避免覆盖正在执行的二进制时
 //! 触发 `ETXTBSY`。
@@ -11,7 +11,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"FFPKG001";
+const MAGIC: &[u8; 6] = b"FFPKG\0";
 const MAX_ENTRIES: u32 = 4096;
 const MAX_PATH_BYTES: usize = 1024;
 const ZSTD_LEVEL: i32 = 3;
@@ -72,7 +72,7 @@ pub fn write(package: &Path, entries: &[Entry]) -> io::Result<u64> {
 /// 解包到目标目录并返回条目数。
 pub fn unpack(package: &Path, destination: &Path) -> io::Result<u32> {
     let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(File::open(package)?))?;
-    let mut magic = [0u8; 8];
+    let mut magic = [0u8; MAGIC.len()];
     decoder.read_exact(&mut magic)?;
     if &magic != MAGIC {
         return Err(invalid("not a firefly package"));

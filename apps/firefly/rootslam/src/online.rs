@@ -9,7 +9,7 @@ use firefly_basalt::{
         vio_estimator::{VioEstimatorBase, VioEstimatorFactory, VioFrameDiagnostics},
     },
 };
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_imu_initialization::GravityEstimate;
 use firefly_pubsub::{
@@ -642,7 +642,7 @@ mod config_tests {
         expected.optical_flow_rematch_stereo = true;
         expected.optical_flow_levels = 1;
         expected.optical_flow_pattern = 50;
-        expected.optical_flow_detection_grid_size = 20;
+        expected.optical_flow_detection_grid_size = 16;
         assert_eq!(live_vio_config(&parsed.vio).unwrap(), expected);
     }
 }

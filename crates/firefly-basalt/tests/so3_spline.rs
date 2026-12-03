@@ -1,7 +1,7 @@
 use firefly_basalt::spline::so3_spline::Jacobian;
 use firefly_basalt::spline::so3_spline::So3Spline;
 use firefly_basalt::utils::sophus_utils::so3_exp;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{SMatrix, Vector3};
 use serde_json::Value;
 fn check<S: BasaltScalar, const R: usize, const C: usize>(

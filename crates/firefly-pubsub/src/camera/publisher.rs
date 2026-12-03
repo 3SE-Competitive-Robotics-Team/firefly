@@ -142,6 +142,41 @@ impl StereoImagePublisher {
         })
     }
 
+    /// Extract the luminance of a packed YUYV stereo frame into the shared-memory loan.
+    /// Row padding, including optional padding after the last row, is skipped.
+    ///
+    /// # Errors
+    /// Rejects an undersized stride or truncated frame. Propagates IPC errors.
+    pub fn publish_yuyv(
+        &self,
+        timestamp: f64,
+        bytes: &[u8],
+        stride: usize,
+    ) -> Result<TraceContext> {
+        const ROW_BYTES: usize = STEREO_WIDTH * 2;
+        let required = stride
+            .checked_mul(IMAGE_HEIGHT - 1)
+            .and_then(|offset| offset.checked_add(ROW_BYTES));
+        if stride < ROW_BYTES || required.is_none_or(|size| bytes.len() < size) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "incomplete packed YUYV stereo frame",
+            ));
+        }
+        self.0.try_publish_with(|sample| {
+            sample.timestamp = timestamp;
+            for (row, output) in bytes
+                .chunks(stride)
+                .zip(sample.data.as_chunks_mut::<STEREO_WIDTH>().0)
+            {
+                for (pixel, pair) in output.iter_mut().zip(row[..ROW_BYTES].as_chunks::<2>().0) {
+                    pixel.write(pair[0]);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Pack the left and right 320 × 240 planes directly into the shared-memory loan.
     /// # Errors
     /// Propagates IPC loan and publication failures.

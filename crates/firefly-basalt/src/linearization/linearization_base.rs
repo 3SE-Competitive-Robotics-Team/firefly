@@ -8,7 +8,7 @@ use crate::{
     vi_estimator::ba_base::BundleAdjustmentBase,
     vi_estimator::landmark_database::ObservationIndex,
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 use std::collections::{BTreeSet, HashSet};
 
@@ -199,7 +199,7 @@ pub(crate) fn normal_to_square_root<S: BasaltScalar>(
 #[cfg(test)]
 mod tests {
     use super::{ObservationIndex, SelectedObservations};
-    use firefly_calibration::observation::TimeCamId;
+    use firefly_camera_models::observation::TimeCamId;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     #[test]

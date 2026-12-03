@@ -31,9 +31,9 @@ Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给
 cargo xtask sil configs/mission/hover.toml
 ```
 
-SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终参与 Pad 起降。RootSLAM 和 depth 在感知初始化阶段启动。任务文件用 `pad_hold = [0.0, 0.0, 1.0]` 设置悬停点，单位为米。验收器用该高度评分实际起飞，`altitude` 继续定义返场高度。
+SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终参与 Pad 起降。RootSLAM 和 depth 在感知初始化阶段启动。任务文件用 `pad_hold = [0.0, 0.0, 1.0]` 设置悬停点，单位为米。验收器用该高度评分实际起飞。返场时，规划器先飞到 `return_offset` 和 `altitude` 指定的位置，再到 H 中心上方的 `pad_hold[2]` 高度交给 landing。
 
-可在同一次调用中依次验收多个计划，例如 `cargo xtask sil configs/mission/square.toml configs/mission/cuboid.toml`。各架次在感知初始化阶段建立自己的 odom 坐标系。每次落稳上锁后，xtask 再提交下一项任务。若已有飞行进程占用 IPC，用 `cargo xtask processes .` 查看 PID。
+可在同一次调用中依次验收多个计划，例如 `cargo xtask sil configs/mission/square.toml configs/mission/cuboid.toml`。各架次在感知初始化阶段建立自己的 odom 坐标系。每次落稳上锁后，任务服务等到一条晚于上架结束时刻的 DISARMED 回报，再接受下一项任务。若已有飞行进程占用 IPC，用 `cargo xtask processes .` 查看 PID。
 
 `configs/mission/` 存放任务计划。棒棒糖形水平圈使用 `circle.toml`，绕机体前后轴的竖圈使用 `vertical-circle.toml`，平面和三维李萨如分别使用 `lissajous.toml` 和 `lissajous-3d.toml`。三维李萨如的最高航点是 3.2 m，复现该 HIL 任务时，板端规划器使用试飞时的 3.7 m 高度上界。
 
@@ -48,7 +48,7 @@ cargo xtask hil configs/mission/square.toml
 
 #### 离线回放历史 TAKEOFF 观测
 
-选取已封口归档和采集时钟上的起止秒数。窗口可以跨多趟任务。导出器复制下视原图，配对各帧之前的传感器样本，并提取截至窗口结束的任务 home、阶段事件。回放按开机、任务 ID、估计会话归属观测。一次旧版帧列表仍可作为单架次实验输入。
+选取已封口归档和采集时钟上的起止秒数。窗口可以跨多趟任务。导出器复制下视原图，配对各帧之前的传感器样本，并提取截至窗口结束的任务 home、阶段事件。回放按开机、任务 ID、估计会话归属观测。单架次与多架次回放都读取导出器生成的 `frames.json`。
 
 ```bash
 uv run python scripts/export_takeoff_replay.py logs/runs/log_0161 1.3 7 logs/algorithm-perf/pad-launch-1
@@ -61,7 +61,7 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 
 任务回放从归档中的起飞阶段事件计时。1.5 秒内未确认 H、跟踪后超过 0.25 秒没有连续有效观测，或 6 秒内未形成接管候选，进入相应的中止状态。导航、精降、恢复和取消关闭窗口，下一项任务重新确认。即使图像断流，回放也会在截止时刻输出一次 `kind=timeout`。
 
-在线 Pad 起飞使用 `pad_takeoff` 阶段和 FC `TRACK` 模式。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)
+在线起飞先用 FC `TAKEOFF` 爬升到 25 cm。FC 进入 HOLD 且 H 稳定后，任务进入 `pad_takeoff`，由 landing 给出 TRACK 参考。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)
 
 #### USB 看门狗
 
@@ -83,6 +83,8 @@ USB 切换先确认旧服务已停止，再装载完整的仿真 HIL 清单，�
 SIL 和 HIL 都在录制结束后逐架次评分。要重新评分，向 `target/release/firefly-verify --transport sil` 或 `--transport hil` 传入对应的运行目录。评分器将 JSON 写到标准输出，通过时返回 0。[运行归档与回放](mimir.md#录制与读取)
 
 ### 板上任务服务
+
+用 `ffctl mission status` 查看能否提交任务。任务服务需要最新的机体参数、已上锁的飞控和下视图像。下视帧的接收时间距现在须在 150 ms 内，采集时间与飞控时间之差也须在 150 ms 内。相机启动期间，`waiting` 显示 `waiting for fresh down-camera frames`。带航点的任务还需要规划器心跳。
 
 用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json` 和板端双目深度模型 `zipdepth/metric-center-fine4-640x240.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#板端模型)
 
@@ -127,7 +129,7 @@ python3 compile_landing_viplite.py
 
 标定集的 `manifest.json` 用 `frames[].image` 指定图片路径，两个导出脚本都使用 `split` 为 `train` 的帧。VIPLite 准备阶段读取模型目录中的 `fp32.onnx` 和 `manifest.json`。
 
-将工作目录 `bundle/` 下的 `h-marker.nb` 与 `viplite.json` 一起放入 `models/h-marker-yolo26n-cif-v1/`。板端 `landing --image` 可用 352×288 图像验证 VIPLite 推理。桌面 `landing --simulation --image` 使用同一检测器的 ONNX 版本进行对照。
+将工作目录 `bundle/` 下的 `h-marker.nb` 与 `viplite.json` 一起放入 `models/h-marker-yolo26n-cif/`。板端 `landing --image` 可用 352×288 图像验证 VIPLite 推理。桌面 `landing --simulation --image` 使用同一检测器的 ONNX 版本进行对照。
 
 ### ZipDepth 双目深度
 
@@ -140,7 +142,7 @@ shasum -a 256 -c docs/zipdepth-models.sha256
 
 将混合精度 A733 模型放入 `models/zipdepth/metric-center-fine4-640x240.nb`。输入 `pair` 是一张 640×240 UINT8 灰度图，每行左目在前。左右目按物理位置命名。正视差 `d = x_left − x_right`，左图每个像素在右图的 `x_left − d` 处匹配。粗匹配和 4×4 图块细化都在左侧边界屏蔽越界候选。输出为左目 320×240 FP32 轴向米制深度。[ZipDepth 源权重](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)
 
-实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。相机发布经过极线校正的 `Firefly/CameraStereo` 样本。深度进程以 15 Hz 为目标从 30 Hz 双目流选帧，将整帧复制到已绑定的 VIPLite 输入缓冲，释放 IPC 样本并刷新缓存后提交推理。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。
+实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。相机发布经过极线校正的 `Firefly/CameraStereo` 样本。实机 USB 双目发布和深度选帧均以采集时钟零点为起点。每个 30 Hz 窗口发布第一张有效双目图。每个 15 Hz 窗口覆盖两个双目窗口，深度进程选取其中第一张收到的合格帧，将整帧复制到已绑定的 VIPLite 输入缓冲，释放 IPC 样本并刷新缓存后提交推理。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。
 
 桌面 SIL 使用 `models/zipdepth/metric-center-fine4-640x240.onnx`。ONNX Runtime 接收 `pair` 为 `uint8[1,1,240,640]`，输出 `metres` 为 `float32[1,1,240,320]`。SIL 和板端共用选帧和深度发布逻辑。
 

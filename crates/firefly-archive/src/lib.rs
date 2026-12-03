@@ -20,7 +20,6 @@ pub use storage::{Segment, Stream};
 
 const MANIFEST: &str = "manifest.json";
 const SLOTS: u16 = 9999;
-const VERSION: u8 = 1;
 // Includes the atomic manifest replacement, journal checkpoints and coordination files.
 const METADATA_BUDGET: u64 = 256 * 1024;
 
@@ -101,13 +100,10 @@ enum RunState {
     Idle,
     Closed,
     Interrupted,
-    #[serde(untagged)]
-    Other(String),
 }
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
-    format: u8,
     sequence: u64,
     source: String,
     boot_id: Option<String>,
@@ -119,22 +115,16 @@ struct Manifest {
     evicted: BTreeMap<String, Eviction>,
 }
 
-/// Path to the run manifest, including timestamped archives from earlier installations.
+/// Path to the manifest shared by run producers and readers.
 #[must_use]
 pub fn manifest_path(dir: &Path) -> PathBuf {
-    let path = dir.join(MANIFEST);
-    let legacy = dir.join("run.json");
-    if !path.exists() && legacy.is_file() {
-        legacy
-    } else {
-        path
-    }
+    dir.join(MANIFEST)
 }
 
 impl Manifest {
     fn read(dir: &Path) -> io::Result<Self> {
         let value: Self = serde_json::from_reader(File::open(manifest_path(dir))?)?;
-        if value.format != VERSION || value.sequence == 0 {
+        if value.sequence == 0 {
             return Err(invalid("unknown run manifest"));
         }
         Ok(value)
@@ -341,7 +331,6 @@ impl Run {
             lock_file(&path.join(".read.lock"))?;
             lock_file(&path.join(".active.lock"))?;
             Manifest {
-                format: VERSION,
                 sequence,
                 source: source.to_owned(),
                 boot_id: boot.map(str::to_owned),
@@ -376,6 +365,23 @@ impl Run {
     #[must_use]
     pub fn rrd_target(&self) -> u64 {
         self.0.limits.rrd_segment_bytes
+    }
+
+    /// Reclaim closed runs ahead of the next RRD segment. Active writers still
+    /// acquire their own byte credits, including when all older runs are pinned.
+    /// # Errors
+    /// Returns filesystem and archive integrity errors encountered during cleanup.
+    pub fn prepare_rrd_space(&self) -> io::Result<()> {
+        let mut limits = self.0.limits.clone();
+        let ahead = self
+            .rrd_target()
+            .min(limits.max_bytes - limits.cleanup_bytes);
+        limits.cleanup_bytes += ahead;
+        let _guard = global(&self.0.runs)?;
+        match storage::make_room(&self.0.runs, None, &limits, ahead) {
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => Ok(()),
+            result => result,
+        }
     }
 
     /// Register recorder startup after acquiring the exclusive recording lease.
@@ -468,13 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn manifest_state_strings_round_trip_across_versions() {
+    fn manifest_states_roundtrip_and_reject_unknown_states() {
         for (wire, state) in [
             ("active", RunState::Active),
             ("idle", RunState::Idle),
             ("closed", RunState::Closed),
             ("interrupted", RunState::Interrupted),
-            ("future", RunState::Other("future".into())),
         ] {
             let json = serde_json::Value::from(wire);
             assert_eq!(
@@ -483,6 +488,7 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(state).unwrap(), json);
         }
+        assert!(serde_json::from_str::<RunState>(r#""other""#).is_err());
     }
 
     #[test]
@@ -502,24 +508,6 @@ mod tests {
         assert_ne!(c.path(), path);
         assert!(c.path().ends_with("log_0002"));
         assert_eq!(Manifest::read(c.path()).unwrap().sequence, 2);
-    }
-
-    #[test]
-    fn numbered_runs_follow_legacy_runs_even_if_the_clock_is_at_epoch() {
-        let root = Workspace::new("");
-        let first = root.run();
-        let numbered = first.path().to_owned();
-        drop(first);
-        let legacy = numbered.with_file_name("19700101_000000");
-        fs::rename(&numbered, &legacy).unwrap();
-        fs::rename(legacy.join(MANIFEST), legacy.join("run.json")).unwrap();
-        let mut old = Manifest::read(&legacy).unwrap();
-        old.started_ms = 0;
-        old.save(&legacy).unwrap();
-        let next = root.run();
-        assert!(next.path().ends_with("log_0001"));
-        assert_eq!(Manifest::read(next.path()).unwrap().sequence, 2);
-        assert_eq!(Manifest::read(&legacy).unwrap().started_ms, 0);
     }
 
     #[test]
@@ -554,6 +542,52 @@ mod tests {
         );
         assert!(first_path.is_dir());
         assert!(last.is_dir());
+    }
+
+    #[test]
+    fn one_quota_refill_retires_multiple_closed_runs_to_the_cleanup_target() {
+        let root = Workspace::new("max_bytes=1400000\ncleanup_bytes=700000");
+        let paths: Vec<_> = (0..5).map(|_| root.run().path().to_owned()).collect();
+        let active = root.run();
+        assert!(paths[..4].iter().all(|path| !path.exists()));
+        assert!(paths[4].exists());
+        assert!(active.path().exists());
+    }
+
+    #[test]
+    fn recording_prepares_a_segment_before_the_next_quota_refill() {
+        let root =
+            Workspace::new("max_bytes=1400000\ncleanup_bytes=700000\nrrd_segment_bytes=600000");
+        let first = root.run().path().to_owned();
+        let pinned = root.run();
+        let active = root.run();
+        let recent = root.run().path().to_owned();
+        assert!(first.exists() && recent.exists());
+        active.prepare_rrd_space().unwrap();
+        assert!(!first.exists());
+        assert!(active.path().exists() && pinned.path().exists());
+    }
+
+    #[test]
+    fn funded_rrd_keeps_writing_during_archive_maintenance() {
+        let root = Workspace::new(
+            "max_bytes=67108864\ncleanup_bytes=33554432\nrrd_segment_bytes=16777216",
+        );
+        let run = root.run();
+        let mut segment = run.rrd_segment().unwrap();
+        segment.reserve(1024).unwrap();
+        let guard = global(&run.0.runs).unwrap();
+        let (sent, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                segment.reserve(12 << 20).unwrap();
+                segment.write_all(b"funded").unwrap();
+                sent.send(()).unwrap();
+            });
+            let wrote = completed.recv_timeout(std::time::Duration::from_secs(1));
+            drop(guard);
+            assert!(wrote.is_ok());
+        });
     }
 
     #[test]

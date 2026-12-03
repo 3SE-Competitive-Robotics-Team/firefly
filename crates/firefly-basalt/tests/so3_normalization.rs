@@ -2,7 +2,7 @@ use firefly_basalt::imu::imu_types::PoseState;
 use firefly_basalt::utils::sophus_utils::so3_cast;
 use firefly_basalt::utils::sophus_utils::so3_inverse;
 use firefly_basalt::utils::sophus_utils::so3_product;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, Quaternion, SVector, Translation3, UnitQuaternion, Vector4};
 use serde_json::Value;
 fn quaternion<S: BasaltScalar>(value: &Value) -> UnitQuaternion<S> {

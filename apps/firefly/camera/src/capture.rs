@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use firefly_hal::pixel::FrameFormat;
-use firefly_pubsub::camera::FrameCadence;
 use firefly_pubsub::camera::{
     CAMERA_DOWN_TOPIC, CAMERA_STEREO_TOPIC, DOWN_HEIGHT, DOWN_SENSOR_ID, DOWN_WIDTH,
-    DownImagePublisher, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH, StereoImagePublisher,
+    DownImagePublisher, IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH, STEREO_WIDTH, StereoImagePublisher,
 };
+use firefly_pubsub::camera::{CAMERA_RIG_TOPIC, CameraRig, CaptureSlots, FrameCadence};
 use firefly_pubsub::node::create_node;
+use firefly_pubsub::publish::Publisher;
 use iceoryx2_bb_posix::clock::{ClockType, Time};
 use iceoryx2_bb_posix::signal::{FetchableSignal, SignalGuard, SignalHandler};
 use serde::Deserialize;
@@ -21,6 +22,7 @@ use v4l::{Format, FourCC};
 
 /// 默认采集缓冲数；太少容易在调度抖动时丢帧。
 const DEFAULT_BUFFERS: u32 = 4;
+const STEREO_RATE_HZ: u32 = 30;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -45,7 +47,7 @@ impl Drop for DownWorker {
     }
 }
 
-fn start_down(source: &DownSource) -> Result<DownWorker> {
+fn start_down(source: &VideoSource) -> Result<DownWorker> {
     let source = source.clone();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
@@ -53,7 +55,18 @@ fn start_down(source: &DownSource) -> Result<DownWorker> {
             let node = create_node()?;
             let publisher = DownImagePublisher::open(&node, CAMERA_DOWN_TOPIC, None)?;
             let _ = ready.send(());
-            capture_down(&source, &publisher)?;
+            let mut cadence = FrameCadence::default();
+            capture_frames(&source, DOWN_WIDTH, DOWN_HEIGHT, |stamp, bytes, stride| {
+                if cadence.admit(stamp, source.rate_hz) {
+                    let step = source.format.bytes_per_pixel();
+                    let pixels = bytes
+                        .chunks(stride)
+                        .take(DOWN_HEIGHT)
+                        .flat_map(|row| row[..DOWN_WIDTH * step].iter().step_by(step).copied());
+                    publisher.publish_pixels(stamp, DOWN_SENSOR_ID, pixels)?;
+                }
+                Ok(())
+            })?;
             Ok(())
         })();
         match result {
@@ -76,46 +89,46 @@ fn start_down(source: &DownSource) -> Result<DownWorker> {
     Ok(guard)
 }
 
-/// 下视采集流随进程持续运行，退出作用域时 Drop 执行 STREAMOFF。
-fn capture_down(source: &DownSource, publisher: &DownImagePublisher) -> Result<()> {
+fn capture_frames(
+    source: &VideoSource,
+    width: usize,
+    height: usize,
+    mut on_frame: impl FnMut(f64, &[u8], usize) -> Result<()>,
+) -> Result<()> {
     let rate = source.rate_hz;
     let device = Device::with_path(&source.device).map_err(|e| {
         Error::from(e)
             .with_operation("open camera")
             .with_context("device", &source.device)
     })?;
-    configure(&device, source.format, DOWN_WIDTH, DOWN_HEIGHT)?;
-    let format = device.format()?;
-    let row_bytes = DOWN_WIDTH * source.format.bytes_per_pixel();
-    let stride = (format.stride as usize).max(row_bytes);
+    let stride = configure(&device, source.format, width, height)
+        .map_err(|error| error.with_context("device", &source.device))?;
+    let row_bytes = width * source.format.bytes_per_pixel();
     let params = v4l::video::capture::Parameters::with_fps(rate);
     match device.set_params(&params) {
         Ok(actual) => log::info!(
-            "down camera requested {rate} FPS, driver interval {}",
+            "{} {width}×{height} {:?}, requested {rate} FPS, driver interval {}",
+            source.device,
+            source.format,
             actual.interval
         ),
-        Err(error) => log::warn!(
-            "down camera frame interval unavailable: {error}; capture-time rate gate remains active"
-        ),
+        Err(error) => log::warn!("{} frame interval unavailable: {error}", source.device),
     }
     let mut stream = MmapStream::with_buffers(&device, Type::VideoCapture, source.buffers)?;
-    stream.set_timeout(std::time::Duration::from_millis(100));
-    let mut cadence = FrameCadence::default();
+    // UVC can pause for several hundred milliseconds after its first exposure.
+    stream.set_timeout(std::time::Duration::from_secs(2));
     let mut last_stamp = f64::NEG_INFINITY;
     while RUNNING.load(Ordering::Relaxed) {
         let (bytes, metadata) = match stream.next() {
             Ok(frame) => frame,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
+            Err(_) if !RUNNING.load(Ordering::Relaxed) => break,
+            // v4l 0.14 queues the previous buffer before dequeue. After an
+            // interrupted dequeue the stream must be reopened with fresh buffers.
+            Err(error) => {
+                return Err(Error::from(error)
+                    .with_operation("capture frame")
+                    .with_context("device", &source.device));
             }
-            Err(error) => return Err(error.into()),
         };
         if metadata.flags.contains(v4l::buffer::Flags::ERROR) {
             continue;
@@ -126,7 +139,7 @@ fn capture_down(source: &DownSource, publisher: &DownImagePublisher) -> Result<(
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "down camera requires V4L2 CLOCK_MONOTONIC capture timestamps",
+                "camera requires V4L2 CLOCK_MONOTONIC capture timestamps",
             ));
         }
         let stamp = metadata.timestamp.sec as f64 + metadata.timestamp.usec as f64 * 1e-6;
@@ -135,26 +148,17 @@ fn capture_down(source: &DownSource, publisher: &DownImagePublisher) -> Result<(
         };
         if !stamp.is_finite()
             || stamp <= last_stamp
-            || bytes.len() < (DOWN_HEIGHT - 1) * stride + row_bytes
+            || bytes.len() < (height - 1) * stride + row_bytes
         {
             continue;
         }
-        if !cadence.admit(stamp, rate) {
-            continue;
-        }
         last_stamp = stamp;
-        let step = source.format.bytes_per_pixel();
-        let pixels = bytes
-            .chunks(stride)
-            .take(DOWN_HEIGHT)
-            .flat_map(|row| row[..row_bytes].iter().step_by(step).copied());
-        publisher.publish_pixels(stamp, DOWN_SENSOR_ID, pixels)?;
+        on_frame(stamp, bytes, stride)?;
     }
     Ok(())
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     /// 图像宽度（像素）；必须与消息布局一致。
     #[serde(default = "default_width")]
@@ -162,10 +166,17 @@ struct Config {
     /// 图像高度（像素）；必须与消息布局一致。
     #[serde(default = "default_height")]
     height: u32,
-    left: Source,
-    right: Source,
+    #[serde(flatten)]
+    inputs: StereoInputs,
     #[serde(default)]
-    down: Option<DownSource>,
+    down: Option<VideoSource>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StereoInputs {
+    Packed { stereo: VideoSource },
+    Separate { left: Source, right: Source },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -178,10 +189,10 @@ struct Source {
     buffers: u32,
 }
 
-/// OV2640 下视采集与请求帧率上界。
+/// 带采集时间戳的单节点输入。
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DownSource {
+struct VideoSource {
     device: String,
     #[serde(default = "default_format")]
     format: FrameFormat,
@@ -224,13 +235,23 @@ fn validate(config: &Config) -> firefly_error::Result<()> {
             config.width, config.height
         ));
     }
-    for (name, source) in [("left", &config.left), ("right", &config.right)] {
-        if source.format == FrameFormat::Z16 {
-            return invalid(format!("{name} 是灰度相机，不能配置 z16"));
+    if let StereoInputs::Separate { left, right } = &config.inputs {
+        for (name, source) in [("left", left), ("right", right)] {
+            if source.format == FrameFormat::Z16 {
+                return invalid(format!("{name} 是灰度相机，不能配置 z16"));
+            }
+            if source.buffers == 0 {
+                return invalid(format!("{name} 的 buffers 必须为正"));
+            }
         }
-        if source.buffers == 0 {
-            return invalid(format!("{name} 的 buffers 必须为正"));
-        }
+    }
+    if let StereoInputs::Packed { stereo } = &config.inputs
+        && (stereo.format != FrameFormat::Yuyv
+            || stereo.device.is_empty()
+            || stereo.buffers == 0
+            || stereo.rate_hz != STEREO_RATE_HZ)
+    {
+        return invalid("packed stereo requires a YUYV device, capture buffers and 30 Hz".into());
     }
     if let Some(source) = &config.down
         && (source.format == FrameFormat::Z16
@@ -247,8 +268,6 @@ fn validate(config: &Config) -> firefly_error::Result<()> {
 pub fn run(config_path: &Path) -> Result<()> {
     let config: Config =
         firefly_config::startup(config_path, firefly_observability::init, validate)?;
-    let width = config.width as usize;
-    let height = config.height as usize;
 
     let _signal_guard: SignalGuard = SignalHandler::register_multiple_signals(
         &vec![FetchableSignal::Interrupt, FetchableSignal::Terminate],
@@ -262,48 +281,26 @@ pub fn run(config_path: &Path) -> Result<()> {
     let log_ipc = firefly_observability::init_ipc(&node, "camera");
     let down = config.down.as_ref().map(start_down).transpose()?;
     let stereo = StereoImagePublisher::open(&node, CAMERA_STEREO_TOPIC, Some(2))?;
-    log::info!(
-        "相机源：左目 {} / 右目 {}（{width}×{height}）",
-        config.left.device,
-        config.right.device
-    );
-
-    let left_dev = Device::with_path(&config.left.device).map_err(|e| {
-        Error::from(e)
-            .with_operation("open camera")
-            .with_context("device", &config.left.device)
-    })?;
-    let left_stride = configure(&left_dev, config.left.format, width, height)?;
-    let mut left_stream =
-        MmapStream::with_buffers(&left_dev, Type::VideoCapture, config.left.buffers)?;
-
-    let right_dev = Device::with_path(&config.right.device).map_err(|e| {
-        Error::from(e)
-            .with_operation("open camera")
-            .with_context("device", &config.right.device)
-    })?;
-    let right_stride = configure(&right_dev, config.right.format, width, height)?;
-    let mut right_stream =
-        MmapStream::with_buffers(&right_dev, Type::VideoCapture, config.right.buffers)?;
-
-    left_stream.set_timeout(std::time::Duration::from_millis(100));
-    right_stream.set_timeout(std::time::Duration::from_millis(100));
-    let mut left_gray = Vec::new();
-    let mut right_gray = Vec::new();
-
-    while RUNNING.load(Ordering::Relaxed) {
-        let stamp = monotonic_seconds()?;
-        let left = read_gray(&mut left_stream, &config.left, left_stride, &mut left_gray)?;
-        let right = read_gray(
-            &mut right_stream,
-            &config.right,
-            right_stride,
-            &mut right_gray,
-        )?;
-        if let (Some(left), Some(right)) = (left, right) {
-            stereo.publish_planes(stamp, left, right)?;
+    let rig = Publisher::retained(&node, CAMERA_RIG_TOPIC)?;
+    rig.publish(CameraRig::nominal(down.is_some()))?;
+    log::info!("CameraRig published using nominal RootSLAM geometry");
+    match &config.inputs {
+        StereoInputs::Packed { stereo: source } => {
+            let mut slots = CaptureSlots::<STEREO_RATE_HZ>::default();
+            capture_frames(
+                source,
+                STEREO_WIDTH,
+                IMAGE_HEIGHT,
+                |stamp, bytes, stride| {
+                    if slots.admit(stamp) {
+                        stereo.publish_yuyv(stamp, bytes, stride)?;
+                        firefly_observability::pump_log_ipc(&log_ipc);
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        firefly_observability::pump_log_ipc(&log_ipc);
+        StereoInputs::Separate { left, right } => capture_separate(left, right, &stereo, &log_ipc)?,
     }
     if let Some(down) = down {
         let result = down.finish();
@@ -312,6 +309,59 @@ pub fn run(config_path: &Path) -> Result<()> {
     }
     log::info!("收到终止信号，相机源退出");
     firefly_observability::pump_log_ipc(&log_ipc);
+    Ok(())
+}
+
+fn capture_separate(
+    left_source: &Source,
+    right_source: &Source,
+    stereo: &StereoImagePublisher,
+    log_ipc: &firefly_observability::LogIpc,
+) -> Result<()> {
+    let (width, height) = (IMAGE_WIDTH, IMAGE_HEIGHT);
+    log::info!(
+        "相机源：左目 {} / 右目 {}（{width}×{height}）",
+        left_source.device,
+        right_source.device
+    );
+
+    let left_dev = Device::with_path(&left_source.device).map_err(|e| {
+        Error::from(e)
+            .with_operation("open camera")
+            .with_context("device", &left_source.device)
+    })?;
+    let left_stride = configure(&left_dev, left_source.format, width, height)?;
+    let mut left_stream =
+        MmapStream::with_buffers(&left_dev, Type::VideoCapture, left_source.buffers)?;
+
+    let right_dev = Device::with_path(&right_source.device).map_err(|e| {
+        Error::from(e)
+            .with_operation("open camera")
+            .with_context("device", &right_source.device)
+    })?;
+    let right_stride = configure(&right_dev, right_source.format, width, height)?;
+    let mut right_stream =
+        MmapStream::with_buffers(&right_dev, Type::VideoCapture, right_source.buffers)?;
+
+    left_stream.set_timeout(std::time::Duration::from_millis(100));
+    right_stream.set_timeout(std::time::Duration::from_millis(100));
+    let mut left_gray = Vec::new();
+    let mut right_gray = Vec::new();
+
+    while RUNNING.load(Ordering::Relaxed) {
+        let stamp = monotonic_seconds()?;
+        let left = read_gray(&mut left_stream, left_source, left_stride, &mut left_gray)?;
+        let right = read_gray(
+            &mut right_stream,
+            right_source,
+            right_stride,
+            &mut right_gray,
+        )?;
+        if let (Some(left), Some(right)) = (left, right) {
+            stereo.publish_planes(stamp, left, right)?;
+        }
+        firefly_observability::pump_log_ipc(log_ipc);
+    }
     Ok(())
 }
 
@@ -399,6 +449,17 @@ mod tests {
         let raw = include_str!("../../../../configs/camera.toml");
         let config: Config = toml::from_str(raw).expect("configs/camera.toml");
         validate(&config).expect("valid camera config");
+        assert!(matches!(config.inputs, StereoInputs::Packed { .. }));
+    }
+
+    #[test]
+    fn separate_sources_remain_supported_and_mixed_inputs_are_rejected() {
+        let separate = "[left]\ndevice='left'\n[right]\ndevice='right'\n";
+        let config: Config = toml::from_str(separate).unwrap();
+        validate(&config).unwrap();
+        let packed = include_str!("../../../../configs/camera.toml");
+        assert!(toml::from_str::<Config>(&format!("{separate}{packed}")).is_err());
+        assert!(toml::from_str::<Config>(&format!("unknown=1\n{packed}")).is_err());
     }
 
     #[test]

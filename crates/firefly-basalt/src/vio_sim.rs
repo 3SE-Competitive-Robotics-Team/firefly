@@ -10,9 +10,9 @@ use crate::{
     utils::{sim_utils::SimObservations, vio_config::VioConfig},
     vi_estimator::vio_estimator::{VioEstimatorBase, VioEstimatorFactory, VioWorkerOutputs},
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::image::image::ManagedImage;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::image::image::ManagedImage;
+use firefly_camera_models::observation::TimeCamId;
 use nalgebra::{Isometry3, Vector2, Vector3, Vector4};
 use serde::{Serialize, ser::SerializeMap};
 use std::{

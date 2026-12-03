@@ -1,4 +1,4 @@
-# firefly-calibration
+# firefly-camera-models
 
 This crate provides camera models, image buffers, calibration data, frame and
 camera identifiers, and Euclidean splines.

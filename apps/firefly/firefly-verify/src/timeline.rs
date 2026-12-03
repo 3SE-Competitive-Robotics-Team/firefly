@@ -36,55 +36,63 @@ pub(super) fn rows<'a>(events: &'a [Event], kind: &'a str) -> impl Iterator<Item
     events.iter().filter(move |(_, row)| row["kind"] == kind)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum EventPhase {
-    Native(firefly_mission::Phase),
-    Legacy(&'static str),
-}
-
-impl EventPhase {
-    fn matches(self, observed: &Value) -> bool {
-        match self {
-            Self::Native(phase) => {
-                firefly_mission::Phase::deserialize(observed).ok() == Some(phase)
-            }
-            Self::Legacy(name) => observed.as_str() == Some(name),
+fn report_interruption(observed: &[&Event], name: &str, last: &Value, report: &mut Report) {
+    let terminal_reason = last["reason"].as_str().unwrap_or("reason missing");
+    let mut failure = format!("mission ended in {name}: {terminal_reason}");
+    if let Some((timestamp, phase)) = observed
+        .iter()
+        .copied()
+        .find(|(_, phase)| phase["reason"].as_str().is_some_and(|s| !s.is_empty()))
+    {
+        report.metrics.insert(
+            "first_reported_reason".into(),
+            super::json!({
+                "timestamp": timestamp,
+                "phase": phase["name"],
+                "reason": phase["reason"],
+            }),
+        );
+        if let (Some(stage), Some(reason)) = (phase["name"].as_str(), phase["reason"].as_str())
+            && reason != terminal_reason
+        {
+            failure = format!("first reported in {stage}: {reason}; {failure}");
         }
     }
+    report.check(false, failure);
 }
 
-type PhaseLayout = Vec<(EventPhase, Option<&'static str>)>;
+type PhaseLayout = Vec<(firefly_mission::Phase, Option<&'static str>)>;
 fn pad_layout(arrivals: &[Arrival], flight: bool, split_return: bool) -> PhaseLayout {
-    use EventPhase::Native;
     use firefly_mission::Phase::{
         Arm, Complete, Dwell, Flight, Ground, PadApproach, PadLand, PadTakeoff, Return,
-        SensingInit, WaypointStop,
+        SensingInit, Takeoff, WaypointStop,
     };
     let mut layout = vec![
-        (Native(Arm), None),
-        (Native(PadTakeoff), Some("takeoff")),
-        (Native(SensingInit), Some("sensing")),
+        (Arm, None),
+        (Takeoff, Some("takeoff")),
+        (PadTakeoff, None),
+        (SensingInit, Some("sensing")),
     ];
     if flight {
         if arrivals.is_empty() {
-            layout.push((Native(Flight), Some("flight")));
+            layout.push((Flight, Some("flight")));
         }
         for arrival in arrivals {
-            layout.push((Native(Flight), Some("waypoint")));
+            layout.push((Flight, Some("waypoint")));
             if *arrival == Arrival::Stop {
-                layout.push((Native(WaypointStop), None));
-                layout.push((Native(Dwell), Some("waypoint_hover")));
+                layout.push((WaypointStop, None));
+                layout.push((Dwell, Some("waypoint_hover")));
             }
         }
     }
     if split_return {
-        layout.push((Native(Return), Some("return")));
+        layout.push((Return, Some("return")));
     }
     layout.extend([
-        (Native(PadApproach), Some("pad_approach")),
-        (Native(PadLand), Some("land")),
-        (Native(Ground), None),
-        (Native(Complete), Some("complete")),
+        (PadApproach, Some("pad_approach")),
+        (PadLand, Some("land")),
+        (Ground, None),
+        (Complete, Some("complete")),
     ]);
     layout
 }
@@ -113,7 +121,14 @@ fn pad_windows(
         Some("sensing_timeout") => false,
         _ => true,
     });
-    report.check(flew, "mission did not complete sensing initialization");
+    report.check(
+        flew,
+        if sensing {
+            "mission entered sensing initialization but never entered flight"
+        } else {
+            "mission never entered sensing initialization or flight"
+        },
+    );
     let split_return = observed.iter().any(|e| e.1["name"] == "return");
     pad_layout(arrivals, flew, split_return)
 }
@@ -163,66 +178,28 @@ fn check_handovers(events: &[Event], phases: &BTreeMap<&str, Phase>, report: &mu
     );
 }
 
-fn pad_return_phases(
-    events: &[Event],
-    settings: &Value,
-    phases: &mut BTreeMap<&str, Phase>,
-    report: &mut Report,
-) {
-    if settings["pad_contract"]
-        .as_u64()
-        .is_some_and(|version| version >= 2)
-    {
-        check_handovers(events, phases, report);
-    }
-    if !phases.contains_key("return") {
-        phases.insert("return", phases["pad_approach"].clone());
-    }
-}
-
-fn layout(native: bool, round: bool, precision: bool, arrivals: &[Arrival]) -> PhaseLayout {
-    use EventPhase::Native;
+fn layout(round: bool, precision: bool, arrivals: &[Arrival]) -> PhaseLayout {
     use firefly_mission::Phase::{
         Acquire, Arm, Complete, Dwell, Ground, Hold, Hover, Land, Navigate, Takeoff,
     };
-    let name = |phase, legacy| {
-        if native {
-            Native(phase)
-        } else {
-            EventPhase::Legacy(legacy)
-        }
-    };
-    let mut layout = Vec::new();
-    if native {
-        layout.push((Native(Arm), None));
-    }
-    layout.push((name(Takeoff, "takeoff"), Some("takeoff")));
-    if native {
-        layout.push((Native(Hover), None));
-    }
+    let mut layout = vec![(Arm, None), (Takeoff, Some("takeoff")), (Hover, None)];
     if round {
         for arrival in arrivals {
-            layout.push((name(Navigate, "waypoint"), Some("waypoint")));
+            layout.push((Navigate, Some("waypoint")));
             if *arrival == Arrival::Stop {
-                if native {
-                    layout.push((Native(Hold), None));
-                }
-                layout.push((name(Dwell, "waypoint_hover"), Some("waypoint_hover")));
+                layout.push((Hold, None));
+                layout.push((Dwell, Some("waypoint_hover")));
             }
         }
-        layout.push((name(Navigate, "return"), Some("return")));
-        if native {
-            layout.extend([(Native(Hold), None), (Native(Dwell), None)]);
-        }
+        layout.push((Navigate, Some("return")));
+        layout.extend([(Hold, None), (Dwell, None)]);
     }
     if precision {
-        layout.push((name(Acquire, "acquire"), Some("acquire")));
+        layout.push((Acquire, Some("acquire")));
     }
-    layout.push((name(Land, "land"), Some("land")));
-    if native {
-        layout.push((Native(Ground), None));
-    }
-    layout.push((name(Complete, "complete"), Some("complete")));
+    layout.push((Land, Some("land")));
+    layout.push((Ground, None));
+    layout.push((Complete, Some("complete")));
     layout
 }
 
@@ -230,23 +207,17 @@ fn observed_windows(
     layout: PhaseLayout,
     observed: &[&Event],
     arrivals: &[Arrival],
-    native: bool,
     report: &mut Report,
 ) -> Option<Vec<(&'static str, Phase)>> {
     use firefly_mission::Phase::{Dwell, Flight, Hold, Navigate, WaypointStop};
     if layout.len() != observed.len()
-        || !layout
-            .iter()
-            .zip(observed)
-            .all(|((name, _), e)| name.matches(&e.1["name"]))
+        || !layout.iter().zip(observed).all(|((name, _), e)| {
+            firefly_mission::Phase::deserialize(&e.1["name"]).ok() == Some(*name)
+        })
     {
         report.check(
             false,
-            if native {
-                "native phase sequence is incomplete or out of order"
-            } else {
-                "mission phase sequence is incomplete or out of order"
-            },
+            "mission phase sequence is incomplete or out of order",
         );
         return None;
     }
@@ -258,16 +229,13 @@ fn observed_windows(
             index: row["index"].as_u64(),
             goal: vec3(&row["goal"]),
         };
-        if matches!(
-            name,
-            EventPhase::Native(Flight | Navigate | Hold | WaypointStop | Dwell)
-        ) {
+        if matches!(name, Flight | Navigate | Hold | WaypointStop | Dwell) {
             report.check(
                 p.index == Some(cursor as u64),
                 "phase refers to the wrong waypoint",
             );
-            if name == EventPhase::Native(Dwell)
-                || (matches!(name, EventPhase::Native(Navigate | Flight))
+            if name == Dwell
+                || (matches!(name, Navigate | Flight)
                     && arrivals.get(cursor) == Some(&Arrival::Pass))
             {
                 cursor += 1;
@@ -292,7 +260,6 @@ fn waypoint_legs(
     let count = settings["waypoint_count"].as_u64();
     let start = timeline.start;
     let phases = &timeline.phases;
-    let native = settings.get("mission_id").is_some() && settings.get("flight_id").is_some();
     let mut legs = Vec::new();
     report.check(
         planned.len() as u64 == count?
@@ -325,11 +292,7 @@ fn waypoint_legs(
             Some([x, y]) => Some(Vec3::new(number(x), number(y), altitude)),
             _ => vec3(&w["offset"]),
         };
-        let ceiling = if native || settings["shape"] == "cuboid" {
-            3.3
-        } else {
-            altitude
-        };
+        let ceiling = 3.3;
         report.check(
             goal.is_some_and(|v| v.iter().all(|x| x.is_finite()) && (0.5..=ceiling).contains(&v.z)),
             "invalid declared waypoint offset",
@@ -409,37 +372,28 @@ impl Timeline {
             report.check(false, "invalid waypoint arrival mode");
             return None;
         };
-        let native = settings.get("mission_id").is_some() && settings.get("flight_id").is_some();
         let precision = settings["precision_land"] == true;
         let mut observed: Vec<_> = rows(data.events, "phase").collect();
         let pad = observed.iter().any(|e| e.1["name"] == "pad_takeoff");
-        if native {
-            if let Some((_, last)) = observed.last()
-                && let Some(name @ ("recover" | "needs_operator" | "interrupted")) =
-                    last["name"].as_str()
-            {
-                report.check(
-                    false,
-                    format!(
-                        "mission ended in {name}: {}",
-                        last["reason"].as_str().unwrap_or("reason missing")
-                    ),
-                );
-                return None;
-            }
-            if let Some(cfg) = data.source.capture.as_object() {
-                settings.as_object_mut()?.extend(cfg.clone());
-            }
+        if let Some((_, last)) = observed.last()
+            && let Some(name @ ("recover" | "needs_operator" | "interrupted")) =
+                last["name"].as_str()
+        {
+            report_interruption(&observed, name, last, report);
+            return None;
+        }
+        if let Some(cfg) = data.source.capture.as_object() {
+            settings.as_object_mut()?.extend(cfg.clone());
         }
         let layout = if pad {
             pad_windows(&mut observed, &arrivals, &mut home, report)
         } else {
-            layout(native, round, precision, &arrivals)
+            layout(round, precision, &arrivals)
         };
-        let decoded = observed_windows(layout, &observed, &arrivals, native, report)?;
-        let mut phases: BTreeMap<_, _> = decoded.iter().cloned().collect();
+        let decoded = observed_windows(layout, &observed, &arrivals, report)?;
+        let phases: BTreeMap<_, _> = decoded.iter().cloned().collect();
         if pad && round {
-            pad_return_phases(data.events, &settings, &mut phases, report);
+            check_handovers(data.events, &phases, report);
         }
         let windows: Vec<_> = decoded.into_iter().map(|(_, phase)| phase).collect();
         let mut timeline = Self {
@@ -464,6 +418,52 @@ impl Timeline {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovery_and_terminal_reasons_survive_the_same_fc_timestamp() {
+        let recovery = (153.74, json!({"name":"recover","reason":"FC left takeoff"}));
+        let terminal = (
+            153.74,
+            json!({"name":"needs_operator","reason":"disarm unconfirmed"}),
+        );
+        let mut report = Report::default();
+        report_interruption(
+            &[&recovery, &terminal],
+            "needs_operator",
+            &terminal.1,
+            &mut report,
+        );
+        assert_eq!(
+            report.metrics["first_reported_reason"],
+            json!({"timestamp":153.74,"phase":"recover","reason":"FC left takeoff"})
+        );
+        assert_eq!(
+            report.failures,
+            [
+                "first reported in recover: FC left takeoff; mission ended in needs_operator: disarm unconfirmed"
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_flight_phase_reports_whether_sensing_started() {
+        let takeoff = (1., json!({"name":"pad_takeoff"}));
+        let sensing = (2., json!({"name":"sensing_init"}));
+        for (mut phases, expected) in [
+            (
+                vec![&takeoff],
+                "mission never entered sensing initialization or flight",
+            ),
+            (
+                vec![&takeoff, &sensing],
+                "mission entered sensing initialization but never entered flight",
+            ),
+        ] {
+            let mut report = Report::default();
+            pad_windows(&mut phases, &[], &mut Value::Null, &mut report);
+            assert_eq!(report.failures, [expected]);
+        }
+    }
 
     #[test]
     fn waypoint_evidence_requires_the_consumed_odom_goal_for_handover() {

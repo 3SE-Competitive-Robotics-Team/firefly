@@ -10,7 +10,7 @@ Source distributions include this directory and the repository README.
 | `apps/firefly/rootslam` | BSD-3-Clause | [RootSLAM](apps/rootslam/LICENSE) |
 | ZipDepth ONNX and A733 models | MIT | [license](apps/zipdepth/LICENSE), [upstream checkpoint](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints) |
 | `firefly-basalt` | BSD-3-Clause, MPL-2.0, MIT | [summary](crates/firefly-basalt/LICENSE), [BSD-3-Clause](crates/firefly-basalt/LICENSE-BSD-3-Clause), [MPL-2.0](crates/firefly-basalt/LICENSE-MPL-2.0), [MIT](crates/firefly-basalt/LICENSE-MIT) |
-| `firefly-calibration` | BSD-3-Clause, MIT | [BSD-3-Clause](crates/firefly-calibration/LICENSE), [Pangolin MIT](crates/firefly-calibration/LICENSE-MIT-PANGOLIN) |
+| `firefly-camera-models` | BSD-3-Clause, MIT | [BSD-3-Clause](crates/firefly-camera-models/LICENSE), [Pangolin MIT](crates/firefly-camera-models/LICENSE-MIT-PANGOLIN) |
 | `firefly-opengv` | BSD-style license and MPL-2.0 | [OpenGV notice](crates/firefly-opengv/License.txt) |
 | `firefly-rootslam-mapping` | BSD-3-Clause, MIT | [BSD-3-Clause](crates/firefly-rootslam-mapping/LICENSE), [MIT](crates/firefly-rootslam-mapping/LICENSE-MIT) |
 | `firefly-map` | MIT OR Apache-2.0 for the map core, GPL-3.0-only for the optional `depth` module and its EGO reference | [EGO-Planner-v2](crates/firefly-map/LICENSE-EGO) |

@@ -51,7 +51,35 @@ pub struct CameraCalibration {
 pub struct CameraRig {
     pub left: CameraCalibration,
     pub right: CameraCalibration,
+    /// All fields are zero when the capture source has no down camera.
     pub down: CameraCalibration,
+}
+
+impl CameraRig {
+    /// Design geometry shared with online VIO. Optical poses map RDF into body FLU.
+    #[must_use]
+    pub fn nominal(with_down: bool) -> Self {
+        use firefly_base::{FrameId, rig};
+
+        let camera = |width, height, frame| {
+            let mounting = rig::body_from_optical(frame);
+            CameraCalibration {
+                resolution: [width as u32, height as u32],
+                intrinsics: rig::nominal_intrinsics(width, height),
+                translation: mounting.isometry().translation.vector.into(),
+                rotation_xyzw: mounting.isometry().rotation.coords.into(),
+            }
+        };
+        Self {
+            left: camera(IMAGE_WIDTH, IMAGE_HEIGHT, FrameId::LEFT_CAMERA),
+            right: camera(IMAGE_WIDTH, IMAGE_HEIGHT, FrameId::RIGHT_CAMERA),
+            down: if with_down {
+                camera(DOWN_WIDTH, DOWN_HEIGHT, FrameId::DOWN_CAMERA)
+            } else {
+                CameraCalibration::default()
+            },
+        }
+    }
 }
 
 pub const IMAGE_WIDTH: usize = 320;
@@ -219,7 +247,34 @@ mod tests {
         );
         assert_eq!(copied_left, left);
         assert_eq!(copied_right, right);
+        drop(pair);
         assert!(subscriber.receive().unwrap().is_none());
+        let stride = STEREO_WIDTH * 2 + 8;
+        let mut yuyv = vec![173; stride * IMAGE_HEIGHT - 8];
+        for (row, pixels) in yuyv
+            .chunks_mut(stride)
+            .zip(packed.data.as_chunks::<STEREO_WIDTH>().0)
+        {
+            for (pair, y) in row.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                pair[0] = *y;
+            }
+        }
+        assert!(
+            publisher
+                .publish_yuyv(3., &yuyv[..yuyv.len() - 1], stride)
+                .is_err()
+        );
+        assert!(
+            publisher
+                .publish_yuyv(3., &yuyv, STEREO_WIDTH * 2 - 1)
+                .is_err()
+        );
+        assert_eq!(events.drain().unwrap(), 0);
+        publisher.publish_yuyv(3., &yuyv, stride).unwrap();
+        assert_eq!(events.drain().unwrap(), 1);
+        let received = subscriber.receive().unwrap().unwrap();
+        assert_eq!(received.timestamp, 3.);
+        assert_eq!(received.data.as_slice(), packed.data.as_slice());
         assert_eq!(std::mem::size_of::<StereoImageMessage>(), 153_608);
         assert_eq!(std::mem::offset_of!(StereoImageMessage, data), 8);
         assert_eq!(std::mem::size_of::<StereoSlot>(), 153_608);
@@ -308,6 +363,24 @@ mod tests {
     }
 }
 
+/// Selects the first available frame in each window measured from capture-clock zero.
+#[derive(Default)]
+pub struct CaptureSlots<const HZ: u32> {
+    last: Option<f64>,
+}
+
+impl<const HZ: u32> CaptureSlots<HZ> {
+    pub fn admit(&mut self, timestamp: f64) -> bool {
+        const { assert!(HZ > 0) };
+        let slot = (timestamp * f64::from(HZ)).floor();
+        if !slot.is_finite() || timestamp < 0. || self.last.is_some_and(|last| slot <= last) {
+            return false;
+        }
+        self.last = Some(slot);
+        true
+    }
+}
+
 /// 采集时间域的节拍；容纳 1ms 测量时钟量化，保留相位并跳过停顿后的积压拍。
 #[derive(Default)]
 pub struct FrameCadence {
@@ -359,7 +432,38 @@ impl FrameCadence {
 
 #[cfg(test)]
 mod cadence_tests {
-    use super::FrameCadence;
+    use super::{CaptureSlots, FrameCadence};
+
+    #[test]
+    fn nested_capture_windows_select_the_same_original_frames() {
+        let mut direct = CaptureSlots::<15>::default();
+        let mut camera = CaptureSlots::<30>::default();
+        let mut depth = CaptureSlots::<15>::default();
+        let times = [
+            f64::NAN,
+            -0.1,
+            f64::INFINITY,
+            0.031,
+            0.042,
+            0.066,
+            0.067,
+            0.067,
+            0.05,
+            0.099,
+            0.132,
+            0.134,
+            1.130,
+            1.131,
+            1.134,
+        ];
+        let selected: Vec<_> = times.into_iter().filter(|&t| direct.admit(t)).collect();
+        let cascaded: Vec<_> = times
+            .into_iter()
+            .filter(|&t| camera.admit(t) && depth.admit(t))
+            .collect();
+        assert_eq!(selected, [0.031, 0.067, 0.134, 1.130, 1.134]);
+        assert_eq!(cascaded, selected);
+    }
     #[test]
     fn cadence_caps_30_hz_source_at_15_without_catchup() {
         let mut cadence = FrameCadence::default();

@@ -12,8 +12,8 @@ use crate::{
     },
     vi_estimator::ba_base::BundleAdjustmentBase,
 };
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Matrix4, SMatrix};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};

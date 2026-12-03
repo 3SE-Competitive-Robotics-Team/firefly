@@ -4,7 +4,7 @@ pub const LANDING_TARGET_TOPIC: &str = "Firefly/LandingTarget";
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, ZeroCopySend)]
-#[type_name("FireflyLandingTargetMessageV2")]
+#[type_name("FireflyLandingTargetMessage")]
 pub struct LandingTargetMessage {
     pub timestamp: f64,
     pub session: u64,
@@ -178,7 +178,7 @@ impl PadPhase {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, ZeroCopySend)]
-#[type_name("FireflyLandingStatusMessageV2")]
+#[type_name("FireflyLandingStatusMessage")]
 pub struct LandingStatusMessage {
     pub timestamp: f64,
     pub phase: u8,

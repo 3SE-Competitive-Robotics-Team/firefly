@@ -5,10 +5,10 @@ use crate::utils::{
     ba_utils::{compute_rel_pose, linearize_point},
     imu_types::{AbsOrderMap, MargLinData, PoseStateWithLin, PoseVelBiasStateWithLin},
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::stereographic_param::StereographicParam;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::stereographic_param::StereographicParam;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{
     DMatrix, DVector, Isometry3, Matrix4, SMatrix, SVector, Translation3, Vector2, Vector3, Vector4,
 };

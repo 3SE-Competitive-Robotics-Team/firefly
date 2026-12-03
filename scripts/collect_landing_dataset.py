@@ -74,7 +74,7 @@ def render_masks(manifest):
     from mathutils import Quaternion,Vector
     metadata=json.loads(manifest.read_text())
     output=manifest.parent
-    raw=ROOT/"models/rmuc2027/v1.0.0/derived/raw/field_raw.npz"
+    raw=ROOT/"models/rmuc2027/derived/raw/field_raw.npz"
     if digest(raw)!=RAW_SHA256:raise ValueError("Review H part identities for changed CAD")
     data=np.load(raw)
     vertices,faces,parts,colors=(data[k] for k in ("vertices","faces","part","face_colors"))

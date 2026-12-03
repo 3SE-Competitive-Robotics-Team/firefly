@@ -397,20 +397,33 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_peer_reports_received_and_expected_versions() {
+    fn handshake_carries_role_session_and_endpoint_status() {
+        use crate::protocol::{Hello, HelloAck, ROLE_HOST};
+        let hello = Message::Hello(Hello {
+            role: ROLE_HOST,
+            session: 17,
+        });
+        let ack = Message::HelloAck(HelloAck {
+            status: 0,
+            board_session: 25,
+            uptime_s: 1.5,
+        });
+        assert_eq!(hello.encode().len(), 9);
+        assert_eq!(ack.encode().len(), 17);
+        roundtrip(&hello, 17);
+        roundtrip(&ack, 25);
+    }
+
+    #[test]
+    fn malformed_header_length_is_rejected() {
         let mut bytes = Vec::new();
         FrameWriter::new(&mut bytes)
             .write_message(&Message::Ping(7))
             .unwrap();
-        bytes[4..6].copy_from_slice(&(crate::protocol::VERSION - 1).to_le_bytes());
+        bytes[6..8].copy_from_slice(&0_u16.to_le_bytes());
         let error = FrameReader::new(bytes.as_slice()).read_frame().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("expected {}", crate::protocol::VERSION))
-        );
-        assert!(error.to_string().contains("deploy both peers"));
+        assert_eq!(error.to_string(), "frame header length");
     }
 
     struct PauseOnce {
@@ -488,11 +501,11 @@ mod tests {
     }
 
     #[test]
-    fn old_protocol_frames_are_rejected_before_decoding() {
+    fn unknown_message_kind_is_rejected_before_decoding() {
         let mut writer = FrameWriter::new(Vec::new());
         writer.write_message(&Message::Ping(123)).unwrap();
         let mut bytes = writer.into_inner();
-        bytes[4..6].copy_from_slice(&(crate::protocol::VERSION - 1).to_le_bytes());
+        bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
         let error = FrameReader::new(bytes.as_slice()).read_frame().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -505,6 +518,7 @@ mod tests {
             position_y: -2.0,
             position_z: 3.0,
             yaw: 1.25,
+            max_drop_below_goal_m: 0.4,
             has_yaw: 1,
             ..Default::default()
         });
@@ -513,6 +527,7 @@ mod tests {
         };
         assert_eq!(decoded.yaw, 1.25);
         assert_eq!(decoded.has_yaw, 1);
+        assert_eq!(decoded.max_drop_below_goal_m, 0.4);
         let pass = Message::Goal(firefly_pubsub::goal::GoalMessage {
             arrival: firefly_pubsub::goal::PASS,
             next_position: [3., 2., 1.],

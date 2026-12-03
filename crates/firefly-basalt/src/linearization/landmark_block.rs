@@ -1,4 +1,4 @@
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Matrix4, SMatrix};
 
 #[derive(Clone, Debug)]

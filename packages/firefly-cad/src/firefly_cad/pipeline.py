@@ -96,16 +96,17 @@ def validate_assets(raw: Path, visual: Path, collision: Path, map_path: Path) ->
     report = json.loads(collision.read_text())
     boxes = np.asarray(report["boxes"])
     resolution = report["res"]
-    header = map_path.read_text().splitlines()
-    if (header[0] != "FORMAT firefly-map 1" or header[4] != "OCCUPANCY"
-            or header[1].split()[0] != "RESOLUTION"
-            or header[2].split()[0] != "ORIGIN" or header[3].split()[0] != "DIMS"):
-        raise ValueError("invalid FFMap header")
-    if not np.isclose(float(header[1].split()[1]), resolution, atol=1e-9, rtol=1e-8):
-        raise ValueError("FFMap and collision resolutions differ")
-    origin = np.array([float(v) for v in header[2].split()[1:]])
-    dims = np.array([int(v) for v in header[3].split()[1:]])
-    positions = np.loadtxt(map_path, skiprows=5).reshape(-1, 3)
+    with map_path.open(encoding="utf-8") as stream:
+        header = [stream.readline().rstrip("\n") for _ in range(5)]
+        if (header[0] != "FORMAT firefly-map" or header[4] != "OCCUPANCY"
+                or header[1].split()[0] != "RESOLUTION"
+                or header[2].split()[0] != "ORIGIN" or header[3].split()[0] != "DIMS"):
+            raise ValueError("invalid FFMap header")
+        if not np.isclose(float(header[1].split()[1]), resolution, atol=1e-9, rtol=1e-8):
+            raise ValueError("FFMap and collision resolutions differ")
+        origin = np.array([float(v) for v in header[2].split()[1:]])
+        dims = np.array([int(v) for v in header[3].split()[1:]])
+        positions = np.loadtxt(stream).reshape(-1, 3)
     index_float = (positions - origin) / resolution - 0.5
     indices = np.rint(index_float).astype(int)
     if not np.allclose(indices, index_float, atol=1e-5, rtol=0):
@@ -113,9 +114,14 @@ def validate_assets(raw: Path, visual: Path, collision: Path, map_path: Path) ->
     if np.any(indices < 0) or np.any(indices >= dims) or len(np.unique(indices, axis=0)) != len(indices):
         raise ValueError("FFMap has duplicate or out-of-bounds cells")
     # 每个格心必须属于且仅属于一个物理盒；体积相等排除漏掉完整体素。
-    covered = np.zeros(len(positions), dtype=np.uint16)
-    for box in boxes:
-        covered += np.all(np.abs(positions - box[:3]) < box[3:] + 1e-7, axis=1)
+    positions = positions[np.argsort(positions[:, 0], kind="stable")]
+    x = positions[:, 0]
+    half_extents = boxes[:, 3:] + 1e-7
+    starts = np.searchsorted(x, boxes[:, 0] - half_extents[:, 0], side="left")
+    stops = np.searchsorted(x, boxes[:, 0] + half_extents[:, 0], side="right")
+    covered = np.zeros(len(positions), dtype=np.intp)
+    for center, extent, start, stop in zip(boxes[:, :3], half_extents, starts, stops, strict=True):
+        covered[start:stop] += np.all(np.abs(positions[start:stop] - center) < extent, axis=1)
     if not np.all(covered == 1):
         raise ValueError("FFMap and physics collision disagree")
     collision_volume = float(np.sum(8 * np.prod(boxes[:, 3:], axis=1)))
@@ -191,9 +197,9 @@ def decode_options(values: dict) -> Options:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stp", type=Path)
-    parser.add_argument("--scene", required=True, help="场景标识，如 rmuc2027@1.0.0")
-    parser.add_argument("--out-dir", type=Path, help="缺省 models/<season>/v<version>")
-    parser.add_argument("--map-out", type=Path, help="缺省 apps/firefly/planner/maps/<season>-<version>.ffmap")
+    parser.add_argument("--scene", required=True, help="场景标识，如 rmuc2027")
+    parser.add_argument("--out-dir", type=Path, help="缺省 models/<season>")
+    parser.add_argument("--map-out", type=Path, help="缺省 apps/firefly/planner/maps/<season>.ffmap")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/cad.toml")
     parser.add_argument("--blender", default="blender")
     args = parser.parse_args(argv)

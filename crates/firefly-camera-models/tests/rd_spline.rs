@@ -1,9 +1,9 @@
-use firefly_calibration::scalar::BasaltScalar;
-use firefly_calibration::spline::rd_bezier::IntegralJacobian as BezierIntegral;
-use firefly_calibration::spline::rd_spline::IntegralJacobian;
-use firefly_calibration::spline::rd_spline::RdSpline;
-use firefly_calibration::spline::spline_common;
-use firefly_calibration::spline::spline_common::Jacobian;
+use firefly_camera_models::scalar::BasaltScalar;
+use firefly_camera_models::spline::rd_bezier::IntegralJacobian as BezierIntegral;
+use firefly_camera_models::spline::rd_spline::IntegralJacobian;
+use firefly_camera_models::spline::rd_spline::RdSpline;
+use firefly_camera_models::spline::spline_common;
+use firefly_camera_models::spline::spline_common::Jacobian;
 use nalgebra::{SMatrix, SVector};
 use serde_json::Value;
 
@@ -199,7 +199,7 @@ fn upper_product<const R: usize, const K: usize, const C: usize>(
     })
 }
 fn bezier_jacobian_bounds<const N: usize>(
-    curve: &firefly_calibration::spline::rd_bezier::RdBezier<f64, 3, N>,
+    curve: &firefly_camera_models::spline::rd_bezier::RdBezier<f64, 3, N>,
     expected: &Value,
     derivative: usize,
 ) -> SMatrix<f64, 3, N> {
@@ -263,7 +263,7 @@ fn random_draw_order_and_knot_mutations() {
 }
 #[test]
 fn bezier_integral_jacobians_match_independent_central_differences() {
-    use firefly_calibration::spline::rd_bezier::RdBezier;
+    use firefly_camera_models::spline::rd_bezier::RdBezier;
     let mut curve = RdBezier::<f64, 3, 4>::new(200_000_000, 0);
     for i in 0..4 {
         *curve.knot_mut(i) = SVector::<f64, 3>::new(

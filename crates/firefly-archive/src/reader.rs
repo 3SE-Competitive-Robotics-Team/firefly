@@ -10,7 +10,6 @@ use std::{
 
 #[derive(Deserialize)]
 struct Manifest {
-    format: u32,
     rrd_last: u64,
     gaps: BTreeMap<String, serde_json::Value>,
     evicted: BTreeMap<String, serde_json::Value>,
@@ -37,7 +36,7 @@ fn read_lock(run: &Path) -> io::Result<File> {
 }
 
 impl RecordingFiles {
-    /// Open a legacy recording or lock all segments of a managed run for reading.
+    /// Open a recording file or lock all segments of a managed run for reading.
     ///
     /// # Errors
     /// The run is incomplete, inconsistent, inaccessible, or has no sealed recording.
@@ -84,9 +83,6 @@ impl RecordingFiles {
             None
         };
         let manifest: Manifest = serde_json::from_reader(File::open(crate::manifest_path(path))?)?;
-        if manifest.format != 1 {
-            return Err(io::Error::other("unknown run archive format"));
-        }
         if complete {
             if let Some(gap) = manifest.gaps.get("rrd") {
                 let detail = gap["detail"].as_str().unwrap_or("RRD gap recorded");

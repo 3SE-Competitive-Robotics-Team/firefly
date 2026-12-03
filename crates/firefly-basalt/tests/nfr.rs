@@ -75,7 +75,7 @@ fn mapper_extracts_covariances_and_optimizes_factors() {
         },
         vi_estimator::nfr_mapper::NfrMapper,
     };
-    use firefly_calibration::calibration::Calibration;
+    use firefly_camera_models::calibration::Calibration;
     use nalgebra::{DMatrix, DVector, Isometry3};
     let mut data = MargData {
         abs_h: DMatrix::identity(12, 12),

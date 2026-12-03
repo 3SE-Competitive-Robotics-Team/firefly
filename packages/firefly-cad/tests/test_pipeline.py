@@ -22,7 +22,7 @@ def test_build_failure_publishes_terminal_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "tessellate", fail)
     output = tmp_path / "assets"
     with pytest.raises(RuntimeError, match="tessellation failed"):
-        pipeline.build(source, parse_scene("rmuc2027@1.0.0"), output,
+        pipeline.build(source, parse_scene("rmuc2027"), output,
                        output / "map.ffmap", Options(), "blender")
     manifest = json.loads((output / "asset_manifest.json").read_text())
     assert manifest["status"] == "failed"
@@ -61,18 +61,18 @@ def test_stage_checks_inputs_and_output_content_and_failure(tmp_path):
     def action():
         calls.append(1)
         output.write_text("correct")
-    stage("test", cache, {"version": 1}, [output], action)
-    stage("test", cache, {"version": 1}, [output], action)
+    stage("test", cache, {"resolution_mm": 1}, [output], action)
+    stage("test", cache, {"resolution_mm": 1}, [output], action)
     assert len(calls) == 1
     output.write_text("corrupt")
-    stage("test", cache, {"version": 1}, [output], action)
-    stage("test", cache, {"version": 2}, [output], action)
+    stage("test", cache, {"resolution_mm": 1}, [output], action)
+    stage("test", cache, {"resolution_mm": 2}, [output], action)
     assert len(calls) == 3
     def fail():
         raise RuntimeError("stage failed")
     with pytest.raises(RuntimeError):
-        stage("test", cache, {"version": 3}, [output], fail)
-    assert json.loads((cache / "test.json").read_text())["inputs"] == {"version": 2}
+        stage("test", cache, {"resolution_mm": 3}, [output], fail)
+    assert json.loads((cache / "test.json").read_text())["inputs"] == {"resolution_mm": 2}
 
 
 def test_validation_rejects_visual_coordinate_drift(tmp_path):
@@ -98,3 +98,24 @@ def test_validation_rejects_visual_coordinate_drift(tmp_path):
 def test_options_reject_nan():
     with pytest.raises(ValueError):
         Options(resolution_m=float("nan")).validate()
+
+
+def test_map_coverage_with_unordered_cells_and_equal_volume(tmp_path):
+    import trimesh
+
+    mesh = trimesh.creation.box(extents=[1, 1, 1])
+    raw, visual, collision, ffmap = [tmp_path / p for p in ["raw.npz", "field.glb", "collision.json", "map.ffmap"]]
+    np.savez(raw, vertices=mesh.vertices)
+    mesh.export(visual)
+    boxes = [[x, 0, 0, 0.25, 0.5, 0.5] for x in [-0.25, 0.25]]
+    report = {"res": 0.25, "boxes": boxes}
+    collision.write_text(json.dumps(report))
+    export_map(report, ffmap)
+    lines = ffmap.read_text().splitlines()
+    ffmap.write_text("\n".join([*lines[:5], *reversed(lines[5:])]) + "\n")
+    assert validate_assets(raw, visual, collision, ffmap)["occupied_voxels"] == 64
+
+    boxes[1] = boxes[0]
+    collision.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="physics collision disagree"):
+        validate_assets(raw, visual, collision, ffmap)

@@ -9,8 +9,8 @@ use crate::{
         VioEstimatorBase, VioEstimatorFactory, VioVisualizationData, VioWorkerOutputs, align_svd,
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::observation::TimeCamId;
 use firefly_error::Result;
 use nalgebra::{Isometry3, Vector3};
 use std::{

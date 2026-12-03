@@ -6,8 +6,8 @@ use model::DepthModel;
 use firefly_error::{Error, ErrorKind};
 use firefly_pubsub::{
     camera::{
-        CAMERA_STEREO_TOPIC, DEPTH_TOPIC, DepthImagePublisher, IMAGE_HEIGHT, IMAGE_SIZE,
-        IMAGE_WIDTH, StereoImageMessage,
+        CAMERA_STEREO_TOPIC, CaptureSlots, DEPTH_TOPIC, DepthImagePublisher, IMAGE_HEIGHT,
+        IMAGE_SIZE, IMAGE_WIDTH, StereoImageMessage,
     },
     node::create_node,
     subscriber::{Received, Subscriber, SubscriberOptions},
@@ -38,30 +38,9 @@ fn publish_depth(
 
 struct StereoCamera {
     subscriber: Subscriber<StereoImageMessage>,
-    cadence: DepthCadence,
+    cadence: CaptureSlots<STEREO_DEPTH_HZ>,
 }
 
-/// Select one stereo pair per capture-time slot. A late pair consumes its slot and
-/// every missed slot, while subsequent deadlines stay on the original 15 Hz clock.
-#[derive(Default)]
-struct DepthCadence {
-    next: Option<f64>,
-}
-
-impl DepthCadence {
-    fn admit(&mut self, stamp: f64) -> bool {
-        let period = 1. / f64::from(STEREO_DEPTH_HZ);
-        let deadline = self.next.unwrap_or(stamp);
-        // The HIL capture clock reports whole milliseconds.
-        let offset = stamp + 0.001_000_001 - deadline;
-        if offset < 0. {
-            return false;
-        }
-        let elapsed_slots = (offset / period).floor() + 1.;
-        self.next = Some(deadline + elapsed_slots * period);
-        true
-    }
-}
 impl StereoCamera {
     fn open(node: &firefly_pubsub::node::IpcNode) -> firefly_error::Result<Self> {
         Ok(Self {
@@ -74,13 +53,13 @@ impl StereoCamera {
                     max_publishers: Some(2),
                 },
             )?,
-            cadence: DepthCadence::default(),
+            cadence: CaptureSlots::default(),
         })
     }
     fn next(&mut self) -> firefly_error::Result<Option<Received<StereoImageMessage>>> {
         while let Some(sample) = self.subscriber.receive()? {
             let stamp = sample.timestamp;
-            if stamp.is_finite() && stamp >= 0. && self.cadence.admit(stamp) {
+            if self.cadence.admit(stamp) {
                 return Ok(Some(sample));
             }
         }
@@ -150,7 +129,7 @@ mod tests {
 
     #[test]
     fn jitter_and_missing_slots_preserve_the_depth_clock() {
-        let mut cadence = DepthCadence::default();
+        let mut cadence = CaptureSlots::<STEREO_DEPTH_HZ>::default();
         let times = [
             0., 0.050, 0.100, 0.150, 0.150, 0.167, 0.200, 1.019, 1.020, 1.067,
         ];

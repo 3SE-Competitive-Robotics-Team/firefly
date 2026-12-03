@@ -27,8 +27,7 @@ pub fn start(bus: &Bus, r: &Receipt, team: u32, stamp: f64) {
     emit(
         json!({"kind":"settings","mission":if r.mission.plan.waypoints.is_empty(){"hover"}else{"roundtrip"},
         "team":if team==0{"red"}else{"blue"},"waypoint_count":r.mission.plan.waypoints.len(),"precision_land":r.mission.plan.precision_land,
-        "altitude":r.mission.plan.altitude,"hover_seconds":r.mission.plan.hover_seconds,"return_offset":r.mission.plan.return_offset,"pad_hold":r.mission.plan.pad_hold,
-        "pad_contract":3}),
+        "altitude":r.mission.plan.altitude,"hover_seconds":r.mission.plan.hover_seconds,"return_offset":r.mission.plan.return_offset,"pad_hold":r.mission.plan.pad_hold}),
     );
     for (index, w) in r.mission.plan.waypoints.iter().enumerate() {
         emit(json!({"kind":"waypoint","index":index,"offset":w.offset,"arrival":w.arrival}));

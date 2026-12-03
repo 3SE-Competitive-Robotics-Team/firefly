@@ -98,6 +98,10 @@ impl TopicListener {
     /// # Errors
     /// Propagates listener interruptions and transport errors.
     pub fn wait_for(&self, timeout: std::time::Duration) -> firefly_error::Result<()> {
+        // The IPC socket represents timeouts in whole microseconds. Zero disables its timeout.
+        if timeout.as_micros() == 0 {
+            return self.drain().map(|_| ());
+        }
         self.listener
             .timed_wait(|_| {}, timeout)
             .map(|_| ())
@@ -154,6 +158,32 @@ fn drain_error(source: ListenerWaitError) -> Error {
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn elapsed_deadlines_return_without_a_publication() {
+        use std::{sync::mpsc, time::Duration};
+
+        let topic = format!("Test/ExpiredDeadline{}", std::process::id());
+        let node = crate::node::create_node().unwrap();
+        let notifier = TopicNotifier::with_topic(&node, &topic).unwrap();
+        for deadline in [Duration::ZERO, Duration::from_nanos(999)] {
+            let (ready, listening) = mpsc::channel();
+            let (finished, result) = mpsc::channel();
+            let topic = topic.clone();
+            let worker = std::thread::spawn(move || {
+                let node = crate::node::create_node().unwrap();
+                let listener = TopicListener::with_topic(&node, &topic).unwrap();
+                ready.send(()).unwrap();
+                listener.wait_for(deadline).unwrap();
+                finished.send(()).unwrap();
+            });
+            listening.recv().unwrap();
+            let outcome = result.recv_timeout(Duration::from_secs(2));
+            notifier.notify_sent_sample();
+            worker.join().unwrap();
+            outcome.unwrap();
+        }
+    }
 
     #[test]
     fn waitset_returns_the_handlers_original_drain_failure() {

@@ -7,7 +7,7 @@ use firefly_basalt::{
     optimization::accumulator::DenseAccumulator,
     utils::imu_types::{AbsOrderMap, ImuLinData, PoseVelBiasStateWithLin},
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Isometry3, SVector, Translation3, Vector3};
 use serde_json::Value;
 use std::collections::BTreeMap;

@@ -1,8 +1,8 @@
 //! Landmark observations indexed by host and target frames.
 
 use crate::utils::common_types::FrameId;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::Vector2;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

@@ -53,8 +53,6 @@ def test_flights_keep_one_frame_and_independent_grades(fault):
     second = copy.deepcopy(data)
     second.scalars["/fc/debug/state"][0] = (1., [0])
     shift = 19.
-    data.events = [(0., {"kind": "system_run", "planned_flights": 2})] + [
-        (t, dict(row, flight_id=1)) for t, row in data.events]
     if fault == "shifted_odom":
         # A one-metre VIO translation jump moves every declared goal with the home.
         for _, row in second.events:
@@ -64,8 +62,11 @@ def test_flights_keep_one_frame_and_independent_grades(fault):
                 row["goal"] = [row["goal"][0] + 1., *row["goal"][1:]]
     if fault == "session":
         next(row for _, row in second.events if row["kind"] == "home")["session"] += 1
-    if fault != "missing":
-        data.events.extend((t + shift, dict(row, flight_id=2)) for t, row in second.events)
+    data.events.extend(
+        (t + shift, dict(row, mission_id="second", flight_id=2 if row["flight_id"] else None))
+        for t, row in second.events
+        if row["kind"] != "system_run" and (fault != "missing" or row["kind"] != "airborne")
+    )
     data.poses.extend((t + shift, p, q) for t, p, q in second.poses)
     data.down_frames.extend((t + shift, *dims) for t, *dims in second.down_frames)
     states = data.scalars["/fc/debug/state"]
@@ -95,7 +96,7 @@ def test_missing_waypoint_offset_reports_the_invalid_declaration():
     next(row for _, row in data.events if row["kind"] == "waypoint")["offset"] = None
     report = evaluate(data)
     assert not report["passed"]
-    assert "invalid declared waypoint offset" in report["failures"]
+    assert "flight 1: invalid declared waypoint offset" in report["failures"]
 
 
 def test_duplicate_down_camera_timestamp_reports_the_clock_error():
@@ -104,7 +105,7 @@ def test_duplicate_down_camera_timestamp_reports_the_clock_error():
     data.down_frames.insert(middle, data.down_frames[middle])
     report = evaluate(data)
     assert not report["passed"]
-    assert "down-camera timestamps must increase" in report["failures"]
+    assert "flight 1: down-camera timestamps must increase" in report["failures"]
 
 
 @pytest.mark.parametrize("fault", ["cruise_gap", "cruise_compute", "missing_runtime", "rate", "invalid_rate", "missing_rate", "rate_drift", "not_released", "cpu_hil"])
@@ -120,15 +121,15 @@ def test_continuous_video_and_on_demand_inference_are_independently_scored(fault
     elif fault == "rate":
         data.down_frames.insert(1, (1.11, 352, 288, 352 * 288))
     elif fault == "invalid_rate":
-        data.events[0][1]["down_rate_hz"] = 0
+        next(row for _, row in data.events if row["kind"] == "settings")["down_rate_hz"] = 0
     elif fault == "missing_rate":
-        data.events[0][1].pop("down_rate_hz")
+        next(row for _, row in data.events if row["kind"] == "settings").pop("down_rate_hz")
     elif fault == "rate_drift":
         data.down_frames = [(float(t), 352, 288, 352 * 288) for t in np.arange(1.1, 19., 1/15.1)]
     elif fault == "not_released":
         runtime[-1][1][0] = 1.
     elif fault == "cpu_hil":
-        data.events[0][1]["transport"] = "hil"
+        next(row for _, row in data.events if row["kind"] == "settings")["transport"] = "hil"
     report = evaluate(data)
     assert not report["passed"], report
 
@@ -191,13 +192,13 @@ def test_command_completion_cannot_hide_physical_or_protocol_failure(fault):
     elif fault == "early_disarm":
         data.scalars["/fc/debug/state"] = [(t, [0] if t >= 13.5 else row) for t, row in data.scalars["/fc/debug/state"]]
     elif fault == "no_return":
-        data.events = [(t, row) for t, row in data.events if row.get("name") != "return"]
+        data.events = [(t, row) for t, row in data.events if not (row.get("name") == "navigate" and row["index"] == 1)]
     elif fault == "truth_gap":
         data.poses = [row for row in data.poses if not 10 < row[0] < 11]
     elif fault == "wrong_xy":
         data.poses = [(t, [p[0] + (.2 if t >= 17.9 else 0.), p[1], p[2]], q) for t, p, q in data.poses]
     elif fault == "short_hover":
-        data.events[0][1]["hover_seconds"] = 5.
+        next(row for _, row in data.events if row["kind"] == "settings")["hover_seconds"] = 5.
     elif fault == "wrong_precision_order":
         data.scalars["/fc/debug/precision"] = [(t, [{1: 3, 3: 1}.get(row[0], row[0])])
                                                  for t, row in data.scalars["/fc/debug/precision"]]
@@ -256,30 +257,19 @@ def test_multilevel_waypoints_are_scored_at_their_declared_height():
 @pytest.mark.parametrize("fault", [None, "missing_header", "missing_liftoff", "changed_run", "old_names", "missing_hold"])
 def test_native_events_bind_the_flight_only_after_measured_liftoff(fault):
     data = successful_evidence()
-    settings = data.events[0][1]
-    data.capture = {"down_rate_hz": settings.pop("down_rate_hz"), "scene": "rmuc2027@1.0.0"}
-    events = [(0., {"kind": "system_run", "run": "boot"})]
-    observed = [(1.02, {"kind": "phase", "name": "arm"}), (1.5, {"kind": "airborne"}),
-                (2.95, {"kind": "phase", "name": "hover"}),
-                (5.9, {"kind": "phase", "name": "hold", "index": 0}),
-                (11.8, {"kind": "phase", "name": "hold", "index": 1}),
-                (11.9, {"kind": "phase", "name": "dwell", "index": 1}),
-                (18.9, {"kind": "phase", "name": "ground"})]
-    for stamp, row in sorted(data.events + observed, key=lambda pair: pair[0]):
-        name = row.get("name")
-        if name in ("waypoint", "return"):
-            if name == "return":
-                row["index"] = 1
-            row["name"] = "navigate" if fault != "old_names" else name
-        elif name == "waypoint_hover":
-            row["name"] = "dwell"
-        if fault == "missing_liftoff" and row["kind"] == "airborne":
-            continue
-        if fault == "missing_hold" and name == "hold":
-            continue
-        events.append((stamp, dict(row, run="changed" if fault == "changed_run" and stamp > 6 else "boot",
-                                   mission_id="inspection", flight_id=1 if stamp >= 1.5 else None)))
-    data.events = events[1:] if fault == "missing_header" else events
+    settings = next(row for _, row in data.events if row["kind"] == "settings")
+    data.capture = {"down_rate_hz": settings.pop("down_rate_hz"), "scene": "rmuc2027"}
+    for stamp, row in data.events:
+        if fault == "old_names" and row.get("name") == "navigate":
+            row["name"] = "waypoint"
+        if fault == "changed_run" and stamp > 6:
+            row["run"] = "changed"
+    if fault == "missing_header":
+        data.events = [event for event in data.events if event[1]["kind"] != "system_run"]
+    if fault == "missing_liftoff":
+        data.events = [event for event in data.events if event[1]["kind"] != "airborne"]
+    if fault == "missing_hold":
+        data.events = [event for event in data.events if event[1].get("name") != "hold"]
     result = evaluate(data)
     assert result["passed"] == (fault is None), result
     data.poses.clear()
@@ -313,23 +303,26 @@ def test_restart_is_the_same_run_and_ground_cancellation_has_no_flight_number(ph
 
 def test_cuboid_may_climb_above_takeoff_only_after_entering_the_route():
     data = successful_evidence(points=((3., 0., 3.3), (3., 0., 1.3)))
-    data.events[0][1]["shape"] = "cuboid"
+    next(row for _, row in data.events if row["kind"] == "settings")["shape"] = "cuboid"
     assert evaluate(data)["passed"]
     _, pos, _ = next(row for row in data.poses if 2.5 < row[0] < 3.)
     pos[2] += 1.
-    assert "takeoff exceeded the altitude envelope" in evaluate(data)["failures"]
+    assert "flight 1: takeoff exceeded the altitude envelope" in evaluate(data)["failures"]
 
 
 
 
 def successful_evidence(team="red", *, points=((2., 0.),)):
-    data = Evidence(recording_complete=True)
+    data = Evidence(recording_complete=True, capture={"scene": "rmuc2027"})
     data.events = [
         (0., {"kind": "settings", "mission": "roundtrip", "precision_land": True,
               "team": team, "altitude": 1., "hover_seconds": 3., "waypoint_count": len(points),
               "return_offset": [.12, -.08], "down_rate_hz": 15, "transport": "sil"}),
         (1., {"kind": "home", "position": [0., 0., 0.], "quaternion": [0., 0., 0., 1.], "session": 7}),
+        (1.02, {"kind": "phase", "name": "arm"}),
         (1.1, {"kind": "phase", "name": "takeoff"}),
+        (1.5, {"kind": "airborne"}),
+        (2.95, {"kind": "phase", "name": "hover"}),
     ]
     knots = [(0., [0., 0., 0.]), (1., [0., 0., 0.]), (3., [0., 0., 1.])]
     tracks = []
@@ -338,16 +331,20 @@ def successful_evidence(team="red", *, points=((2., 0.),)):
         goal = [*point, 1.] if len(point) == 2 else list(point)
         data.events += [
             (.5, {"kind": "waypoint", "index": index, "offset": point}),
-            (start, {"kind": "phase", "name": "waypoint", "index": index, "goal": goal}),
-            (start + 3., {"kind": "phase", "name": "waypoint_hover", "index": index, "goal": goal}),
+            (start, {"kind": "phase", "name": "navigate", "index": index, "goal": goal}),
+            (start + 2.9, {"kind": "phase", "name": "hold", "index": index}),
+            (start + 3., {"kind": "phase", "name": "dwell", "index": index, "goal": goal}),
         ]
         knots += [(start + 3., goal), (start + 6., goal)]
         tracks.append((start, start + 3.))
     returning = 3. + 6.*len(points)
     acquire, land, contact, end = returning + 3., returning + 4., returning + 9., returning + 10.
-    data.events += [(returning, {"kind": "phase", "name": "return", "goal": [.12, -.08, 1.]}),
+    data.events += [(returning, {"kind": "phase", "name": "navigate", "index": len(points), "goal": [.12, -.08, 1.]}),
+                    (acquire - .2, {"kind": "phase", "name": "hold", "index": len(points)}),
+                    (acquire - .1, {"kind": "phase", "name": "dwell", "index": len(points)}),
                     (acquire, {"kind": "phase", "name": "acquire"}),
                     (land, {"kind": "phase", "name": "land"}),
+                    (end - .1, {"kind": "phase", "name": "ground"}),
                     (end, {"kind": "phase", "name": "complete"})]
     data.events.sort(key=lambda row: row[0])
     knots += [(acquire, [.12, -.08, 1.]), (land, [.12, -.08, 1.]),
@@ -377,6 +374,10 @@ def successful_evidence(team="red", *, points=((2., 0.),)):
         data.scalars.setdefault("/fc/debug/precision", []).append((float(t), [precision]))
     data.scalars["/landing/target"] = [(t, [0., 0., 0., 1.]) for t in (land-.4, land-.2, land-.05)]
     data.scalars["/landing/quality"] = [(t, [7., float(team == "blue"), .2, .9]) for t in (land-.4, land-.2, land-.05)]
+    data.events = [(0., {"kind": "system_run", "run": "boot"})] + [
+        (t, dict(row, run="boot", mission_id="inspection", flight_id=1 if t >= 1.5 else None))
+        for t, row in data.events
+    ]
     return data
 
 
@@ -394,7 +395,7 @@ def test_fly_through_requires_measured_speed_proximity_and_track(fault):
     data = successful_evidence(points=((4., 0.), (8., 0.), (4., 0.)))
     next(row for _, row in data.events if row["kind"] == "waypoint")["arrival"] = "pass"
     data.events = [(t, row) for t, row in data.events
-                   if not (row.get("name") == "waypoint_hover" and row.get("index") == 0)]
+                   if not (row.get("name") in {"hold", "dwell"} and row.get("index") == 0)]
     pad = np.array(resolve().hangar("red")) + [0., 0., .021]
     for i, (t, p, q) in enumerate(data.poses):
         if 8. <= t <= 10.:
@@ -428,18 +429,18 @@ def test_explicit_invalid_arrival_is_reported(arrival):
 def test_polygon_cannot_skip_or_miss_an_intermediate_waypoint(fault):
     data = successful_evidence(points=route("square"))
     if fault == "skipped":
-        data.events = [(t, row) for t, row in data.events if not (row.get("name") == "waypoint" and row.get("index") == 1)]
+        data.events = [(t, row) for t, row in data.events if not (row.get("name") == "navigate" and row.get("index") == 1)]
     elif fault == "identity":
-        next(row for _, row in data.events if row.get("name") == "waypoint_hover")["index"] = 3
+        next(row for _, row in data.events if row.get("name") == "dwell")["index"] = 3
     elif fault == "wrong_goal":
-        leg = next(row for _, row in data.events if row.get("name") == "waypoint")
+        leg = next(row for _, row in data.events if row.get("name") == "navigate")
         leg["goal"] = [leg["goal"][0] + 1., *leg["goal"][1:]]
     elif fault == "wrong_return":
-        next(row for _, row in data.events if row.get("name") == "return")["goal"] = [2., 0., 1.]
+        next(row for _, row in data.events if row.get("name") == "navigate" and row["index"] == len(route("square")))["goal"] = [2., 0., 1.]
     elif fault == "missing_intent":
         data.events = [(t, row) for t, row in data.events if not (row["kind"] == "waypoint" and row["index"] == 1)]
     elif fault == "short_hold":
-        data.events = [(t + 1. if row.get("name") == "waypoint_hover" and row.get("index") == 1 else t, row)
+        data.events = [(t + 1. if row.get("name") == "dwell" and row.get("index") == 1 else t, row)
                        for t, row in data.events]
     elif fault in {"no_track", "no_hold"}:
         begin, end, replacement = (9., 12., 3) if fault == "no_track" else (12., 15., 4)
@@ -448,8 +449,8 @@ def test_polygon_cannot_skip_or_miss_an_intermediate_waypoint(fault):
     elif fault == "missed_middle":
         data.poses = [(t, [p[0]+1., p[1], p[2]] if 12. <= t <= 15. else p, q) for t, p, q in data.poses]
     elif fault == "count":
-        data.events[0][1]["waypoint_count"] = 17
+        next(row for _, row in data.events if row["kind"] == "settings")["waypoint_count"] = 17
     elif fault == "missing_count":
-        data.events[0][1].pop("waypoint_count")
+        next(row for _, row in data.events if row["kind"] == "settings").pop("waypoint_count")
     report = evaluate(data)
     assert not report["passed"], report

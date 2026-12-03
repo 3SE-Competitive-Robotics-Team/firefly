@@ -1,6 +1,6 @@
 //! Real dynamic specialization of Eigen 5.0.1 `CompleteOrthogonalDecomposition`,
 //! `ColPivHouseholderQR` and Householder operations, preserving rank thresholds.
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Dim, Matrix, StorageMut};
 
 pub(crate) fn machine_epsilon<S: BasaltScalar>() -> S {

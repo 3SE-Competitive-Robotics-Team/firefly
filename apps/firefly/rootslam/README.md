@@ -166,8 +166,7 @@ precision = "float64"
 krylov_precision = "native"
 ```
 
-The replay restores the archived solver settings. Version 1 archives without a
-preconditioner selector retain Schur-Jacobi. Set `preconditioner = "cluster_jacobi"`
+The replay requires the full set of recorded solver settings. Set `preconditioner = "cluster_jacobi"`
 in the replay TOML to compare the current clustered method explicitly; the
 selected method is included in the result. Its optional `max_iterations`
 sets the diagnostic outer budget. Use a fresh output for every experiment and
@@ -249,8 +248,8 @@ localization process. The online data flow is shown in
 [architecture](https://3se-competitive-robotics-team.github.io/firefly/architecture/).
 
 ```bash
-cargo test -p firefly-calibration -p firefly-basalt -p firefly-rootslam-mapping -p firefly-rootslam --all-targets
-cargo clippy -p firefly-calibration -p firefly-basalt -p firefly-rootslam-mapping -p firefly-rootslam --all-targets -- -D warnings
+cargo test -p firefly-camera-models -p firefly-basalt -p firefly-rootslam-mapping -p firefly-rootslam --all-targets
+cargo clippy -p firefly-camera-models -p firefly-basalt -p firefly-rootslam-mapping -p firefly-rootslam --all-targets -- -D warnings
 uv run python -B -m unittest discover -s apps/firefly/rootslam/tests -p test_export_rrd.py
 ```
 

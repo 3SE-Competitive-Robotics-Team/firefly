@@ -138,7 +138,10 @@ mod tests {
 
     #[test]
     fn rotated_cube_covers_faces_and_excludes_corner_contacts() {
-        let field: MapFile = "FORMAT firefly-map 1\nRESOLUTION 1\nORIGIN 0 0 0\nDIMS 1 1 1\nOCCUPANCY\n0.5 0.5 0.5\n".parse().unwrap();
+        let field: MapFile =
+            "FORMAT firefly-map\nRESOLUTION 1\nORIGIN 0 0 0\nDIMS 1 1 1\nOCCUPANCY\n0.5 0.5 0.5\n"
+                .parse()
+                .unwrap();
         let mut map = GridMapBuilder::new(1., [6; 3])
             .with_obstacles_inflation(0.)
             .build()

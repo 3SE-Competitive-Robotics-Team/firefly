@@ -4,7 +4,7 @@ use firefly_basalt::{
     utils::{imu_types::PoseStateWithLin, vio_config::VioConfig},
     vi_estimator::nfr_mapper::NfrMapper,
 };
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use nalgebra::{Isometry3, Translation3, Vector3};
 use std::collections::BTreeMap;
 

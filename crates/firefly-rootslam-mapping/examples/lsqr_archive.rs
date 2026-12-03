@@ -1,6 +1,6 @@
 //! Evaluate a frozen square-root system without changing its coefficients,
 //! damping, physical-gradient stopping rule, or the production optimizer.
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use firefly_error::{Error, ErrorKind, IoResultExt};
 use nalgebra::{DMatrix, DVector};
 use serde::Deserialize;

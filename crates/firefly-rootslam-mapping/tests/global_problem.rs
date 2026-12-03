@@ -1,6 +1,6 @@
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::camera::pinhole_camera::PinholeCamera;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
 use firefly_rootslam_mapping::{
     global_optimization::{KrylovPrecision, OptimizationOptions, Precision, optimize_global},
     global_problem::GlobalProblem,
@@ -125,7 +125,7 @@ fn assert_numbers_equal_bits(a: &serde_json::Value, b: &serde_json::Value) {
 }
 
 #[test]
-fn version_one_archives_preserve_their_original_preconditioner() {
+fn archives_roundtrip_the_selected_preconditioner() {
     use firefly_rootslam_mapping::{
         global_optimization::Preconditioner, global_problem::ReplayResult,
     };
@@ -135,7 +135,7 @@ fn version_one_archives_preserve_their_original_preconditioner() {
     let result = optimize_global(&map, &calibration, &options).unwrap();
     let result = ReplayResult::from_result(&result, options);
     let mut problem_json = serde_json::to_value(&problem).unwrap();
-    let mut result_json = serde_json::to_value(&result).unwrap();
+    let result_json = serde_json::to_value(&result).unwrap();
     assert_eq!(
         serde_json::from_value::<GlobalProblem>(problem_json.clone())
             .unwrap()
@@ -154,26 +154,7 @@ fn version_one_archives_preserve_their_original_preconditioner() {
         .as_object_mut()
         .unwrap()
         .remove("preconditioner");
-    result_json["options"]
-        .as_object_mut()
-        .unwrap()
-        .remove("preconditioner");
-    assert_eq!(
-        serde_json::from_value::<GlobalProblem>(problem_json.clone())
-            .unwrap()
-            .restore()
-            .unwrap()
-            .2
-            .preconditioner,
-        Preconditioner::SchurJacobi
-    );
-    assert_eq!(
-        serde_json::from_value::<ReplayResult>(result_json)
-            .unwrap()
-            .options
-            .preconditioner,
-        Preconditioner::SchurJacobi
-    );
+    assert!(serde_json::from_value::<GlobalProblem>(problem_json.clone()).is_err());
     problem_json["options"]["preconditioner"] = serde_json::json!("typo");
     assert!(serde_json::from_value::<GlobalProblem>(problem_json).is_err());
 }
@@ -223,7 +204,7 @@ fn archive_preserves_f64_bits_and_refuses_overwrites() {
     );
     assert!(restored.keyframes[&1].active);
     let mut invalid = loaded.clone();
-    invalid.version += 1;
+    invalid.format = "unknown".into();
     assert!(invalid.restore().is_err());
     invalid = loaded.clone();
     invalid.keyframes.push(invalid.keyframes[0].clone());

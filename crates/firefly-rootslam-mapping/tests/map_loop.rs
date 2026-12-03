@@ -2,11 +2,11 @@ use firefly_basalt::{
     optical_flow::{AffineCompact2, OpticalFlowResult},
     vi_estimator::{landmark_database::Keypoint, local_map::LocalMapSnapshot},
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::camera::pinhole_camera::PinholeCamera;
-use firefly_calibration::camera::stereographic_param::StereographicParam;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
+use firefly_camera_models::camera::stereographic_param::StereographicParam;
+use firefly_camera_models::observation::TimeCamId;
 use firefly_rootslam_mapping::{
     loop_closure::{LoopDetector, LoopOptions},
     map::{

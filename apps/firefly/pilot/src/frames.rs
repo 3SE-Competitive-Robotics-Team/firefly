@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ControlFrames {
-    history: VecDeque<(f64, RigidTransform, Instant)>,
+    history: VecDeque<(f64, RigidTransform, Instant, bool)>,
     corrected: Option<(OdomMessage, Instant)>,
     alignment: Alignment,
 }
@@ -57,7 +57,7 @@ impl ControlFrames {
         &self,
         attitude: super::fc_attitude::Attitude,
     ) -> Option<UnitQuaternion<f32>> {
-        let (time, pose, _) = self.history.back()?;
+        let (time, pose, ..) = self.history.back()?;
         if (*time - attitude.timestamp).abs() > super::IMU_STALE_LIMIT.as_secs_f64() {
             return None;
         }
@@ -71,24 +71,46 @@ impl ControlFrames {
             || self
                 .history
                 .back()
-                .is_some_and(|(time, _, _)| msg.timestamp <= *time)
+                .is_some_and(|(time, ..)| msg.timestamp <= *time)
         {
             return false;
         }
         let Ok(pose) = msg.body_pose(FrameId::ODOM) else {
             return false;
         };
-        self.history.push_back((msg.timestamp, pose, now));
+        self.history
+            .push_back((msg.timestamp, pose, now, msg.is_initialized));
         while self.history.len() > 256
             || self
                 .history
                 .front()
-                .is_some_and(|(t, _, _)| msg.timestamp - *t > 2.0)
+                .is_some_and(|(t, ..)| msg.timestamp - *t > 2.0)
         {
             self.history.pop_front();
         }
         self.update_alignment();
         true
+    }
+
+    /// Interpolate initialized odometry around a pad camera exposure.
+    pub fn height_at(&self, stamp: f64) -> Option<f32> {
+        let next = self.history.partition_point(|(time, ..)| *time < stamp);
+        let (end, end_pose, _, true) = self.history.get(next)? else {
+            return None;
+        };
+        let z = end_pose.isometry().translation.z;
+        if *end == stamp {
+            return Some(z as f32);
+        }
+        let (start, start_pose, _, true) = self.history.get(next.checked_sub(1)?)? else {
+            return None;
+        };
+        if end - start > 0.05 {
+            return None;
+        }
+        let fraction = (stamp - start) / (end - start);
+        let start_z = start_pose.isometry().translation.z;
+        Some(((z - start_z).mul_add(fraction, start_z)) as f32)
     }
     pub fn observe_corrected(&mut self, msg: OdomMessage, now: Instant) {
         if !valid(&msg) || !msg.is_initialized || msg.body_pose(FrameId::MAP).is_err() {
@@ -115,10 +137,10 @@ impl ControlFrames {
         {
             return;
         }
-        let Some((_, raw, raw_received)) = self
+        let Some((_, raw, raw_received, _)) = self
             .history
             .iter()
-            .find(|(t, _, _)| (*t - msg.timestamp).abs() < 1e-9)
+            .find(|(t, ..)| (*t - msg.timestamp).abs() < 1e-9)
         else {
             return;
         };
@@ -146,7 +168,7 @@ impl ControlFrames {
             1 => {
                 // 参考自带的参考系←odom 快照不依赖里程计；仅当本地已有 odom 时
                 // 才用它的到达时刻做新鲜度判定，供 pad 阶段在无 VIO 时使用。
-                if let Some((_, _, received)) = self.history.back()
+                if let Some((_, _, received, _)) = self.history.back()
                     && now.duration_since(*received) > max_age
                 {
                     return None;
@@ -224,6 +246,17 @@ pub enum VioPosition {
 }
 
 impl VioPosition {
+    pub fn ages(&self, imu_time: f64) -> Option<[f64; 4]> {
+        let (Self::Tracking(sample) | Self::Invalid(sample)) = *self else {
+            return None;
+        };
+        Some([
+            imu_time - sample.timestamp,
+            imu_time - sample.posterior_time,
+            sample.received.elapsed().as_secs_f64(),
+            sample.posterior_received.elapsed().as_secs_f64(),
+        ])
+    }
     pub fn session_changed(&self, session: u64) -> bool {
         session != 0
             && match *self {
@@ -315,6 +348,26 @@ fn valid(msg: &OdomMessage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_exposure_requires_an_initialized_bracket_without_a_gap() {
+        let mut frames = ControlFrames::default();
+        for (time, initialized) in [(1.0, true), (1.02, false), (1.04, true), (1.14, true)] {
+            frames.observe_odom(
+                &OdomMessage {
+                    timestamp: time,
+                    position_z: time,
+                    is_initialized: initialized,
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+        }
+        assert_eq!(frames.height_at(1.04), Some(1.04));
+        for stamp in [0.99, 1.01, 1.02, 1.03, 1.09, 1.15] {
+            assert!(frames.height_at(stamp).is_none());
+        }
+    }
 
     #[test]
     fn vio_prediction_cannot_hide_a_stale_posterior_or_restarted_session() {

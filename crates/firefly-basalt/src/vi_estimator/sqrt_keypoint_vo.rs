@@ -19,10 +19,10 @@ use crate::{
         vio_config::VioConfig,
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::stereographic_param::StereographicParam;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::stereographic_param::StereographicParam;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{DMatrix, DVector, Isometry3, Vector3, Vector4};
 use std::{

@@ -8,8 +8,8 @@ use crate::{
     io::dataset_io::VioDataset,
     utils::complete_orthogonal_decomposition::CompleteOrthogonalDecomposition,
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::calibration::MocapCalibration;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::calibration::MocapCalibration;
 use nalgebra::{DMatrix, DVector, Isometry3, Vector3};
 use serde::Serialize;
 use std::{

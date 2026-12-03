@@ -9,19 +9,11 @@ use fastrace::prelude::*;
 use iceoryx2::prelude::*;
 use iceoryx2_bb_posix::clock::{ClockType, Time};
 
-/// [`Default`] 产生全零占位（`version == 0`），不携带有效发送时间。
-/// [`Self::timestamps_only`] 采集发送时间并填写当前版本，但不携带 span。
-/// `version == 1` 表示结构已填充；`trace_id == 0` 表示发布端不在任何 fastrace
-/// span 内（此时仅时间戳有效，[`TraceContext::is_traced`] 为 `false`）。
+/// 默认上下文的时间戳和 trace ID 均为零。仅采集时间戳时，trace ID 为零。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, ZeroCopySend)]
 #[type_name("FireflyTraceContext")]
 pub struct TraceContext {
-    pub version: u8,
-    /// 标志位：bit0 = sampled（W3C Trace Context）。
-    pub flags: u8,
-    /// 保留字段（未来扩展），必须为零。
-    pub reserved: [u8; 2],
     /// trace-id 高 64 位（W3C 128-bit 拆分，避免 16 字节对齐）。
     pub trace_id_hi: u64,
     pub trace_id_lo: u64,
@@ -31,12 +23,13 @@ pub struct TraceContext {
     pub send_ts_secs: i64,
     /// 墙钟发送时间（亚秒纳秒）。
     pub send_ts_nanos: u32,
+    /// bit0 = sampled（W3C Trace Context）。
+    pub flags: u8,
     /// `CLOCK_MONOTONIC` 发送时间（自启动纳秒，跨进程可比）。
     pub send_ts_mono_ns: u64,
 }
 
 impl TraceContext {
-    pub const VERSION: u8 = 1;
     pub const FLAG_SAMPLED: u8 = 0b0000_0001;
 
     /// 从 fastrace 活动 span 上下文构建（发布端注入），同时采集双时间戳。
@@ -58,7 +51,7 @@ impl TraceContext {
 
     #[must_use]
     pub fn is_traced(&self) -> bool {
-        self.version == Self::VERSION && self.trace_id() != 0
+        self.trace_id() != 0
     }
 
     #[must_use]
@@ -101,9 +94,7 @@ impl TraceContext {
         let mono_ns = Time::now_with_clock(ClockType::Monotonic)
             .map_or(0, |t| t.as_duration().as_nanos() as u64);
         Self {
-            version: Self::VERSION,
             flags,
-            reserved: [0; 2],
             trace_id_hi,
             trace_id_lo,
             span_id,
@@ -122,9 +113,8 @@ mod tests {
     #[test]
     fn trace_context_is_plain_old_data() {
         assert_zero_copy_send::<TraceContext>();
-        assert_eq!(std::mem::size_of::<TraceContext>(), 56);
+        assert_eq!(std::mem::size_of::<TraceContext>(), 48);
         let e = TraceContext::default();
-        assert_eq!(e.version, 0);
         assert_eq!(e.trace_id(), 0);
         assert_eq!(e.send_ts_secs, 0);
         assert_eq!(e.send_ts_mono_ns, 0);
@@ -168,7 +158,6 @@ mod tests {
     #[test]
     fn timestamps_only_has_no_trace_context() {
         let ctx = TraceContext::timestamps_only();
-        assert_eq!(ctx.version, TraceContext::VERSION);
         assert!(!ctx.is_traced());
         assert!(ctx.span_context().is_none());
         assert!(ctx.send_ts_secs > 0);

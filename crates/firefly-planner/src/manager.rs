@@ -141,10 +141,12 @@ impl GlobalTraj {
 
 pub struct PlannerManager {
     pub(crate) planner: Planner,
+    configured_wall: Option<firefly_map::VirtualWall>,
     pub(crate) options: ManagerOptions,
     pub(crate) global_path: Vec<Vector3<f64>>,
     pub(crate) global: GlobalTraj,
     pub(crate) goal: Point3<f64>,
+    requested_goal: Option<Point3<f64>>,
     pub(crate) local: Option<LocalTraj>,
     pub(crate) traj_id: u32,
     pub(crate) last_result: Option<PlanResult>,
@@ -155,6 +157,7 @@ pub struct PlannerManager {
     pub(crate) consecutive_failures: u32,
     pub(crate) motion_context: Option<crate::motion::MotionContext>,
     goal_yaw: Option<f64>,
+    passage_velocity: Vector3<f64>,
 }
 
 impl PlannerManager {
@@ -162,11 +165,25 @@ impl PlannerManager {
         self.motion_context = Some(context);
     }
 
-    pub(crate) fn set_goal_yaw(&mut self, yaw: Option<f64>) -> bool {
-        if self.goal_yaw == yaw {
+    pub(crate) fn set_goal_motion(
+        &mut self,
+        yaw: Option<f64>,
+        outgoing: Option<Vector3<f64>>,
+    ) -> bool {
+        let limits = self.planner.config();
+        let velocity = outgoing
+            .and_then(|leg| {
+                let speed = (limits.max_acceleration * leg.norm() / 2.)
+                    .sqrt()
+                    .min(limits.max_velocity / 2.);
+                leg.try_normalize(1e-6).map(|direction| direction * speed)
+            })
+            .unwrap_or_default();
+        if self.goal_yaw == yaw && self.passage_velocity == velocity {
             return false;
         }
         self.goal_yaw = yaw;
+        self.passage_velocity = velocity;
         true
     }
 
@@ -189,10 +206,12 @@ impl PlannerManager {
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             planner: self.planner.snapshot(),
+            configured_wall: self.configured_wall,
             options: self.options,
             global_path: self.global_path.clone(),
             global: self.global.clone(),
             goal: self.goal,
+            requested_goal: self.requested_goal,
             local: self.local.clone(),
             traj_id: self.traj_id,
             last_result: None,
@@ -203,6 +222,7 @@ impl PlannerManager {
             consecutive_failures: self.consecutive_failures,
             motion_context: self.motion_context.clone(),
             goal_yaw: self.goal_yaw,
+            passage_velocity: self.passage_velocity,
         }
     }
     /// # Errors
@@ -228,11 +248,13 @@ impl PlannerManager {
         let global = GlobalTraj::new(global_traj, 0.0);
         let have_recv_pre_agent = planner.config().drone_id <= 0;
         Ok(Self {
+            configured_wall: planner.map_ref().virtual_wall(),
             planner,
             options,
             global_path,
             global,
             goal: Point3::from(goal),
+            requested_goal: None,
             local: None,
             traj_id: 0,
             last_result: None,
@@ -243,6 +265,7 @@ impl PlannerManager {
             consecutive_failures: 0,
             motion_context: None,
             goal_yaw: None,
+            passage_velocity: Vector3::zeros(),
         })
     }
     /// # Errors
@@ -254,6 +277,7 @@ impl PlannerManager {
         goal: Vector3<f64>,
     ) -> Result<()> {
         if (goal - self.goal.coords).norm() < 1e-6 {
+            self.requested_goal = None;
             return Ok(());
         }
         let start = self.global_start(now, measured);
@@ -271,6 +295,7 @@ impl PlannerManager {
         self.global_path = global_path;
         self.global = GlobalTraj::new(global_traj, now);
         self.goal = Point3::from(goal);
+        self.requested_goal = None;
         self.touch_goal = false;
         self.replans = 0;
         Ok(())
@@ -433,6 +458,16 @@ impl PlannerManager {
         self.planner.map_mut()
     }
 
+    pub fn set_route_floor(&mut self, floor: Option<f64>) {
+        let wall = floor.map_or(self.configured_wall, |z| {
+            Some(firefly_map::VirtualWall {
+                ground: self.configured_wall.map_or(z, |w| w.ground.max(z)),
+                ceil: self.configured_wall.map_or(f64::INFINITY, |w| w.ceil),
+            })
+        });
+        self.map_mut().set_virtual_wall(wall);
+    }
+
     #[must_use]
     pub fn drone_id(&self) -> i32 {
         self.planner.config().drone_id
@@ -521,6 +556,14 @@ impl PlannerManager {
         now: f64,
         measured: Option<State>,
     ) -> bool {
+        if let Some(requested) = self.requested_goal
+            && !self.map().is_occupied_inflated(requested.coords)
+        {
+            match self.set_goal(now, measured, requested.coords) {
+                Ok(()) => return true,
+                Err(error) => log::debug!("恢复任务目标时构造全局轨迹失败：{error}"),
+            }
+        }
         if !self
             .planner
             .map_ref()
@@ -552,6 +595,7 @@ impl PlannerManager {
                             );
                             self.global_path = new_path;
                             self.global = GlobalTraj::new(new_global_traj, now);
+                            self.requested_goal.get_or_insert(self.goal);
                             self.goal = Point3::from(pt);
                             return true;
                         }
@@ -572,6 +616,10 @@ impl PlannerManager {
             t -= step;
         }
         false
+    }
+
+    pub(crate) fn following_requested_goal(&self) -> bool {
+        self.requested_goal.is_none()
     }
 
     /// 上游 planNextWaypoint 使用 odom P/V 和零加速度；离线无观测时沿执行轨迹取 P/V。
@@ -886,7 +934,9 @@ impl PlannerManager {
             g.glb_t_of_lc_tgt = t_end;
         }
         let end_dist = (self.goal.coords - target).norm();
-        let target_vel = if end_dist < max_vel * max_vel / (2.0 * max_acc.max(1e-9)) {
+        let target_vel = if touch_goal {
+            self.passage_velocity
+        } else if end_dist < max_vel * max_vel / (2.0 * max_acc.max(1e-9)) {
             Vector3::zeros()
         } else {
             g.traj

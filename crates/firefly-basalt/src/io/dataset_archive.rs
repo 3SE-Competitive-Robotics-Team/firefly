@@ -1,6 +1,6 @@
 use super::dataset_io::{AccelData, GyroData};
 use crate::utils::common_types::CerealBinary;
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::Vector3;
 use std::io::{Read, Write};

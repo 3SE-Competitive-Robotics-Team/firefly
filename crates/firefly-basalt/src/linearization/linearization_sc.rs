@@ -16,7 +16,7 @@ use crate::{
         sc_ba_base::{self, AbsLinData, RelLinData},
     },
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};

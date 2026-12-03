@@ -104,7 +104,7 @@ def main():
     if list(output.shape) != output_shape:
         raise ValueError("Quantized output shape changed")
     manifest = {
-        "schema": 1, "model": quantized.name,
+        "model": quantized.name,
         "quantization": "int8_qdq", "input": [1, 3, args.height, args.width],
         "camera": list(CAMERA_SIZE),
         "output": "yolo_xywh_score", "classes": ["h_marker"],

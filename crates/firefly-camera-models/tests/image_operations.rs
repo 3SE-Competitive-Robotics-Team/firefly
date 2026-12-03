@@ -1,6 +1,6 @@
 #![allow(clippy::float_cmp, clippy::cast_possible_truncation)]
-use firefly_calibration::image::image::Image;
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::Image;
+use firefly_camera_models::image::image::ManagedImage;
 use nalgebra::Vector2;
 use serde_json::Value;
 

@@ -71,14 +71,7 @@ pub(super) fn managed(root: &Path) -> io::Result<Vec<(Manifest, PathBuf)>> {
     let mut runs = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir()
-            || (slot(&entry.path()).is_none()
-                && entry
-                    .file_name()
-                    .as_encoded_bytes()
-                    .first()
-                    .is_none_or(|b| !b.is_ascii_digit()))
-        {
+        if !entry.file_type()?.is_dir() || slot(&entry.path()).is_none() {
             continue;
         }
         let path = entry.path();
@@ -160,23 +153,41 @@ fn available(root: &Path) -> io::Result<u64> {
 
 // Acquire both locks nonblocking while holding the root lock. Readers and
 // writers can finish without ever waiting on a pruner that is waiting for them.
-fn retire(root: &Path, path: &Path) -> io::Result<bool> {
+fn retirement_locks(path: &Path) -> io::Result<Option<(File, File)>> {
     let active = File::open(path.join(".active.lock"))?;
     let readers = File::open(path.join(".read.lock"))?;
     if !exclusive(&active)? || !exclusive(&readers)? {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some((active, readers)))
+}
+
+fn retire(root: &Path, path: &Path) -> io::Result<bool> {
+    let Some(_lease) = retirement_locks(path)? else {
+        return Ok(false);
+    };
+    retire_batch(root, &[path])?;
+    Ok(true)
+}
+
+fn retire_batch(root: &Path, paths: &[&Path]) -> io::Result<()> {
     let trash = root.join(".deleting");
     if trash.try_exists()? {
         return Err(invalid("archive retirement path is occupied"));
     }
     let intent = root.join(".prune-in-progress");
     File::create_new(&intent)?.sync_all()?;
+    fs::create_dir(&trash)?;
     sync_dir(root)?;
-    fs::rename(path, &trash)?;
+    for path in paths {
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("invalid retirement path"))?;
+        fs::rename(path, trash.join(name))?;
+    }
+    sync_dir(&trash)?;
     sync_dir(root)?;
-    finish_retirement(root, &intent)?;
-    Ok(true)
+    finish_retirement(root, &intent)
 }
 
 fn finish_retirement(root: &Path, intent: &Path) -> io::Result<()> {
@@ -324,34 +335,53 @@ pub(super) fn make_room(
             "write is larger than the archive budget",
         ));
     }
+    let boot_id = current_boot();
     let mut cleaning = false;
     loop {
         let runs = managed(root)?;
         let mut total = extra;
         let mut promised = extra;
-        for (_, path) in &runs {
-            let usage = usage(path)?;
+        let mut candidates = Vec::new();
+        for (manifest, path) in runs {
+            let usage = usage(&path)?;
             total = total.saturating_add(usage.charged);
             promised = promised.saturating_add(usage.outstanding);
+            if Some(path.as_path()) != current && !this_boot(&manifest, boot_id.as_deref()) {
+                candidates.push((path, usage));
+            }
         }
-        let enough_disk = available(root)? >= promised.saturating_add(limits.keep_free_bytes);
-        let fits = total <= limits.max_bytes && enough_disk;
+        let disk_fits = |promised: u64| -> io::Result<bool> {
+            Ok(available(root)? >= promised.saturating_add(limits.keep_free_bytes))
+        };
+        let fits = total <= limits.max_bytes && disk_fits(promised)?;
         if fits && (!cleaning || total <= limits.cleanup_bytes) {
             return Ok(());
         }
         cleaning = true;
-        let mut retired = false;
-        let boot_id = current_boot();
-        for (m, path) in runs {
-            if this_boot(&m, boot_id.as_deref()) {
-                continue;
-            }
-            if Some(path.as_path()) != current && retire(root, &path)? {
-                retired = true;
-                break;
+        let mut batch = Vec::new();
+        let mut projected_free = available(root)?;
+        for (path, usage) in &candidates {
+            if let Some(locks) = retirement_locks(path)? {
+                batch.push((path.as_path(), locks));
+                total -= usage.charged;
+                promised -= usage.outstanding;
+                projected_free = projected_free
+                    .saturating_add(usage.charged - usage.outstanding - METADATA_BUDGET);
+                if total <= limits.cleanup_bytes
+                    && projected_free >= promised.saturating_add(limits.keep_free_bytes)
+                {
+                    break;
+                }
             }
         }
-        if retired {
+        if !batch.is_empty() {
+            retire_batch(
+                root,
+                &batch.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+            )?;
+            if total <= limits.cleanup_bytes && disk_fits(promised)? {
+                return Ok(());
+            }
             continue;
         }
         if let Some(path) = current
@@ -487,8 +517,9 @@ impl Segment {
             .bytes
             .checked_add(additional)
             .ok_or_else(|| invalid("segment size overflow"))?;
+        let rrd = self.path.extension().is_some_and(|ext| ext == "partial");
         if need <= self.end {
-            if self.checked.elapsed() >= Duration::from_secs(10) {
+            if !rrd && self.checked.elapsed() >= Duration::from_secs(10) {
                 let _guard = global(&self.run.0.runs)?;
                 // Already-funded bytes include the footer of the open RRD.
                 if let Err(error) = make_room(
@@ -506,21 +537,28 @@ impl Segment {
         }
         let _guard = global(&self.run.0.runs)?;
         let limits = &self.run.0.limits;
-        // Small test budgets and short text segments should not reserve a large window.
-        let window = (limits.max_bytes / 128).clamp(1, 1 << 20);
-        let preferred = need.saturating_add(window - 1) / window * window;
-        let fund = |end| {
-            make_room(
-                &self.run.0.runs,
-                Some(self.run.path()),
-                limits,
-                end - self.end,
-            )
+        // A funded RRD continues to encode while the maintenance thread retires old runs.
+        let window = if rrd {
+            limits
+                .rrd_segment_bytes
+                .min(limits.max_bytes - limits.cleanup_bytes)
+        } else {
+            (limits.max_bytes / 128).clamp(1, 1 << 20)
         };
-        let end = match fund(preferred) {
+        let preferred = need.checked_next_multiple_of(window).unwrap_or(need);
+        let fund = |end, current| make_room(&self.run.0.runs, current, limits, end - self.end);
+        let active = Some(self.run.path());
+        let end = match fund(
+            preferred,
+            if rrd && preferred != need {
+                None
+            } else {
+                active
+            },
+        ) {
             Ok(()) => preferred,
             Err(e) if preferred != need && e.kind() == io::ErrorKind::StorageFull => {
-                fund(need)?;
+                fund(need, active)?;
                 need
             }
             Err(e) => return Err(e),

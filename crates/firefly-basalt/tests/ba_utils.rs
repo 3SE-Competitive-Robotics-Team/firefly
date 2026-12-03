@@ -2,9 +2,9 @@ use firefly_basalt::{
     utils::ba_utils::{compute_rel_pose, linearize_point},
     vi_estimator::landmark_database::Keypoint,
 };
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{
     Isometry3, Quaternion, SMatrix, SVector, Translation3, UnitQuaternion, Vector2, Vector4,
 };

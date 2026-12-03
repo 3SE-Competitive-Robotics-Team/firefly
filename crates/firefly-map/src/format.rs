@@ -174,7 +174,7 @@ impl std::str::FromStr for MapFile {
 
 impl std::fmt::Display for MapFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "FORMAT     firefly-map   1")?;
+        writeln!(f, "FORMAT     firefly-map")?;
         writeln!(f, "RESOLUTION {:.3}", self.resolution)?;
         writeln!(
             f,
@@ -255,7 +255,7 @@ impl Parser {
             };
             match first {
                 "FORMAT" => {
-                    if rest.len() != 2 || rest[0] != "firefly-map" || rest[1] != "1" {
+                    if rest != ["firefly-map"] {
                         return Err(err("unsupported FORMAT"));
                     }
                 }
@@ -495,7 +495,7 @@ mod tests {
 
     const SAMPLE: &str = "\
 # demo
-FORMAT     firefly-map   1
+FORMAT     firefly-map
 RESOLUTION 0.4
 ORIGIN     0 0 0
 DIMS       50 20 8
@@ -568,15 +568,16 @@ MOTION sphere 15 4 1 0.5
 
     #[test]
     fn unknown_shape_rejected() {
-        let e = "FORMAT firefly-map 1\nRESOLUTION 0.4\nORIGIN 0 0 0\nDIMS 10 10 10\nMOTION cube 1 2 3\n"
-            .parse::<MapFile>()
-            .unwrap_err();
+        let e =
+            "FORMAT firefly-map\nRESOLUTION 0.4\nORIGIN 0 0 0\nDIMS 10 10 10\nMOTION cube 1 2 3\n"
+                .parse::<MapFile>()
+                .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidArgument);
     }
 
     #[test]
     fn nonmonotonic_waypoint_rejected() {
-        let e = "FORMAT firefly-map 1\nRESOLUTION 0.4\nORIGIN 0 0 0\nDIMS 10 10 10\nMOTION box 1 2 3 1 1 1\n5 1 1 1\n3 2 2 2\n"
+        let e = "FORMAT firefly-map\nRESOLUTION 0.4\nORIGIN 0 0 0\nDIMS 10 10 10\nMOTION box 1 2 3 1 1 1\n5 1 1 1\n3 2 2 2\n"
             .parse::<MapFile>()
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidArgument);

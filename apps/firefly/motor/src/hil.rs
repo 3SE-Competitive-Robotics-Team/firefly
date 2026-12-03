@@ -83,8 +83,6 @@ fn forward(ports: &Ports) -> firefly_error::Result<()> {
             if matches!(message, Message::Sticks(_)) {
                 writer.write_message(&message)?;
                 stats.control_messages += 1;
-            } else if matches!(message, Message::Log(_)) {
-                write_with_control_priority(&mut writer, ports, &message, &mut stats)?;
             } else {
                 write_telemetry(&mut writer, ports, &message, &mut stats)?;
             }
@@ -110,8 +108,24 @@ fn write_telemetry<W: Write>(
     message: &Message,
     stats: &mut Stats,
 ) -> std::io::Result<()> {
+    if matches!(
+        message,
+        Message::Depth(_)
+            | Message::Voxels(_)
+            | Message::Viz(_)
+            | Message::Scalar(_)
+            | Message::Log(_)
+    ) {
+        ports.drain(Some(Kind::VioPrediction), |prediction| {
+            write_with_control_priority(writer, ports, &prediction, stats)?;
+            stats.telemetry_messages += 1;
+            Ok(())
+        })?;
+    }
     write_with_control_priority(writer, ports, message, stats)?;
-    stats.telemetry_messages += 1;
+    if !matches!(message, Message::Log(_)) {
+        stats.telemetry_messages += 1;
+    }
     Ok(())
 }
 
@@ -195,6 +209,13 @@ mod tests {
         let control = Ports::open(&node, &prefix).unwrap();
         let publisher =
             Publisher::with_topic_and_buffer(&node, &topic, Some(STICKS_BUFFER_SIZE)).unwrap();
+        let predictions = Publisher::with_topic_buffer_publishers(
+            &node,
+            &format!("{prefix}/VioPrediction"),
+            Some(firefly_pubsub::odom::VIO_PREDICTION_BUFFER_SIZE),
+            Some(1),
+        )
+        .unwrap();
         let mut writer = FrameWriter::new(ControlDuringWrite {
             bytes: Vec::new(),
             frame_start: 0,
@@ -204,6 +225,11 @@ mod tests {
         let mut stats = Stats::default();
         let mut expected = Vec::new();
         for sequence in 0..2 {
+            let prediction = firefly_pubsub::odom::VioPrediction {
+                sequence,
+                ..Default::default()
+            };
+            assert_eq!(predictions.publish_counted(prediction).unwrap().0, 1);
             let mut scalar = ScalarMessage::base(1., "hil/board");
             scalar.scalar_count = 4;
             scalar.sequence = sequence;
@@ -211,10 +237,15 @@ mod tests {
             write_telemetry(&mut writer, &control, &message, &mut stats).unwrap();
             if sequence > 0 {
                 expected.push(Message::Sticks(SticksMessage {
-                    state_time: sequence as f64,
+                    state_time: (sequence * 2) as f64,
                     ..Default::default()
                 }));
             }
+            expected.push(Message::VioPrediction(prediction));
+            expected.push(Message::Sticks(SticksMessage {
+                state_time: (sequence * 2 + 1) as f64,
+                ..Default::default()
+            }));
             expected.push(message);
         }
         for sequence in 0..2 {
@@ -222,9 +253,9 @@ mod tests {
                 sequence,
                 ..Default::default()
             });
-            write_with_control_priority(&mut writer, &control, &message, &mut stats).unwrap();
+            write_telemetry(&mut writer, &control, &message, &mut stats).unwrap();
             expected.push(Message::Sticks(SticksMessage {
-                state_time: (sequence + 2) as f64,
+                state_time: (sequence + 4) as f64,
                 ..Default::default()
             }));
             expected.push(message);
@@ -236,8 +267,8 @@ mod tests {
             actual.push(frame.message);
         }
         assert_eq!(actual, expected);
-        assert_eq!(stats.control_messages, 3);
-        assert_eq!(stats.telemetry_messages, 2);
+        assert_eq!(stats.control_messages, 5);
+        assert_eq!(stats.telemetry_messages, 4);
         let mut pending = Vec::new();
         control
             .drain(Some(Kind::Sticks), |message| {
@@ -248,7 +279,7 @@ mod tests {
         assert_eq!(
             pending,
             [Message::Sticks(SticksMessage {
-                state_time: 4.,
+                state_time: 6.,
                 ..Default::default()
             })]
         );

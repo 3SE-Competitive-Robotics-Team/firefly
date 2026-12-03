@@ -28,10 +28,10 @@ use crate::{
         vio_config::VioConfig,
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::stereographic_param::StereographicParam;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::stereographic_param::StereographicParam;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{DMatrix, DVector, Isometry3, Quaternion, UnitQuaternion, Vector3, Vector4};
 use std::{
@@ -1422,7 +1422,7 @@ impl<S: BasaltScalar> VioEstimatorEngine for SqrtKeypointVioEstimator<S> {
 mod tests {
     use super::*;
     use crate::{optical_flow::AffineCompact2, utils::vio_config::LinearizationType};
-    use firefly_calibration::camera::generic_camera::GenericCamera;
+    use firefly_camera_models::camera::generic_camera::GenericCamera;
     use nalgebra::{Matrix2, Vector2};
 
     fn initialization_oracle<S: BasaltScalar>(key: &str, tolerance: f64) {

@@ -15,7 +15,7 @@ image.workspace = true
 firefly-error.workspace = true
 firefly-opengv.workspace = true
 purecv.workspace = true
-firefly-calibration.workspace = true
+firefly-camera-models.workspace = true
 nalgebra.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

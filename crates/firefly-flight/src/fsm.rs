@@ -212,7 +212,7 @@ fn d_takeoff_complete_climb_frac() -> f32 {
     0.50
 }
 fn d_min_takeoff_altitude() -> f32 {
-    0.3
+    0.2
 }
 fn d_max_takeoff_altitude() -> f32 {
     10.0
@@ -404,6 +404,9 @@ impl FlightFsm {
         self.target = state.position;
         self.ramp_z = state.position.z;
         self.target_yaw = crate::state::yaw_of(state.attitude);
+        if self.state == FlightState::Land {
+            self.vertical.reset(0., state.velocity.z, state.position.z);
+        }
     }
 
     /// 相对起飞点高度（m；未锁存起飞点时为 0）。
@@ -728,7 +731,7 @@ impl FlightFsm {
         let gain = max_velocity / if ascend { 0.3 } else { 0.2 };
         let target = (goal - self.vertical.current_position()) * gain;
         if ascend {
-            target.clamp(0.0, max_velocity)
+            target.clamp(-max_velocity, max_velocity)
         } else {
             target.clamp(-max_velocity, 0.0)
         }
@@ -919,6 +922,23 @@ mod tests {
     use super::*;
 
     const DT: f32 = 0.005;
+
+    #[test]
+    fn takeoff_reference_converges_after_braking_past_a_low_hover_goal() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Arm).unwrap();
+        rig.cmd(Command::Takeoff { altitude: 0.4 }).unwrap();
+        let goal = rig.state.position.z + 0.4;
+        rig.state.position.z = goal + 0.11;
+        rig.fsm.vertical.reset(0., 0., rig.state.position.z);
+        for _ in 0..400 {
+            let out = rig.fsm.update(0.02, &rig.state, None, ok_health());
+            rig.state.position.z = out.setpoint.position.z;
+            rig.state.velocity.z = out.setpoint.velocity.z;
+        }
+        assert_eq!(rig.fsm.state(), FlightState::Hold);
+        assert!((rig.state.position.z - goal).abs() < 1e-5);
+    }
 
     #[test]
     fn hold_restores_height_after_vertical_displacement() {
@@ -1137,13 +1157,16 @@ mod tests {
         let mut rig = Rig::new();
         rig.cmd(Command::Arm).unwrap();
         assert_eq!(
-            rig.cmd(Command::Takeoff { altitude: 0.1 }),
+            rig.cmd(Command::Takeoff { altitude: 0.19 }),
             Err(Reject::AltitudeOutOfRange)
         );
         assert_eq!(
             rig.cmd(Command::Takeoff { altitude: 50.0 }),
             Err(Reject::AltitudeOutOfRange)
         );
+        rig.cmd(Command::Takeoff { altitude: 0.20 }).unwrap();
+        rig.ticks(1000);
+        assert_eq!(rig.fsm.state(), FlightState::Hold);
     }
 
     #[test]

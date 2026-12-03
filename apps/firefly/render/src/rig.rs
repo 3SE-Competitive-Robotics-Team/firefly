@@ -23,6 +23,8 @@ pub const DOWNTILT_DEG: f32 = firefly_base::rig::DOWNTILT_DEG as f32;
 
 /// 传感器近平面（米，与深度有效下限一致）。
 pub const SENSOR_NEAR: f32 = 0.05;
+/// Downward images include the pad while the camera is resting about 2 cm above it.
+const DOWN_NEAR: f32 = 0.005;
 /// 传感器远平面（米，仅文档口径：`Bevy` 用无限远反向 Z，远裁剪由
 /// [`crate::sensors`] 的有效掩码承担）。
 pub const SENSOR_FAR: f32 = 100.0;
@@ -91,13 +93,13 @@ impl CameraMount {
 
 /// 传感器投影（固定分辨率，纵横比不跟随窗口）。
 #[must_use]
-fn camera_projection(aspect_ratio: f32) -> Projection {
+fn camera_projection(aspect_ratio: f32, near: f32) -> Projection {
     Projection::Perspective(bevy::camera::PerspectiveProjection {
         fov: FOV_Y_DEG.to_radians(),
         aspect_ratio,
-        near: SENSOR_NEAR,
+        near,
         far: SENSOR_FAR,
-        near_clip_plane: Vec4::new(0.0, 0.0, -1.0, -SENSOR_NEAR),
+        near_clip_plane: Vec4::new(0.0, 0.0, -1.0, -near),
     })
 }
 
@@ -172,7 +174,7 @@ pub fn spawn_rig(
             RenderTarget::from(target),
             Camera3d::default(),
             Msaa::Off,
-            camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32),
+            camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32, SENSOR_NEAR),
             Tonemapping::Linear,
             CompositingSpace::Srgb,
             sensor_exposure,
@@ -190,8 +192,9 @@ pub fn spawn_rig(
         },
         RenderTarget::from(down),
         Camera3d::default(),
-        Msaa::Off,
-        camera_projection(DOWN_WIDTH as f32 / DOWN_HEIGHT as f32),
+        // Subpixel coverage preserves the H edges used to measure height from the CIF image.
+        Msaa::Sample4,
+        camera_projection(DOWN_WIDTH as f32 / DOWN_HEIGHT as f32, DOWN_NEAR),
         Tonemapping::Linear,
         CompositingSpace::Srgb,
         sensor_exposure,
@@ -211,7 +214,7 @@ pub fn spawn_rig(
         },
         Camera3d::default(),
         Msaa::Off,
-        camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32),
+        camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32, SENSOR_NEAR),
         sensor_layers,
         Eye::Depth,
         CameraMount::bundle(FrameId::DEPTH_CAMERA, &pose),
@@ -219,27 +222,10 @@ pub fn spawn_rig(
     ));
 }
 
-/// Fixed simulated camera rig, with RDF optical axes and pixel-center intrinsics.
+/// Nominal geometry for all three rendered cameras.
 #[must_use]
 pub fn camera_calibrations() -> firefly_pubsub::camera::CameraRig {
-    use firefly_pubsub::camera::{CameraCalibration, CameraRig};
-
-    let camera = |width, height, frame| {
-        let focal = height as f64 * 0.5 / (rig::FOV_Y_DEG.to_radians() * 0.5).tan();
-        let [cx, cy] = rig::principal_point(width, height);
-        let mounting = rig::body_from_optical(frame);
-        CameraCalibration {
-            resolution: [width as u32, height as u32],
-            intrinsics: [focal, focal, cx, cy],
-            translation: mounting.isometry().translation.vector.into(),
-            rotation_xyzw: mounting.isometry().rotation.coords.into(),
-        }
-    };
-    CameraRig {
-        left: camera(IMAGE_WIDTH, IMAGE_HEIGHT, FrameId::LEFT_CAMERA),
-        right: camera(IMAGE_WIDTH, IMAGE_HEIGHT, FrameId::RIGHT_CAMERA),
-        down: camera(DOWN_WIDTH, DOWN_HEIGHT, FrameId::DOWN_CAMERA),
-    }
+    firefly_pubsub::camera::CameraRig::nominal(true)
 }
 
 /// rig 相机摆位（纯函数：`poll_pose` 在同系统内调用，保证渲染用新变换出图）。
@@ -295,7 +281,16 @@ mod tests {
             let optical_rotation = Quat::from_array(camera.rotation_xyzw.map(|v| v as f32));
             let origin = Vec3::from_array(camera.translation.map(|v| v as f32));
             let world_from_view = CameraMount::new(frame).at_pose(&body);
-            let clip_from_view = camera_projection(width / height).get_clip_from_view();
+            let near = if frame == FrameId::DOWN_CAMERA {
+                DOWN_NEAR
+            } else {
+                SENSOR_NEAR
+            };
+            let clip_from_view = camera_projection(width / height, near).get_clip_from_view();
+            if frame == FrameId::DOWN_CAMERA {
+                let pad = clip_from_view * Vec3::new(0., 0., -0.02).extend(1.);
+                assert!((0.0..1.0).contains(&(pad.z / pad.w)));
+            }
             for point in [Vec3::new(0.2, 0.3, 2.), Vec3::new(-0.4, -0.2, 1.)] {
                 let world = body.pos + body.quat * (origin + optical_rotation * point);
                 let view =
@@ -314,8 +309,8 @@ mod tests {
 
     #[test]
     fn sensor_projection_matches_integer_pixel_centers() {
-        let projection =
-            camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32).get_clip_from_view();
+        let projection = camera_projection(IMAGE_WIDTH as f32 / IMAGE_HEIGHT as f32, SENSOR_NEAR)
+            .get_clip_from_view();
         let focal =
             (IMAGE_HEIGHT as f64 / 2.0) / (firefly_base::rig::FOV_Y_DEG.to_radians() / 2.0).tan();
         let [cx, cy] = firefly_base::rig::principal_point(IMAGE_WIDTH, IMAGE_HEIGHT);

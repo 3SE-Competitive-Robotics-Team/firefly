@@ -1,7 +1,7 @@
 use firefly_basalt::vio_sim::Simulation;
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::observation::TimeCamId;
 use nalgebra::{Isometry3, Vector2, Vector3, Vector4};
 use serde_json::Value;
 

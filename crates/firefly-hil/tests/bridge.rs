@@ -415,6 +415,54 @@ fn fc_attitude_downlink_preserves_capture_time_and_source_sequence() {
 }
 
 #[test]
+fn restarting_single_publisher_preserves_queued_samples_and_accepts_new_sequences() {
+    use firefly_pubsub::{
+        odom::{VIO_PREDICTION_BUFFER_SIZE, VioPrediction},
+        publish::Publisher,
+    };
+    let node = create_node().unwrap();
+    let prefix = prefix("restart");
+    let ports = TelemetrySubscribers::open(&node, &prefix).unwrap();
+    let topic = format!("{prefix}/VioPrediction");
+    let mut delivered = Vec::new();
+    let mut drain = || {
+        ports
+            .drain(Some(Kind::VioPrediction), |message| {
+                if let Message::VioPrediction(row) = message {
+                    delivered.push(row.sequence);
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    for _ in 0..3 {
+        let source = Publisher::with_topic_buffer_publishers(
+            &node,
+            &topic,
+            Some(VIO_PREDICTION_BUFFER_SIZE),
+            Some(1),
+        )
+        .unwrap();
+        source
+            .publish(VioPrediction {
+                sequence: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        drain();
+        source
+            .publish(VioPrediction {
+                sequence: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(source);
+        drain();
+    }
+    assert_eq!(delivered, [1, 2, 1, 2, 1, 2]);
+}
+
+#[test]
 fn every_uplink_route_roundtrips_through_ipc_and_wire() {
     let node = create_node().unwrap();
     let board = prefix("board");

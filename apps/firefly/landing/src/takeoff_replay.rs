@@ -24,14 +24,11 @@ struct Frame {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Replay {
-    Mission {
-        frames: Vec<Frame>,
-        events: Vec<TimedEvent>,
-        end: Option<f64>,
-    },
-    Single(Vec<Frame>),
+#[serde(deny_unknown_fields)]
+struct Replay {
+    frames: Vec<Frame>,
+    events: Vec<TimedEvent>,
+    end: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +206,7 @@ fn measure(
             .filter_map(|o| {
                 settings
                     .geometry
-                    .horizontal_target(o.rectangle, camera)
+                    .horizontal_outline(o, camera)
                     .map(|t| (o, t))
             })
             .min_by(|a, b| a.1.reprojection_px.total_cmp(&b.1.reprojection_px))
@@ -350,13 +347,11 @@ impl Observer {
         time: f64,
         pad: Option<Vector3<f64>>,
         vio: Option<OverlapSample>,
-        scoped: bool,
     ) -> &'static str {
         if matches!(self.state, State::Abort(_)) {
             return self.state.name();
         }
-        if scoped
-            && !self.saw_fc_takeoff
+        if !self.saw_fc_takeoff
             && active == Some(true)
             && !takeoff_report.is_some_and(|t| {
                 self.launch.is_some_and(|start| t >= start) && (0.0..=0.25).contains(&(time - t))
@@ -369,20 +364,14 @@ impl Observer {
                 self.saw_fc_takeoff = true;
                 self.observe(time, pad, vio);
             }
-            Some(false) if scoped && self.saw_fc_takeoff => {
+            Some(false) if self.saw_fc_takeoff => {
                 self.state = State::Abort("abort_fc_left_takeoff");
             }
-            Some(false) if scoped && self.launch.is_some_and(|start| time - start > 1.5) => {
+            Some(false) if self.launch.is_some_and(|start| time - start > 1.5) => {
                 self.state = State::Abort("abort_fc_takeoff_timeout");
             }
-            Some(false) => {
-                if !scoped {
-                    *self = Self::default();
-                }
-                return "waiting_for_fc";
-            }
             None if self.launch.is_some() => self.state = State::Abort("abort_fc_stale"),
-            None => return "waiting_for_fc",
+            Some(false) | None => return "waiting_for_fc",
         }
         self.state.name()
     }
@@ -469,16 +458,12 @@ impl Observer {
 
 pub(crate) fn run(settings: &Settings, manifest: &Path) -> Result<()> {
     let file = File::open(manifest).map_err(|e| external("takeoff.open", e))?;
-    let input: Replay = serde_json::from_reader(BufReader::new(file))
+    let Replay {
+        frames,
+        events,
+        end,
+    } = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| external("takeoff.manifest", e))?;
-    let (frames, events, scoped, end) = match input {
-        Replay::Mission {
-            frames,
-            events,
-            end,
-        } => (frames, events, true, end),
-        Replay::Single(frames) => (frames, Vec::new(), false, None),
-    };
     if events.iter().any(|e| !e.time.is_finite())
         || events.windows(2).any(|w| w[0].time > w[1].time)
     {
@@ -488,7 +473,6 @@ pub(crate) fn run(settings: &Settings, manifest: &Path) -> Result<()> {
     }
     let mut events = events.into_iter().peekable();
     let mut mission = MissionReplay::default();
-    let mut legacy = Observer::default();
     let mut previous = None;
     if end.is_some_and(|t| !t.is_finite() || frames.last().is_some_and(|f| f.time > t)) {
         return Err(invalid("invalid replay end time"));
@@ -516,13 +500,9 @@ pub(crate) fn run(settings: &Settings, manifest: &Path) -> Result<()> {
         } = measure(settings, img.as_raw(), imu)?;
         let vio = frame.vio.and_then(|v| v.overlap(imu, level_body_from_h));
         mission.advance(&mut events, frame.time);
-        let observer = if scoped {
-            match &mut mission.attempt {
-                Attempt::TakingOff(observer) => Some(observer),
-                _ => None,
-            }
-        } else {
-            Some(&mut legacy)
+        let observer = match &mut mission.attempt {
+            Attempt::TakingOff(observer) => Some(observer),
+            _ => None,
         };
         let (state, alignment) = if let Some(observer) = observer {
             let state = observer.sample(
@@ -531,7 +511,6 @@ pub(crate) fn run(settings: &Settings, manifest: &Path) -> Result<()> {
                 frame.time,
                 pad,
                 vio,
-                scoped,
             );
             let alignment = match observer.state {
                 State::Eligible(a) => Some(serde_json::json!({"yaw_rad": a.yaw,
@@ -596,13 +575,13 @@ mod tests {
         };
         for stamp in [None, Some(9.99), Some(10.2)] {
             assert_eq!(
-                obs.sample(Some(true), stamp, 10.1, None, None, true),
+                obs.sample(Some(true), stamp, 10.1, None, None),
                 "waiting_for_fc"
             );
             assert!(!obs.saw_fc_takeoff);
         }
         assert_eq!(
-            obs.sample(Some(true), Some(10.05), 10.1, None, None, true),
+            obs.sample(Some(true), Some(10.05), 10.1, None, None),
             "seeking_h"
         );
         assert!(obs.saw_fc_takeoff);

@@ -50,7 +50,7 @@ def unique_pairs(values, label):
 
 def snapshots(problem, replay):
     """Validate provenance and reconstruct updates without changing the inputs."""
-    if problem["format"] != "rootslam-global-ba-numerical-problem" or problem["version"] != 1:
+    if problem["format"] != "rootslam-global-ba-numerical-problem":
         raise ValueError("Unsupported RootSLAM numerical problem format")
     if problem["revision"] != replay["revision"]:
         raise ValueError("Problem and replay revisions differ")

@@ -5,9 +5,9 @@ use firefly_basalt::spline::se3_spline::PosePosSo3Jacobian;
 use firefly_basalt::spline::se3_spline::Se3Spline;
 use firefly_basalt::spline::so3_spline::Jacobian as So3Jacobian;
 use firefly_basalt::utils::sophus_utils::so3_exp;
-use firefly_calibration::calibration::calib_bias::CalibAccelBias;
-use firefly_calibration::calibration::calib_bias::CalibGyroBias;
-use firefly_calibration::spline::spline_common::Jacobian as PositionJacobian;
+use firefly_camera_models::calibration::calib_bias::CalibAccelBias;
+use firefly_camera_models::calibration::calib_bias::CalibGyroBias;
+use firefly_camera_models::spline::spline_common::Jacobian as PositionJacobian;
 use nalgebra::{Isometry3, SMatrix, SVector, Translation3, UnitQuaternion, Vector3};
 use serde_json::Value;
 fn check<const R: usize, const C: usize>(actual: &SMatrix<f64, R, C>, expected: &Value) {

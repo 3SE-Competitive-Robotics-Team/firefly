@@ -285,18 +285,6 @@ fn launch_stack(
         stack.launch(supervisor)?;
         stack.launch(program(release.join("pilot"), &["--simulation"]))?;
         stack.launch(program(release.join("landing"), &["--simulation"]))?;
-        if navigates {
-            stack.launch(program(release.join("traj"), &[]))?;
-            let high = plans
-                .iter()
-                .flat_map(|p| &p.waypoints)
-                .any(|w| w.offset[2] > 2.0);
-            let mut planner = program(release.join("planner"), &[]);
-            if high {
-                planner.args(["--config", "configs/planner-cuboid-sil.toml"]);
-            }
-            stack.launch(planner)?;
-        }
         stack.launch(program(prefix.join("bin/firefly-daemon"), &[]))?;
     }
     Ok(())
@@ -370,15 +358,23 @@ fn claim_environment(root: &Path) -> firefly_error::Result<fs::File> {
     Ok(lock)
 }
 
-fn install_daemon(root: &Path, prefix: &Path) -> io::Result<PathBuf> {
+fn install_daemon(root: &Path, prefix: &Path, plans: &[Plan]) -> io::Result<PathBuf> {
     fs::create_dir(prefix.join("bin"))?;
     fs::create_dir(prefix.join("configs"))?;
     std::os::unix::fs::symlink(root.join("logs"), prefix.join("logs"))?;
+    let high = plans
+        .iter()
+        .flat_map(|p| &p.waypoints)
+        .any(|w| w.offset[2] > 2.0);
     for entry in fs::read_dir(root.join("configs"))? {
         let entry = entry?;
         if entry.file_name() != "processes.toml" {
             std::os::unix::fs::symlink(
-                entry.path(),
+                if high && entry.file_name() == "planner.toml" {
+                    root.join("configs/planner-cuboid-sil.toml")
+                } else {
+                    entry.path()
+                },
                 prefix.join("configs").join(entry.file_name()),
             )?;
         }
@@ -391,7 +387,7 @@ fn install_daemon(root: &Path, prefix: &Path) -> io::Result<PathBuf> {
         root.join("target/release/firefly-daemon"),
         prefix.join("bin/firefly-daemon"),
     )?;
-    for binary in ["firefly-rootslam", "depth"] {
+    for binary in ["firefly-rootslam", "depth", "planner", "traj"] {
         std::os::unix::fs::symlink(
             root.join("target/release").join(binary),
             prefix.join("bin").join(binary),
@@ -531,7 +527,7 @@ pub fn run(hil: bool, paths: &[PathBuf], seed: u64) -> firefly_error::Result<()>
     let socket = if hil {
         firefly_mission::runtime_dir().join("hil-mission.sock")
     } else {
-        install_daemon(&root, prefix.path())?
+        install_daemon(&root, prefix.path(), &plans)?
     };
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, stack.stopped.clone())?;
@@ -688,7 +684,7 @@ mod tests {
             .prefix("sil-")
             .tempdir_in(root.join("target"))
             .unwrap();
-        let socket = install_daemon(&root, prefix.path()).unwrap();
+        let socket = install_daemon(&root, prefix.path(), &[]).unwrap();
         let binary = prefix.path().join("bin/firefly-daemon");
         let mut stack = Stack::new(&root, "sil-test").unwrap();
         let path = record(&mut stack, &release).unwrap();

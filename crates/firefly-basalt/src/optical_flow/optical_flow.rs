@@ -7,7 +7,7 @@ use super::{
 use crate::io::dataset_io::ImageData;
 use crate::utils::time_utils::{profile_clock_ns, profile_stage};
 use crate::utils::vio_config::VioConfig;
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::DMatrix;
 use nalgebra::{Matrix2, Vector2};

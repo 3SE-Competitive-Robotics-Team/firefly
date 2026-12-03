@@ -1,5 +1,5 @@
-use firefly_calibration::camera::pinhole_camera::PinholeCamera;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{SMatrix, Vector2, Vector4};
 use serde_json::Value;
 

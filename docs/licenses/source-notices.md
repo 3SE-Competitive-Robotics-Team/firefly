@@ -79,24 +79,24 @@
 | [crates/firefly-basalt/src/vi_estimator/sqrt_keypoint_vo.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/vi_estimator/sqrt_keypoint_vo.rs) | 1 |
 | [crates/firefly-basalt/src/vi_estimator/vio_estimator.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/vi_estimator/vio_estimator.rs) | 1, 100 |
 | [crates/firefly-basalt/src/vio_sim.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/src/vio_sim.rs) | 8, 33, 101 |
-| [crates/firefly-calibration/src/calibration/calib_bias.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/calibration/calib_bias.rs) | 34, 102 |
-| [crates/firefly-calibration/src/calibration/calibration.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/calibration/calibration.rs) | 35, 103 |
-| [crates/firefly-calibration/src/calibration/serialization.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/calibration/serialization.rs) | 1, 104 |
-| [crates/firefly-calibration/src/camera/bal_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/bal_camera.rs) | 1, 105 |
-| [crates/firefly-calibration/src/camera/double_sphere_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/double_sphere_camera.rs) | 1, 106 |
-| [crates/firefly-calibration/src/camera/extended_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/extended_camera.rs) | 1, 107 |
-| [crates/firefly-calibration/src/camera/fov_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/fov_camera.rs) | 1, 108 |
-| [crates/firefly-calibration/src/camera/generic_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/generic_camera.rs) | 1, 109 |
-| [crates/firefly-calibration/src/camera/kannala_brandt_camera4.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/kannala_brandt_camera4.rs) | 1, 110 |
-| [crates/firefly-calibration/src/camera/pinhole_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/pinhole_camera.rs) | 3, 111 |
-| [crates/firefly-calibration/src/camera/pinhole_radtan8_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/pinhole_radtan8_camera.rs) | 36, 112 |
-| [crates/firefly-calibration/src/camera/stereographic_param.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/stereographic_param.rs) | 3, 113 |
-| [crates/firefly-calibration/src/camera/unified_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/camera/unified_camera.rs) | 1, 114 |
-| [crates/firefly-calibration/src/image/image.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/image/image.rs) | 37 |
-| [crates/firefly-calibration/src/observation.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/observation.rs) | 38 |
-| [crates/firefly-calibration/src/spline/rd_bezier.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/spline/rd_bezier.rs) | 1, 115 |
-| [crates/firefly-calibration/src/spline/rd_spline.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/spline/rd_spline.rs) | 1, 116 |
-| [crates/firefly-calibration/src/spline/spline_common.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-calibration/src/spline/spline_common.rs) | 1, 117 |
+| [crates/firefly-camera-models/src/calibration/calib_bias.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/calibration/calib_bias.rs) | 34, 102 |
+| [crates/firefly-camera-models/src/calibration/calibration.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/calibration/calibration.rs) | 35, 103 |
+| [crates/firefly-camera-models/src/calibration/serialization.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/calibration/serialization.rs) | 1, 104 |
+| [crates/firefly-camera-models/src/camera/bal_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/bal_camera.rs) | 1, 105 |
+| [crates/firefly-camera-models/src/camera/double_sphere_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/double_sphere_camera.rs) | 1, 106 |
+| [crates/firefly-camera-models/src/camera/extended_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/extended_camera.rs) | 1, 107 |
+| [crates/firefly-camera-models/src/camera/fov_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/fov_camera.rs) | 1, 108 |
+| [crates/firefly-camera-models/src/camera/generic_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/generic_camera.rs) | 1, 109 |
+| [crates/firefly-camera-models/src/camera/kannala_brandt_camera4.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/kannala_brandt_camera4.rs) | 1, 110 |
+| [crates/firefly-camera-models/src/camera/pinhole_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/pinhole_camera.rs) | 3, 111 |
+| [crates/firefly-camera-models/src/camera/pinhole_radtan8_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/pinhole_radtan8_camera.rs) | 36, 112 |
+| [crates/firefly-camera-models/src/camera/stereographic_param.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/stereographic_param.rs) | 3, 113 |
+| [crates/firefly-camera-models/src/camera/unified_camera.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/camera/unified_camera.rs) | 1, 114 |
+| [crates/firefly-camera-models/src/image/image.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/image/image.rs) | 37 |
+| [crates/firefly-camera-models/src/observation.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/observation.rs) | 38 |
+| [crates/firefly-camera-models/src/spline/rd_bezier.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/spline/rd_bezier.rs) | 1, 115 |
+| [crates/firefly-camera-models/src/spline/rd_spline.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/spline/rd_spline.rs) | 1, 116 |
+| [crates/firefly-camera-models/src/spline/spline_common.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/src/spline/spline_common.rs) | 1, 117 |
 | [crates/firefly-cost/src/integrated.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-cost/src/integrated.rs) | 138 |
 | [crates/firefly-map/src/depth/config.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-map/src/depth/config.rs) | 39 |
 | [crates/firefly-map/src/depth/grid.rs](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-map/src/depth/grid.rs) | 39 |

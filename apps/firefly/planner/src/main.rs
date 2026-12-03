@@ -90,6 +90,7 @@ enum Passage {
     Approaching {
         point: Vector3<f64>,
         successor: Vector3<f64>,
+        successor_floor: Option<f64>,
     },
     Passed,
 }
@@ -468,20 +469,33 @@ impl App {
             let repeated = (target - self.fsm.manager().goal().coords).norm() < 1e-6;
             match self.fsm.set_goal(now, measured, target) {
                 Ok(()) => {
-                    let heading_changed = self
+                    let outgoing = next - target;
+                    let yaw = if goal.arrival == PASS && outgoing.xy().norm() > 1e-6 {
+                        Some(outgoing.y.atan2(outgoing.x))
+                    } else {
+                        (goal.has_yaw == 1).then_some(goal.yaw)
+                    };
+                    let motion_changed = self
                         .fsm
-                        .set_goal_yaw((goal.has_yaw == 1).then_some(goal.yaw));
+                        .set_goal_motion(yaw, (goal.arrival == PASS).then_some(outgoing));
                     if !self.fsm.is_mandatory_stopped() {
+                        self.fsm.manager_mut().set_route_floor(
+                            (goal.max_drop_below_goal_m > 0.)
+                                .then_some(target.z - goal.max_drop_below_goal_m),
+                        );
                         self.output.goal_timestamp = goal.timestamp;
                         self.passage = if goal.arrival == PASS {
                             Passage::Approaching {
                                 point: target,
                                 successor: next,
+                                successor_floor: (goal.max_drop_below_goal_m > 0.).then_some(
+                                    target.z.min(next.z) - firefly_mission::CRUISE_HEIGHT_MARGIN_M,
+                                ),
                             }
                         } else {
                             Passage::Inactive
                         };
-                        self.republish_trajectory = repeated && !heading_changed;
+                        self.republish_trajectory = repeated && !motion_changed;
                     }
                     log::info!(
                         "目标更新 ({:.1},{:.1},{:.1})，重新规划中",
@@ -493,14 +507,22 @@ impl App {
                 Err(e) => log::warn!("目标 ({target:?}) 不可达，忽略：{e}"),
             }
         }
-        if let Passage::Approaching { point, successor } = self.passage
+        if let Passage::Approaching {
+            point,
+            successor,
+            successor_floor,
+        } = self.passage
             && !self.fsm.is_mandatory_stopped()
             && !self.fsm.is_emergency()
             && (point - snapshot.position.coords).norm() <= 0.35
         {
             self.passage = Passage::Inactive;
             match self.fsm.set_goal(now, measured, successor) {
-                Ok(()) => self.passage = Passage::Passed,
+                Ok(()) => {
+                    self.fsm.set_goal_motion(None, None);
+                    self.fsm.manager_mut().set_route_floor(successor_floor);
+                    self.passage = Passage::Passed;
+                }
                 Err(error) => log::warn!("途经点的后继目标不可达：{error}"),
             }
         }

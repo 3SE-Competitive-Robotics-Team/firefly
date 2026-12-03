@@ -17,10 +17,10 @@ use firefly_basalt::{
         landmark_database::{Keypoint, KeypointObservation},
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::observation::TimeCamId;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::observation::TimeCamId;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Isometry3, SVector, Vector2, Vector3, Vector4};
 use serde_json::Value;
 use std::collections::BTreeMap;

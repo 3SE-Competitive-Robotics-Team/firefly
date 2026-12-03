@@ -51,7 +51,7 @@ impl Default for ManualParams {
 impl Default for QuadConfig {
     fn default() -> Self {
         Self {
-            field: "rmuc2027/v1.0.0/field.glb".into(),
+            field: "rmuc2027/field.glb".into(),
             start: [0.0, -2.0, 1.2],
             drone: QuadParams::default(),
             airframe: Airframe::default(),
@@ -96,7 +96,7 @@ mod tests {
     fn shipped_config_preserves_control_overrides() {
         let config: QuadConfig =
             toml::from_str(include_str!("../../../../configs/quad.toml")).unwrap();
-        assert_eq!(config.field, "rmuc2027/v1.0.0/field.glb");
+        assert_eq!(config.field, "rmuc2027/field.glb");
         for (actual, expected) in config.start.iter().zip([0.0, -2.0, 1.2]) {
             assert!((actual - expected).abs() < 1e-6);
         }

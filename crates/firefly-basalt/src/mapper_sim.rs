@@ -16,8 +16,8 @@ use crate::{
     },
     vi_estimator::{marg_helper::MargHelper, nfr_mapper::NfrMapper, vio_estimator::align_svd},
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::observation::TimeCamId;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{
     DMatrix, Isometry3, Quaternion, SMatrix, SVector, Translation3, UnitQuaternion, Vector3,

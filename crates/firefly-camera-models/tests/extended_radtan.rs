@@ -1,6 +1,6 @@
-use firefly_calibration::camera::extended_camera::ExtendedUnifiedCamera;
-use firefly_calibration::camera::pinhole_radtan8_camera::PinholeRadtan8Camera;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::camera::extended_camera::ExtendedUnifiedCamera;
+use firefly_camera_models::camera::pinhole_radtan8_camera::PinholeRadtan8Camera;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Matrix2, SMatrix, SVector, Vector2, Vector4};
 use serde_json::Value;
 

@@ -1,6 +1,6 @@
 use firefly_basalt::{io::dataset_io::DatasetIoFactory, kitti_eval, time_alignment};
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::calibration::MocapCalibration;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::calibration::MocapCalibration;
 use firefly_error::{Error, ErrorKind, Result};
 use serde::Deserialize;
 use std::{
@@ -671,8 +671,8 @@ mod tests {
 
     #[test]
     fn optical_flow_task_collects_real_tracks_and_joins_after_read_error_or_panic() {
-        use firefly_calibration::camera::generic_camera::GenericCamera;
-        use firefly_calibration::image::image::ManagedImage;
+        use firefly_camera_models::camera::generic_camera::GenericCamera;
+        use firefly_camera_models::image::image::ManagedImage;
         let mut model = GenericCamera::from_name("pinhole");
         model.initialize_intrinsics(nalgebra::Vector4::new(200., 200., 128., 96.));
         let calibration = Calibration {

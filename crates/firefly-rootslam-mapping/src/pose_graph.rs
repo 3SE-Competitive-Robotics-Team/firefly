@@ -5,7 +5,7 @@ use firefly_basalt::utils::sophus_utils::so3_exp;
 use firefly_basalt::utils::sophus_utils::so3_inverse;
 use firefly_basalt::utils::sophus_utils::so3_log;
 use firefly_basalt::utils::sophus_utils::so3_product;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, Matrix3, SMatrix, SVector, Translation3, Vector3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

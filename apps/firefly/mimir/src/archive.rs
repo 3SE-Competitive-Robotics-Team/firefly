@@ -465,6 +465,10 @@ impl Archive {
             ("cameras/right", rig.right),
             ("cameras/down", rig.down),
         ] {
+            if name == "cameras/down" && cam == firefly_pubsub::camera::CameraCalibration::default()
+            {
+                continue;
+            }
             let [fx, fy, cx, cy] = cam.intrinsics.map(|v| v as f32);
             if cam.resolution.contains(&0)
                 || ![fx, fy, cx, cy].iter().all(|v| v.is_finite())
@@ -761,9 +765,12 @@ mod tests {
     use re_log_msg::LogMsg;
 
     fn test_run(config: &str) -> (PathBuf, Run) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../target/mimir-tests")
-            .join(format!("{}-{}", std::process::id(), wall_time_ns()));
+            .join(format!("{}-{}-{id}", std::process::id(), wall_time_ns()));
         fs::create_dir_all(root.join("configs")).unwrap();
         fs::write(root.join("configs/archive.toml"), config).unwrap();
         let run = Run::create_at(&root, "test").unwrap();
@@ -830,6 +837,31 @@ mod tests {
         let mut changed = rig;
         changed.left.intrinsics[0] += 1.;
         assert!(archive.camera_rig(&changed).is_err());
+    }
+
+    #[test]
+    fn stereo_only_rig_records_two_static_calibrations() {
+        let (root, run) = test_run("keep_free_bytes = 0\n");
+        let directory = run.path().join("rrd");
+        let mut archive = Archive::in_run(Options::default(), run).unwrap();
+        let rig = firefly_pubsub::camera::CameraRig::nominal(false);
+        archive.camera_rig(&rig).unwrap();
+        archive.finish(None).unwrap();
+        let file = fs::File::open(directory.join("000001.rrd")).unwrap();
+        let paths: BTreeSet<_> = DecoderApp::decode_lazy(BufReader::new(file))
+            .filter_map(|msg| match msg.unwrap() {
+                LogMsg::ArrowMsg(store, msg) if store.is_recording() => {
+                    Some(msg.batch.entity_path().to_string())
+                }
+                _ => None,
+            })
+            .filter(|path| path.starts_with("/cameras/"))
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["/cameras/left".into(), "/cameras/right".into()])
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

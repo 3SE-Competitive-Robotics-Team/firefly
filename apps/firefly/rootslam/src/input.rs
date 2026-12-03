@@ -2,7 +2,7 @@
 //! the same Basalt image and IMU types; ground truth is evaluation-only.
 mod kalibr;
 use firefly_basalt::io::dataset_io::{DatasetIoFactory, DatasetIoInterface, VioDatasetPtr};
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, IoResultExt, Result};
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector2, Vector3, Vector4};
 use serde::Deserialize;
@@ -251,7 +251,7 @@ impl AriaCalibration {
                 return Err(error("LaMAria ASL requires its PINHOLE calibration"));
             }
             let mut model =
-                firefly_calibration::camera::generic_camera::GenericCamera::from_name("pinhole");
+                firefly_camera_models::camera::generic_camera::GenericCamera::from_name("pinhole");
             model.initialize_intrinsics(Vector4::from(camera.params));
             c.intrinsics.push(model);
             c.resolution.push(Vector2::new(
@@ -269,12 +269,13 @@ impl AriaCalibration {
 
 pub(crate) fn simulator_calibration() -> Calibration<f64> {
     use firefly_base::{FrameId, rig};
-    use firefly_calibration::camera::generic_camera::GenericCamera;
+    use firefly_camera_models::camera::generic_camera::GenericCamera;
     use firefly_pubsub::camera::{IMAGE_HEIGHT, IMAGE_WIDTH};
-    let focal = IMAGE_HEIGHT as f64 * 0.5 / (rig::FOV_Y_DEG.to_radians() * 0.5).tan();
-    let center = rig::principal_point(IMAGE_WIDTH, IMAGE_HEIGHT);
     let mut camera = GenericCamera::from_name("pinhole");
-    camera.initialize_intrinsics(Vector4::new(focal, focal, center[0], center[1]));
+    camera.initialize_intrinsics(Vector4::from(rig::nominal_intrinsics(
+        IMAGE_WIDTH,
+        IMAGE_HEIGHT,
+    )));
     let pose = |frame| *rig::body_from_optical(frame).isometry();
     Calibration {
         t_i_c: vec![pose(FrameId::LEFT_CAMERA), pose(FrameId::RIGHT_CAMERA)],
@@ -293,7 +294,7 @@ pub(crate) fn simulator_calibration() -> Calibration<f64> {
 mod tests {
     use super::*;
     use firefly_basalt::io::dataset_io::ImageData;
-    use firefly_calibration::image::image::ManagedImage;
+    use firefly_camera_models::image::image::ManagedImage;
     use std::sync::Arc;
 
     #[test]

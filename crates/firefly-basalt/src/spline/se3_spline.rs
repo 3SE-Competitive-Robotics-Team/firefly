@@ -2,7 +2,7 @@ use super::so3_spline::{Jacobian as So3Jacobian, So3Spline};
 use crate::utils::sophus_utils::{
     hat, left_jacobian_so3, so3_exp, so3_inverse, so3_log, so3_matrix, so3_product,
 };
-use firefly_calibration::{
+use firefly_camera_models::{
     calibration::calib_bias::{CalibAccelBias, CalibGyroBias},
     scalar::BasaltScalar,
     spline::{rd_spline::RdSpline, spline_common::Jacobian as PositionJacobian},

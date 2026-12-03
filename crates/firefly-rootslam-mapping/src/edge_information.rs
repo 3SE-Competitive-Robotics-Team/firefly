@@ -4,7 +4,7 @@
 //! `rotation_pixels_per_radian` from the camera model at `reference_depth_m`;
 //! they scale metre-valued translation and radian-valued rotation residuals, respectively.
 
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{SMatrix, Vector2, Vector3, Vector4};
 
@@ -182,8 +182,8 @@ fn calibrate(calibration: &Calibration<f64>, reference_depth_m: f64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use firefly_calibration::camera::generic_camera::GenericCamera;
-    use firefly_calibration::camera::pinhole_camera::PinholeCamera;
+    use firefly_camera_models::camera::generic_camera::GenericCamera;
+    use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
     use nalgebra::Isometry3;
 
     fn calibration(focal: f64) -> Calibration<f64> {

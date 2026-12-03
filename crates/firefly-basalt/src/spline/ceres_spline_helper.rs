@@ -1,6 +1,6 @@
 use crate::utils::sophus_utils::{hat, so3_exp, so3_inverse, so3_log, so3_matrix, so3_product};
-use firefly_calibration::scalar::BasaltScalar;
-use firefly_calibration::spline::spline_common::{compute_blending_matrix, polynomial};
+use firefly_camera_models::scalar::BasaltScalar;
+use firefly_camera_models::spline::spline_common::{compute_blending_matrix, polynomial};
 use nalgebra::{Isometry3, SMatrix, SVector, Translation3, UnitQuaternion};
 
 // Sophus SO3::leftJacobian uses epsilon squared, unlike Basalt's free helper.

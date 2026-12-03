@@ -2,7 +2,7 @@ use crate::imu::imu_types::PoseState;
 use crate::imu::imu_types::PoseVelBiasState;
 use crate::imu::preintegration::IntegratedImuMeasurement;
 use crate::optical_flow::OpticalFlowResult;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, Isometry3, Matrix2, SMatrix, SVector, UnitQuaternion, Vector3};
 use std::{
     collections::{BTreeMap, BTreeSet},

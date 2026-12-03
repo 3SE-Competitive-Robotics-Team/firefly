@@ -479,7 +479,7 @@ mod global_result_tests {
     #[test]
     fn application_precision_controls_the_actual_solver_and_exported_options() {
         use super::{KrylovPrecision, Precision};
-        use firefly_calibration::calibration::Calibration;
+        use firefly_camera_models::calibration::Calibration;
         use firefly_rootslam_mapping::{
             global_optimization::optimize_global, global_problem::ReplayResult, map::MapSnapshot,
         };

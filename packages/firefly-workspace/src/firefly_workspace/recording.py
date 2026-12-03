@@ -7,12 +7,6 @@ import os
 from pathlib import Path
 
 
-def _manifest_path(directory):
-    path = directory / "manifest.json"
-    legacy = directory / "run.json"
-    return legacy if not path.exists() and legacy.is_file() else path
-
-
 @contextmanager
 def _read_lock(directory):
     path = directory / ".read.lock"
@@ -30,7 +24,7 @@ def recording_files(path, *, complete=True):
     if path.is_file():
         if path.suffix == ".partial":
             raise ValueError(f"Unfinished recording: {path}")
-        if path.parent.name == "rrd" and _manifest_path(path.parent.parent).is_file():
+        if path.parent.name == "rrd" and (path.parent.parent / "manifest.json").is_file():
             with _read_lock(path.parent.parent):
                 yield [path]
         else:
@@ -41,9 +35,7 @@ def recording_files(path, *, complete=True):
         if complete and writer_lock.exists():
             writer = locks.enter_context(writer_lock.open("rb"))
             fcntl.flock(writer, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        manifest = json.loads(_manifest_path(path).read_text())
-        if manifest["format"] != 1:
-            raise ValueError(f"Unknown run archive format: {path}")
+        manifest = json.loads((path / "manifest.json").read_text())
         directory = path / "rrd"
         segments = []
         for segment in directory.iterdir():

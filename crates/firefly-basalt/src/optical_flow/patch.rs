@@ -14,9 +14,9 @@ impl PatchScalar for f64 {
         (a + b) + c
     }
 }
-use firefly_calibration::image::image::Image;
-use firefly_calibration::image::image::ImageScalar;
-use firefly_calibration::image::image::Pixel;
+use firefly_camera_models::image::image::Image;
+use firefly_camera_models::image::image::ImageScalar;
+use firefly_camera_models::image::image::Pixel;
 use nalgebra::{Isometry2, Matrix3, Point2, SMatrix, SVector, Vector2, Vector3};
 use std::marker::PhantomData;
 

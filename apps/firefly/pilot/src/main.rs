@@ -94,6 +94,20 @@ struct PadInertial {
 }
 
 impl PadInertial {
+    /// Correct the inertial prediction at exposure time. A repeated observer pole
+    /// keeps ten-hertz corner jitter out of the velocity feedback.
+    fn correct(&mut self, measurement: Estimate) {
+        let dt = (measurement.timestamp - self.measurement.timestamp) as f32;
+        let delay = ((self.time - measurement.timestamp) as f32).max(0.);
+        let pole = (-4.0 * dt).exp();
+        let innovation =
+            measurement.position - (self.feedback.position - self.feedback.velocity * delay);
+        let dv = innovation * ((1. - pole).powi(2) / dt);
+        self.feedback.position += innovation * (1. - pole * pole) + dv * delay;
+        self.feedback.velocity += dv;
+        self.measurement = measurement;
+    }
+
     fn update(&mut self, sensors: imu::Snapshot) -> Option<Estimate> {
         if self.epoch != sensors.motion_epoch
             || self.measurement.received_at.elapsed() > PAD_REACQUIRE_LIMIT
@@ -106,6 +120,7 @@ impl PadInertial {
         self.feedback.position += (self.feedback.velocity + velocity) * (0.5 * dt);
         self.feedback.velocity = velocity;
         self.feedback.received_at = Instant::now();
+        self.feedback.timestamp = sensors.timestamp;
         self.time = sensors.timestamp;
         self.impulse = sensors.impulse;
         Some(self.feedback)
@@ -173,11 +188,18 @@ impl Inputs {
             return;
         };
         let sensors = self.sensors;
-        if self
-            .pad_inertial
-            .as_ref()
-            .is_none_or(|old| old.measurement.timestamp != measurement.timestamp)
-            && measurement.fresh()
+        if let Some(filter) = &mut self.pad_inertial
+            && filter.update(sensors).is_some()
+        {
+            if measurement.timestamp > filter.measurement.timestamp && measurement.fresh() {
+                filter.correct(measurement);
+            }
+            self.pad_prediction = Some(filter.feedback);
+        } else if measurement.fresh()
+            && self
+                .pad_inertial
+                .as_ref()
+                .is_none_or(|old| measurement.timestamp > old.measurement.timestamp)
         {
             self.pad_inertial = Some(PadInertial {
                 measurement,
@@ -186,9 +208,7 @@ impl Inputs {
                 time: sensors.timestamp,
                 impulse: sensors.impulse,
             });
-        }
-        if self.pad_in_control {
-            self.pad_prediction = self.pad_inertial.as_mut().and_then(|a| a.update(sensors));
+            self.pad_prediction = Some(measurement);
         }
     }
 
@@ -208,9 +228,8 @@ impl Inputs {
 
     fn control_estimate(&self) -> Option<Estimate> {
         if self.pad_in_control {
-            self.pad_estimate
-                .filter(|e| e.fresh())
-                .or(self.pad_prediction)
+            self.pad_prediction
+                .or_else(|| self.pad_estimate.filter(|e| e.fresh()))
         } else {
             self.estimate
         }
@@ -283,7 +302,7 @@ impl Ports {
     }
 
     /// 非阻塞排空控制输入，保留每个话题的最新有效消息。
-    fn drain(&self, inputs: &mut Inputs) -> Result<(), firefly_error::Error> {
+    fn drain(&self, inputs: &mut Inputs, disarmed: bool) -> Result<(), firefly_error::Error> {
         while let Some(sample) = self.landing.receive()? {
             if sample.timestamp.is_finite()
                 && inputs
@@ -294,7 +313,7 @@ impl Ports {
             }
         }
         while let Some(sample) = self.vio.receive()? {
-            if inputs.pad_requested && inputs.vio.session_changed(sample.session) {
+            if (disarmed || inputs.pad_requested) && inputs.vio.session_changed(sample.session) {
                 inputs.vio = frames::VioPosition::default();
                 inputs.frames = frames::ControlFrames::default();
                 inputs.estimate = None;
@@ -478,12 +497,25 @@ impl From<&CommandMessage> for ReceivedCommand {
     }
 }
 
-fn report_event(event: Event) {
+fn report_event(event: Event, health: Health, inputs: &Inputs) {
     match event {
         Event::None => {}
         Event::Transition { from, to } => log::info!("模式 {} → {}", from.name(), to.name()),
         Event::FailsafeEstimatorLost => {
-            log::error!("失效保护：状态估计丢失：空中仅姿态稳定，地面上锁；无法保证保高或定点");
+            log::error!(
+                "状态估计失效保护 t={:.3} attitude_ready={} session_ok={} odometry_alive={} imu_alive={} pad={} odom_age_s={:?} aligned={} vio_ages_s={:?}",
+                inputs.imu_time(),
+                health.estimator_ready,
+                health.attitude_session_ok,
+                health.odometry_alive,
+                health.imu_alive,
+                inputs.pad_in_control,
+                inputs
+                    .control_estimate()
+                    .map(|s| s.received_at.elapsed().as_secs_f64()),
+                inputs.level_from_fc.is_some(),
+                inputs.vio.ages(inputs.imu_time())
+            );
         }
         Event::FailsafeReferenceLost => {
             log::warn!("失效保护：参考流或降落目标失效 → 位置保持");
@@ -511,7 +543,9 @@ impl CommandSequence {
 
 struct Controller {
     pad_in_control: bool,
-    pad_ground_z: Option<f32>,
+    ground_session: Option<u64>,
+    /// Ground height in odometry, measured against the calibrated H contact plane.
+    odom_ground_from_pad: Option<f32>,
     landing_motion: landing_motion::Observer,
     contact_sample: Option<[f64; 4]>,
     team: u32,
@@ -544,7 +578,8 @@ impl Controller {
     fn new(fsm: FsmParams, params: ControlParams) -> Self {
         Self {
             pad_in_control: false,
-            pad_ground_z: None,
+            ground_session: None,
+            odom_ground_from_pad: None,
             landing_motion: landing_motion::Observer::default(),
             contact_sample: None,
             team: firefly_config::game::Team::Red.code(),
@@ -572,10 +607,18 @@ impl Controller {
     fn observe_contact(&mut self, inputs: &Inputs, state: &mut QuadState, health: &mut Health) {
         let ordinary_land = self.fsm.state() == firefly_flight::FlightState::Land
             && self.fsm.precision_stage().is_none();
-        health.landing_horizontal = self.landing_motion.observe(
+        let motion = self.landing_motion.observe(
             inputs,
-            ordinary_land.then(|| self.fsm.altitude_above_origin(state)),
+            self.fsm
+                .state()
+                .motors_enabled()
+                .then(|| self.fsm.altitude_above_origin(state)),
         );
+        if !ordinary_land {
+            self.contact_sample = None;
+            return;
+        }
+        health.landing_horizontal = motion;
         let (source, speed) = match health.landing_horizontal {
             firefly_flight::LandingHorizontalMotion::Unavailable => (0., -1.),
             firefly_flight::LandingHorizontalMotion::Odometry => (1., state.velocity.xy().norm()),
@@ -584,10 +627,16 @@ impl Controller {
                     state.position.z = vertical.z;
                     state.velocity.z = vertical.vz;
                 }
+                if health.landing_thrust_low
+                    && self.fsm.may_unload(state, *health)
+                    && let Some(ground_z) = self.fsm.origin_z()
+                {
+                    self.landing_motion.observe_support(ground_z);
+                }
                 (2., v)
             }
         };
-        self.contact_sample = ordinary_land.then_some([
+        self.contact_sample = Some([
             source,
             f64::from(speed),
             f64::from(health.landing_motion_low),
@@ -605,19 +654,46 @@ impl Controller {
     }
 
     fn update_feedback_frame(&mut self, inputs: &Inputs, state: &QuadState) {
-        if self.pad_in_control != inputs.pad_in_control && self.fsm.state().motors_enabled() {
-            let ground = if inputs.pad_in_control {
-                self.pad_ground_z
-            } else {
-                self.pad_ground_z
-                    .zip(inputs.pad_estimate)
-                    .map(|(ground, pad)| ground + (state.position.z - pad.position.z))
-            };
-            if let Some(ground) = ground {
+        if self.fsm.state().motors_enabled() {
+            if inputs.pad_in_control && !self.pad_in_control {
+                self.odom_ground_from_pad = self.fsm.origin_z();
+                self.fsm.rebase_position_feedback(0., state);
+            }
+            if (inputs.pad_in_control || self.pad_in_control)
+                && let (Some(odom), Some(pad)) = (inputs.estimate, inputs.pad_estimate)
+                && odom.fresh()
+                && pad.fresh()
+                && (0.0..=0.15).contains(&(odom.timestamp - pad.timestamp))
+                && let Some(height) = inputs.frames.height_at(pad.timestamp)
+            {
+                self.odom_ground_from_pad = Some(height - pad.position.z);
+            }
+            if self.pad_in_control
+                && !inputs.pad_in_control
+                && let Some(ground) = self.odom_ground_from_pad.take()
+            {
                 self.fsm.rebase_position_feedback(ground, state);
             }
+        } else {
+            self.odom_ground_from_pad = None;
         }
         self.pad_in_control = inputs.pad_in_control;
+    }
+
+    fn update_ground_session(&mut self, inputs: &Inputs, health: Health, state: &QuadState) {
+        if self.fsm.state() == firefly_flight::FlightState::Disarmed
+            && !inputs.pad_in_control
+            && health.landing_motion_low
+            && health.odometry_alive
+            && let Some(vio) = inputs.vio.fresh(inputs.imu_time())
+            && self.ground_session != Some(vio.session)
+            && inputs
+                .estimate
+                .is_some_and(|odom| (odom.timestamp - vio.timestamp).abs() <= 0.05)
+        {
+            self.fsm.rebase_position_feedback(state.position.z, state);
+            self.ground_session = Some(vio.session);
+        }
     }
 
     /// 位置失联时沿用飞控姿态维持水平和锁存航向。
@@ -651,6 +727,7 @@ impl Controller {
             ang_vel: self.ang_vel.unwrap_or_default(),
         };
         self.update_feedback_frame(inputs, &state);
+        self.update_ground_session(inputs, health, &state);
         self.can_disarm = health.odometry_alive
             && (!inputs.pad_in_control || inputs.pad_estimate.is_some_and(Estimate::fresh))
             && self.fsm.on_ground(&state);
@@ -663,10 +740,7 @@ impl Controller {
                 .map_or(0, ArmingCheck::bit)
         };
         self.observe_landing(inputs);
-        self.apply_command(inputs.command, health, &state);
-        if self.pad_in_control && self.fsm.state() == firefly_flight::FlightState::ArmedGrounded {
-            self.pad_ground_z = self.fsm.origin_z();
-        }
+        self.apply_command(inputs, health, &state);
         self.observe_contact(inputs, &mut state, &mut health);
         let (reference, goal) = fresh_reference(inputs).unzip();
         let out = self.fsm.update(dt, &state, reference.as_ref(), health);
@@ -674,7 +748,7 @@ impl Controller {
         self.failsafe_action = out.failsafe;
         self.position_target = out.setpoint.position;
         self.position_error = out.setpoint.position - state.position;
-        report_event(out.event);
+        report_event(out.event, health, inputs);
         self.altitude = self.fsm.altitude_above_origin(&state);
         if !out.motors_enabled || !health.imu_alive || !self.attitude_ready {
             self.multirotor.reset();
@@ -800,8 +874,8 @@ impl Controller {
     }
 
     /// 每个序号只处理一次。遇到未知编码或状态机拒绝指令时，记录原因。
-    fn apply_command(&mut self, msg: Option<ReceivedCommand>, health: Health, state: &QuadState) {
-        let Some(msg) = msg else { return };
+    fn apply_command(&mut self, inputs: &Inputs, health: Health, state: &QuadState) {
+        let Some(msg) = inputs.command else { return };
         if !self.commands.consume(msg.sequence) {
             return;
         }
@@ -819,7 +893,7 @@ impl Controller {
         match self.fsm.command(cmd, health, state) {
             Ok(event) => {
                 log::info!("指令 {cmd:?} → {}", self.fsm.state().name());
-                report_event(event);
+                report_event(event, health, inputs);
             }
             Err(Reject::Arming(check)) => {
                 log::warn!("指令 {cmd:?} 被拒：{}（{}）", check.name(), check.reason());
@@ -839,7 +913,17 @@ impl Controller {
                 .map_or(sample.rotation, |offset| offset * sample.rotation);
         }
         if was_ready != self.attitude_ready {
-            log::info!("姿态源 {}", self.attitude_source());
+            log::info!(
+                "姿态源 {}，IMU 时间 {:.3}，FC 采样年龄 {:?} s，到达年龄 {:?}",
+                self.attitude_source(),
+                inputs.imu_time(),
+                inputs
+                    .sensors
+                    .attitude
+                    .timestamp()
+                    .map(|t| inputs.imu_time() - t),
+                inputs.sensors.attitude.reception_age()
+            );
         }
     }
 
@@ -1098,7 +1182,10 @@ fn run_simulation(
             inputs.pad_lease_started = requested.then(Instant::now);
         }
         inputs.pad_requested = requested;
-        ports.drain(&mut inputs)?;
+        ports.drain(
+            &mut inputs,
+            controller.fsm.state() == firefly_flight::FlightState::Disarmed,
+        )?;
         if let Some(snapshot) = imu_worker.snapshot() {
             stats.imu += snapshot.count.saturating_sub(inputs.sensors.count);
             inputs.sensors = snapshot;
@@ -1350,6 +1437,12 @@ mod tests {
         );
         let stopped = observer.vertical().unwrap();
         assert!(stopped.vz.abs() < 1e-5 && (stopped.z - 0.02).abs() < 1e-5);
+        let mut late = visual_sample(3.2, 12);
+        late.posterior_time = 3.;
+        inputs.vio.observe(&late, Instant::now());
+        inputs.sensors.timestamp = 3.2;
+        inputs.sensors.attitude = fc_samples(3.2, 1.8);
+        inputs.estimate.as_mut().unwrap().timestamp = 3.2;
         inputs.sensors.impulse.y = 0.18;
         assert!(matches!(observer.observe(&inputs, Some(0.05)), InertialSpeed(v) if v>0.17));
         update(&mut inputs, 7.01, 0);
@@ -1561,6 +1654,67 @@ mod tests {
         inputs.reference = Some((reference, Instant::now()));
         controller.demand(&inputs, 0.001);
         assert_eq!(controller.tracked_odom_goal, Some(41.));
+    }
+
+    #[test]
+    fn grounded_vio_datum_changes_only_with_the_estimator_session() {
+        let mut inputs = sensor_inputs();
+        let mut pilot = Controller::new(FsmParams::default(), ControlParams::default());
+        pilot.demand(&inputs, 0.02);
+        let first = pilot.fsm.origin_z().unwrap();
+        inputs.estimate.as_mut().unwrap().position.z += 0.2;
+        pilot.demand(&inputs, 0.02);
+        assert_eq!(pilot.fsm.origin_z(), Some(first));
+        let mut next_session = visual_sample(inputs.imu_time(), 12);
+        next_session.session += 1;
+        inputs.vio = frames::VioPosition::default();
+        inputs.vio.observe(&next_session, Instant::now());
+        pilot.demand(&inputs, 0.02);
+        assert!((pilot.fsm.origin_z().unwrap() - first - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pad_contact_plane_corrects_vertical_odometry_drift_at_handover() {
+        let mut inputs = sensor_inputs();
+        let mut pilot = Controller::new(FsmParams::default(), ControlParams::default());
+        let mut state = QuadState::default();
+        pilot
+            .fsm
+            .command(Command::Arm, health_of(&inputs), &state)
+            .unwrap();
+
+        let mut odom = inputs.estimate.unwrap();
+        odom.position.z = 2.05;
+        let mut pad = odom;
+        pad.position.z = 1.9;
+        for (dt, z) in [(-0.01, 2.054), (0.01, 2.046), (0.09, 2.014)] {
+            inputs.frames.observe_odom(
+                &OdomMessage {
+                    timestamp: pad.timestamp + dt,
+                    position_z: z,
+                    is_initialized: true,
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+        }
+        odom.timestamp += 0.09;
+        odom.position.z = 2.014;
+        inputs.estimate = Some(odom);
+        inputs.pad_estimate = Some(pad);
+        inputs.pad_in_control = true;
+        state.position.z = pad.position.z;
+        pilot.update_feedback_frame(&inputs, &state);
+        assert_eq!(pilot.fsm.origin_z(), Some(0.));
+
+        // Stale H and current odometry cannot define a new ground plane on release.
+        inputs.pad_in_control = false;
+        odom.timestamp += 1.;
+        odom.position.z = 0.35;
+        inputs.estimate = Some(odom);
+        state.position.z = odom.position.z;
+        pilot.update_feedback_frame(&inputs, &state);
+        assert!((pilot.fsm.altitude_above_origin(&state) - 0.20).abs() < 1e-5);
     }
 
     #[test]

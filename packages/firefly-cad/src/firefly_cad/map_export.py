@@ -37,13 +37,13 @@ def collision_grid(report: dict, padding: float = 1.0, ceiling: float = 6.0):
 
 
 def export_map(report: dict, path: Path, padding: float = 1.0, ceiling: float = 6.0) -> dict:
-    """输出 FFMap v1，坐标为米、Z 向上、格心占据；返回机器可核验的几何摘要。"""
+    """输出 FFMap，坐标为米、Z 向上、格心占据；返回机器可核验的几何摘要。"""
     origin, resolution, occupied = collision_grid(report, padding, ceiling)
     indices = np.argwhere(occupied)
     centers = origin + (indices + 0.5) * resolution
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as stream:
-        stream.write("FORMAT firefly-map 1\n")
+        stream.write("FORMAT firefly-map\n")
         stream.write(f"RESOLUTION {resolution:.9g}\n")
         stream.write("ORIGIN " + " ".join(f"{x:.9g}" for x in origin) + "\n")
         stream.write("DIMS " + " ".join(str(x) for x in occupied.shape) + "\nOCCUPANCY\n")

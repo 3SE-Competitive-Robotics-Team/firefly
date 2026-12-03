@@ -1,7 +1,7 @@
 //! Simplicial LDLT uses the reference AMD order and symbolic sparse fill;
 //! no dense system is formed.
 use super::amd::minimum_degree_ordering;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::DVector;
 use std::collections::BTreeMap;
 

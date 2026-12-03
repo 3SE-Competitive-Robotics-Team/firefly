@@ -15,6 +15,7 @@ struct Anchor {
     impulse: Vector3<f64>,
     acceleration_error: Vector3<f64>,
     vertical: VerticalEstimate,
+    support_observed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +68,19 @@ impl Calibration {
 }
 
 impl Observer {
+    /// A supported landing supplies one zero-velocity measurement at the pad plane.
+    /// Subsequent IMU impulses remain observable during the disarm confirmation.
+    pub(super) fn observe_support(&mut self, ground_z: f32) {
+        if let Some(anchor) = &mut self.anchor
+            && !anchor.support_observed
+        {
+            anchor.velocity.z -= anchor.vertical.vz;
+            anchor.vertical.vz = 0.;
+            anchor.vertical.z = ground_z;
+            anchor.support_observed = true;
+        }
+    }
+
     pub(super) fn vertical(&self) -> Option<VerticalEstimate> {
         self.anchor.as_ref().map(|a| a.vertical)
     }
@@ -107,11 +121,9 @@ impl Observer {
             *self = Self::default();
             return Unavailable;
         }
-        if vio.stereo_landmarks >= MIN_STEREO_LANDMARKS {
-            if (imu_time - vio.posterior_time).abs() > MAX_VISUAL_AGE_S {
-                *self = Self::default();
-                return Unavailable;
-            }
+        if vio.stereo_landmarks >= MIN_STEREO_LANDMARKS
+            && (imu_time - vio.posterior_time).abs() <= MAX_VISUAL_AGE_S
+        {
             let error = self.calibration.observe(
                 MotionSample {
                     time: imu_time,
@@ -123,6 +135,7 @@ impl Observer {
             self.anchor = error
                 .filter(|_| landing_height.is_some_and(|h| h.abs() <= 0.3))
                 .map(|acceleration_error| Anchor {
+                    support_observed: false,
                     visual_time: vio.posterior_time,
                     imu_time,
                     acceleration_error,
@@ -137,7 +150,6 @@ impl Observer {
                 });
             return Odometry;
         }
-        self.calibration.start = None;
         let Some(anchor) = &mut self.anchor else {
             return Unavailable;
         };
@@ -160,6 +172,38 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn support_corrects_the_vertical_anchor_once_and_preserves_subsequent_motion() {
+        let mut observer = Observer {
+            anchor: Some(Anchor {
+                visual_time: 4.,
+                imu_time: 4.,
+                velocity: Vector3::new(0.02, 0., -0.12),
+                odom_from_fc: UnitQuaternion::identity(),
+                impulse: Vector3::zeros(),
+                acceleration_error: Vector3::zeros(),
+                vertical: VerticalEstimate {
+                    time: 4.8,
+                    z: 1.04,
+                    vz: 0.03,
+                },
+                support_observed: false,
+            }),
+            ..Default::default()
+        };
+        observer.observe_support(1.);
+        let anchor = observer.anchor.as_mut().unwrap();
+        assert_eq!(anchor.vertical.z, 1.);
+        assert_eq!(anchor.vertical.vz, 0.);
+        assert!((anchor.velocity.z + 0.15).abs() < 1e-6);
+        assert_eq!(anchor.velocity.x, 0.02);
+        anchor.vertical.z = 1.07;
+        anchor.vertical.vz = 0.2;
+        observer.observe_support(1.);
+        assert_eq!(observer.vertical().unwrap().vz, 0.2);
+        assert_eq!(observer.vertical().unwrap().z, 1.07);
+    }
 
     #[test]
     fn calibration_preserves_real_acceleration_in_a_different_heading_frame() {

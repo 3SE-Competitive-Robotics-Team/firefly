@@ -1,5 +1,5 @@
 use firefly_basalt::vi_estimator::local_map::LocalMapSnapshot;
-use firefly_calibration::calibration::Calibration;
+use firefly_camera_models::calibration::Calibration;
 use firefly_error::{Error, ErrorKind, Result};
 use firefly_rootslam_mapping::{
     global_optimization::{
@@ -684,8 +684,8 @@ mod tests {
         assert!(invalid.validate().is_err());
     }
     fn correction_map() -> (PersistentMap, firefly_rootslam_mapping::map::ObservationKey) {
-        use firefly_calibration::camera::generic_camera::GenericCamera;
-        use firefly_calibration::camera::pinhole_camera::PinholeCamera;
+        use firefly_camera_models::camera::generic_camera::GenericCamera;
+        use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
         use firefly_rootslam_mapping::map::{
             MapFeature, MapLandmark, MapObservation, ObservationKey,
         };

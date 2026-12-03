@@ -3,7 +3,7 @@ use crate::utils::sophus_utils::{
     hat, left_jacobian_inv_so3, right_jacobian_inv_so3, right_jacobian_so3, so3_exp, so3_inverse,
     so3_log, so3_matrix, so3_product,
 };
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Matrix3, SMatrix, SVector, Vector3};
 use std::sync::OnceLock;
 

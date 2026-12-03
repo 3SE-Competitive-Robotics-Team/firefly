@@ -10,10 +10,21 @@ const STEREO_LANDMARKS_MIN: u32 = 40;
 const DRIFT_WINDOW_S: f64 = 1.;
 const DRIFT_MAX_M: f64 = 0.03;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Waiting,
+    Preparing,
+    Ready,
+}
+
 #[derive(Default)]
 pub struct Sensing {
     vio_since: Option<Instant>,
     drift_anchor: Option<(f64, Vector3<f64>)>,
+    pub longest_vio_hold: Duration,
+    pub stale_posterior_ticks: u32,
+    pub sparse_stereo_ticks: u32,
+    pub drift_resets: u32,
 }
 
 impl Sensing {
@@ -21,32 +32,40 @@ impl Sensing {
         *self = Self::default();
     }
 
-    /// 返回 VIO 与深度是否都已连续健康一个保持窗口。
-    pub fn observe(&mut self, bus: &Bus) -> bool {
+    pub fn observe(&mut self, bus: &Bus) -> Readiness {
         let now = Instant::now();
-        if self.vio(bus) {
-            self.vio_since.get_or_insert(now);
-        } else {
+        if !self.vio(bus) {
             self.vio_since = None;
             self.drift_anchor = None;
+            return Readiness::Waiting;
         }
-        self.vio_since
-            .is_some_and(|since| now.duration_since(since) >= VIO_HOLD)
+        let held = now.duration_since(*self.vio_since.get_or_insert(now));
+        self.longest_vio_hold = self.longest_vio_hold.max(held);
+        if held >= VIO_HOLD
             && bus
                 .fc
                 .within(Duration::from_millis(250))
                 .is_some_and(|fc| bus.depth_health.ready(fc.timestamp))
+        {
+            Readiness::Ready
+        } else {
+            Readiness::Preparing
+        }
     }
 
     fn vio(&mut self, bus: &Bus) -> bool {
         let (Some(attitude), Some(odom)) = (bus.attitude.fresh(), bus.odom.fresh()) else {
             return false;
         };
+        let stale =
+            !(0.0..=POSTERIOR_AGE_MAX_S).contains(&(attitude.timestamp - attitude.posterior_time));
+        let sparse = attitude.stereo_landmarks < STEREO_LANDMARKS_MIN;
+        self.stale_posterior_ticks += u32::from(stale);
+        self.sparse_stereo_ticks += u32::from(sparse);
         if attitude.session == 0
             || !odom.is_initialized
-            || !(0.0..=POSTERIOR_AGE_MAX_S)
-                .contains(&(attitude.timestamp - attitude.posterior_time))
-            || attitude.stereo_landmarks < STEREO_LANDMARKS_MIN
+            || stale
+            || sparse
             || (attitude.timestamp - odom.timestamp).abs() > POSTERIOR_AGE_MAX_S
         {
             return false;
@@ -61,6 +80,7 @@ impl Sensing {
                 let drifting = (position - anchor).norm() > DRIFT_MAX_M;
                 self.drift_anchor = Some((odom.timestamp, position));
                 if drifting {
+                    self.drift_resets += 1;
                     return false;
                 }
             }

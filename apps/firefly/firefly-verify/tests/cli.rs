@@ -40,7 +40,7 @@ fn complete_scoring_rejects_an_evicted_or_unsealed_range_before_decoding() {
     let directory = run.path().join("rrd");
     fs::create_dir(&directory).unwrap();
     fs::File::create(run.path().join(".read.lock")).unwrap();
-    let mut manifest = serde_json::json!({"format":1,"rrd_last":2,"gaps":{},"evicted":{}});
+    let mut manifest = serde_json::json!({"rrd_last":2,"gaps":{},"evicted":{}});
     let save =
         |value: &Value| fs::write(run.path().join("manifest.json"), value.to_string()).unwrap();
     save(&manifest);

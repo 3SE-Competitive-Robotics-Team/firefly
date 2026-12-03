@@ -224,9 +224,10 @@ impl Track<'_> {
             let cruise = window(self.poses, travel.timestamp, end, |s| s.0);
             report.check(
                 !cruise.is_empty()
-                    && cruise
-                        .iter()
-                        .all(|s| s.1.z - self.home.z >= prev.min(target) - 0.4),
+                    && cruise.iter().all(|s| {
+                        s.1.z - self.home.z
+                            >= prev.min(target) - firefly_mission::CRUISE_HEIGHT_MARGIN_M
+                    }),
                 "premature descent during waypoint flight",
             );
             prev = target;
@@ -343,7 +344,8 @@ impl Track<'_> {
             report.check(
                 modes[i..]
                     .iter()
-                    .all(|s| s.1[0] == 0. || s.1[0] == descent_mode),
+                    .skip_while(|s| pad && s.1[0] == 4.)
+                    .all(|s| matches!(s.1[0], 0. | 5.)),
                 "FC left the descent mode before completion",
             );
         }
@@ -535,14 +537,12 @@ pub(super) fn grade(
     if precision {
         resources::images(data, &timeline, &mut report);
     }
-    if timeline.settings.get("mission_id").is_some() {
-        report.check(
-            data.source.capture["scene"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()),
-            "missing recorded simulation scene",
-        );
-    }
+    report.check(
+        data.source.capture["scene"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "missing recorded simulation scene",
+    );
     let (start, end) = (timeline.start, timeline.end());
     report.metrics.insert("home_s".into(), json!(start));
     report.metrics.insert("complete_s".into(), json!(end));
@@ -589,7 +589,7 @@ pub(super) fn grade(
     .map_err(|e| Error::caused_by(ErrorKind::InvalidData, "decode landing pad coordinates", e))?;
     let scene = timeline.settings["scene"]
         .as_str()
-        .unwrap_or("rmuc2027@1.0.0");
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing scene"))?;
     let team = timeline.settings["team"]
         .as_str()
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing team"))?;

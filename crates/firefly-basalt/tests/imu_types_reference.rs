@@ -7,7 +7,7 @@ use firefly_basalt::utils::sophus_utils::right_jacobian_inv_so3;
 use firefly_basalt::utils::sophus_utils::right_jacobian_so3;
 use firefly_basalt::utils::sophus_utils::so3_exp;
 use firefly_basalt::utils::sophus_utils::so3_log;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, SMatrix, SVector, Translation3, Vector3};
 use serde_json::Value;
 

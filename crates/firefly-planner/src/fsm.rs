@@ -128,9 +128,9 @@ impl ReplanFsm {
         Ok(())
     }
 
-    /// A heading-only retarget is a new solve even when the position is unchanged.
-    pub fn set_goal_yaw(&mut self, yaw: Option<f64>) -> bool {
-        if self.is_mandatory_stopped() || !self.manager.set_goal_yaw(yaw) {
+    /// Replan when the terminal heading or direction of passage changes at a fixed point.
+    pub fn set_goal_motion(&mut self, yaw: Option<f64>, outgoing: Option<Vector3<f64>>) -> bool {
+        if self.is_mandatory_stopped() || !self.manager.set_goal_motion(yaw, outgoing) {
             return false;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -241,9 +241,11 @@ impl ReplanFsm {
                     let finishing =
                         self.manager.touch_goal && remaining <= self.manager.options.replan_thresh;
                     if elapsed > local.traj.duration() - 1e-2 && self.manager.touch_goal {
-                        self.goal = GoalProgress::Finished;
-                        report.finished = true;
-                        self.change_state(ExecState::WaitTarget);
+                        if self.manager.following_requested_goal() {
+                            self.goal = GoalProgress::Finished;
+                            report.finished = true;
+                            self.change_state(ExecState::WaitTarget);
+                        }
                     } else if (elapsed > self.manager.options.replan_thresh && !finishing)
                         || (!self.manager.touch_goal && self.manager.close_to_traj_end(elapsed))
                     {

@@ -26,10 +26,8 @@ use firefly_pubsub::viz::{
     VizMessage, VoxelMessage, kind as viz_kind,
 };
 
-pub const MAGIC: [u8; 4] = *b"FHL1";
-/// 当前协议版本；接收端拒绝版本不一致的帧，主机与板端同步部署。
-pub const VERSION: u16 = 20;
-pub const HEADER_LEN: usize = 48;
+pub const MAGIC: [u8; 4] = *b"FHIL";
+pub const HEADER_LEN: usize = 40;
 /// Maximum serialized JSON request or reply, excluding its 8-byte correlation ID.
 pub const MISSION_BODY_MAX: usize = 8192;
 /// 单帧负载上限（字节）；大消息按此分片，限制单次 USB 传输的排队时延。
@@ -53,7 +51,7 @@ pub enum Link {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Kind {
-    /// 主机握手：协议版本、会话号与角色。
+    /// 主机握手：会话号与角色。
     Hello = 1,
     /// 板端握手应答：板端会话号、运行时长与端点状态。
     HelloAck = 2,
@@ -230,8 +228,6 @@ pub struct Stats {
     pub telemetry_messages: u64,
     /// 板端丢弃的传感器图像数（旧帧被新帧替换）。
     pub dropped_images: u64,
-    /// 板端检测到的 IMU 时间戳间隙（秒累计）。
-    pub imu_gap_seconds: f64,
     pub uplink_backlog: u32,
     /// 板端最近一次收到主机数据距统计时刻的单调秒数。
     pub since_host_data_s: f64,
@@ -376,15 +372,13 @@ pub enum Message {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hello {
-    pub version: u16,
     pub role: u8,
     pub session: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HelloAck {
-    pub version: u16,
-    /// 0 = 接受；非 0 为拒绝原因（1 版本不兼容，2 端点不可用，3 会话繁忙）。
+    /// 0 = 接受；非 0 为拒绝原因（2 端点不可用，3 会话繁忙）。
     pub status: u8,
     /// 板端本次上电会话号（用于识别板端重启）。
     pub board_session: u64,
@@ -590,18 +584,13 @@ fn decode_mission(input: &mut Input<'_>) -> io::Result<(u64, Vec<u8>)> {
 
 impl Wire for Hello {
     fn encode_body(&self, out: &mut Output) {
-        put_u16(out, self.version);
         out.push(self.role);
-        out.push(0);
         put_u64(out, self.session);
     }
 
     fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
-        let version = input.u16()?;
         let role = input.u8()?;
-        let _reserved = input.u8()?;
         Ok(Self {
-            version,
             role,
             session: input.u64()?,
         })
@@ -610,19 +599,14 @@ impl Wire for Hello {
 
 impl Wire for HelloAck {
     fn encode_body(&self, out: &mut Output) {
-        put_u16(out, self.version);
         out.push(self.status);
-        out.push(0);
         put_u64(out, self.board_session);
         put_f64(out, self.uptime_s);
     }
 
     fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
-        let version = input.u16()?;
         let status = input.u8()?;
-        let _reserved = input.u8()?;
         Ok(Self {
-            version,
             status,
             board_session: input.u64()?,
             uptime_s: input.f64()?,
@@ -923,6 +907,7 @@ impl Wire for GoalMessage {
         put_u64(out, self.has_yaw);
         put_u64(out, self.arrival);
         put_f64s(out, &self.next_position);
+        put_f64(out, self.max_drop_below_goal_m);
     }
 
     fn decode_body(_kind: Kind, input: &mut Input<'_>) -> io::Result<Self> {
@@ -935,6 +920,7 @@ impl Wire for GoalMessage {
             has_yaw: input.u64()?,
             arrival: input.u64()?,
             next_position: input.f64s()?,
+            max_drop_below_goal_m: input.f64()?,
         })
     }
 }
@@ -1377,7 +1363,6 @@ impl Wire for Stats {
         put_u64(out, self.control_messages);
         put_u64(out, self.telemetry_messages);
         put_u64(out, self.dropped_images);
-        put_f64(out, self.imu_gap_seconds);
         put_u32(out, self.uplink_backlog);
         put_f64(out, self.since_host_data_s);
         put_u64(out, self.uplink_errors);
@@ -1390,7 +1375,6 @@ impl Wire for Stats {
             control_messages: input.u64()?,
             telemetry_messages: input.u64()?,
             dropped_images: input.u64()?,
-            imu_gap_seconds: input.f64()?,
             uplink_backlog: input.u32()?,
             since_host_data_s: input.f64()?,
             uplink_errors: input.u64()?,
@@ -1402,50 +1386,40 @@ impl Wire for Stats {
 pub fn encode_header(header: &Header) -> [u8; HEADER_LEN] {
     let mut out = [0_u8; HEADER_LEN];
     out[0..4].copy_from_slice(&MAGIC);
-    out[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    out[6..8].copy_from_slice(&header.kind.id().to_le_bytes());
-    out[8..10].copy_from_slice(&0_u16.to_le_bytes());
-    out[10..12].copy_from_slice(&u16::try_from(HEADER_LEN).unwrap_or(0).to_le_bytes());
-    out[12..20].copy_from_slice(&header.session.to_le_bytes());
-    out[20..28].copy_from_slice(&header.seq.to_le_bytes());
-    out[28..36].copy_from_slice(&header.capture_time.to_le_bytes());
-    out[36..38].copy_from_slice(&header.fragment_index.to_le_bytes());
-    out[38..40].copy_from_slice(&header.fragment_count.to_le_bytes());
-    out[40..44].copy_from_slice(&0_u32.to_le_bytes());
-    out[44..48].copy_from_slice(&header.payload_len.to_le_bytes());
+    out[4..6].copy_from_slice(&header.kind.id().to_le_bytes());
+    out[6..8].copy_from_slice(&u16::try_from(HEADER_LEN).unwrap_or(0).to_le_bytes());
+    out[8..16].copy_from_slice(&header.session.to_le_bytes());
+    out[16..24].copy_from_slice(&header.seq.to_le_bytes());
+    out[24..32].copy_from_slice(&header.capture_time.to_le_bytes());
+    out[32..34].copy_from_slice(&header.fragment_index.to_le_bytes());
+    out[34..36].copy_from_slice(&header.fragment_count.to_le_bytes());
+    out[36..40].copy_from_slice(&header.payload_len.to_le_bytes());
     out
 }
 
 /// # Errors
-/// 魔数、版本、长度或消息类型非法时返回 [`io::ErrorKind::InvalidData`]。
+/// 魔数、长度或消息类型非法时返回 [`io::ErrorKind::InvalidData`]。
 pub fn decode_header(raw: &[u8; HEADER_LEN]) -> io::Result<Header> {
     if raw[0..4] != MAGIC {
         return Err(invalid("frame magic"));
     }
-    let version = u16::from_le_bytes([raw[4], raw[5]]);
-    if version != VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("frame version {version}; expected {VERSION}; rebuild and deploy both peers"),
-        ));
-    }
     let kind =
-        Kind::from_id(u16::from_le_bytes([raw[6], raw[7]])).ok_or_else(|| invalid("frame kind"))?;
-    let header_len = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
+        Kind::from_id(u16::from_le_bytes([raw[4], raw[5]])).ok_or_else(|| invalid("frame kind"))?;
+    let header_len = usize::from(u16::from_le_bytes([raw[6], raw[7]]));
     if header_len != HEADER_LEN {
         return Err(invalid("frame header length"));
     }
-    let payload_len = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
+    let payload_len = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
     if payload_len as usize > MAX_FRAGMENT {
         return Err(invalid("frame payload length"));
     }
     let header = Header {
         kind,
-        session: u64::from_le_bytes(raw[12..20].try_into().map_err(|_| invalid("session"))?),
-        seq: u64::from_le_bytes(raw[20..28].try_into().map_err(|_| invalid("seq"))?),
-        capture_time: f64::from_le_bytes(raw[28..36].try_into().map_err(|_| invalid("time"))?),
-        fragment_index: u16::from_le_bytes([raw[36], raw[37]]),
-        fragment_count: u16::from_le_bytes([raw[38], raw[39]]),
+        session: u64::from_le_bytes(raw[8..16].try_into().map_err(|_| invalid("session"))?),
+        seq: u64::from_le_bytes(raw[16..24].try_into().map_err(|_| invalid("seq"))?),
+        capture_time: f64::from_le_bytes(raw[24..32].try_into().map_err(|_| invalid("time"))?),
+        fragment_index: u16::from_le_bytes([raw[32], raw[33]]),
+        fragment_count: u16::from_le_bytes([raw[34], raw[35]]),
         payload_len,
     };
     if header.fragment_count == 0 || header.fragment_index >= header.fragment_count {

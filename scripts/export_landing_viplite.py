@@ -54,7 +54,7 @@ def prepare(model_dir, dataset, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-dir", type=Path, default=Path("models/h-marker-yolo26n-cif-v1"))
+    parser.add_argument("--model-dir", type=Path, default=Path("models/h-marker-yolo26n-cif"))
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

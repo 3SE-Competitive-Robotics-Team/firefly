@@ -1,4 +1,4 @@
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector};
 use std::collections::{HashMap, hash_map::Entry};
 pub type IndexedBlocks<S> = HashMap<usize, DMatrix<S>>;

@@ -20,10 +20,7 @@ use capture::{CaptureHub, CapturePlugin};
 use config::RenderConfig;
 use firefly_render::lighting::spawn_scene_lighting;
 use firefly_render::scene::{models_dir, spawn_scene};
-use link::{
-    CapturePipeline, CaptureStats, PendingFrames, SensorCapture, drain_captures, open_ports,
-    poll_pose, poll_processor,
-};
+use link::{CapturePipeline, CaptureStats, SensorCapture, open_ports, poll_pose, poll_processor};
 use rig::{PoseState, spawn_rig};
 use scene::SceneSpec;
 
@@ -84,7 +81,7 @@ fn run_app() -> firefly_error::Result<()> {
 
     log::info!(
         "场景 {}：asset root {}，视觉 {}，起点 {:?}",
-        spec.dir,
+        spec.name,
         models_dir().display(),
         spec.asset_path(),
         spec.start
@@ -114,6 +111,7 @@ fn build_app(
     app.add_plugins(
         DefaultPlugins
             .build()
+            .disable::<bevy::audio::AudioPlugin>()
             .disable::<LogPlugin>()
             .set(AssetPlugin {
                 file_path: models_dir().display().to_string(),
@@ -127,7 +125,7 @@ fn build_app(
             }),
     )
     .add_plugins(ScheduleRunnerPlugin::run_loop(
-        std::time::Duration::from_secs_f64(1.0 / 120.0),
+        std::time::Duration::from_secs_f64(1.0 / 240.0),
     ))
     .insert_resource(spec)
     .insert_resource(render_config.clone())
@@ -136,7 +134,6 @@ fn build_app(
         ..default()
     })
     .insert_resource(CaptureHub::default())
-    .insert_resource(PendingFrames::default())
     .insert_resource(SensorCapture::default())
     .insert_resource(CapturePipeline::spawn(offline)?)
     .insert_resource(CaptureStats::default())
@@ -148,10 +145,7 @@ fn build_app(
     .add_systems(Startup, (setup_scene, spawn_rig))
     .add_systems(PreUpdate, poll_pose)
     .add_systems(Update, (log_render_rate, stop_on_signal))
-    .add_systems(
-        Last,
-        (drain_captures, poll_processor, pump_logs, flush_on_exit).chain(),
-    );
+    .add_systems(Last, (poll_processor, pump_logs, flush_on_exit).chain());
     Ok(app)
 }
 
@@ -169,7 +163,7 @@ fn setup_scene(
 ) {
     spawn_scene(&mut commands, &assets, &scene.asset_path());
     spawn_scene_lighting(&mut commands, render_config.light.directional);
-    log::info!("场景 {} render ready", scene.dir);
+    log::info!("场景 {} render ready", scene.name);
 }
 
 /// 出图节奏诊断：每 [`RATE_LOG_PERIOD`] 秒报一次应用帧率与**真实供图速率**。

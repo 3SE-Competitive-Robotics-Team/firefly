@@ -3525,7 +3525,7 @@ dependencies = [
 name = "firefly-basalt"
 version = "0.1.0"
 dependencies = [
- "firefly-calibration",
+ "firefly-camera-models",
  "firefly-error",
  "firefly-opengv",
  "image",
@@ -3549,7 +3549,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "firefly-calibration"
+name = "firefly-camera-models"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
@@ -3796,7 +3796,7 @@ version = "0.1.0"
 dependencies = [
  "firefly-basalt",
  "firefly-base",
- "firefly-calibration",
+ "firefly-camera-models",
  "firefly-config",
  "firefly-error",
  "firefly-imu-initialization",
@@ -3821,7 +3821,7 @@ version = "0.1.0"
 dependencies = [
  "faer",
  "firefly-basalt",
- "firefly-calibration",
+ "firefly-camera-models",
  "firefly-error",
  "firefly-opengv",
  "log",
@@ -7360,6 +7360,7 @@ dependencies = [
  "firefly-config",
  "firefly-error",
  "firefly-map",
+ "firefly-mission",
  "firefly-observability",
  "firefly-odometry",
  "firefly-planner",

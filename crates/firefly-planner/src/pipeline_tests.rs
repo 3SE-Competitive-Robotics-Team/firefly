@@ -172,6 +172,18 @@ fn open_manager() -> PlannerManager {
 }
 
 #[test]
+fn cruise_floor_blocks_the_descent_and_releases_at_pad_approach() {
+    let mut manager = open_manager_with_wall(Some((-0.5, 2.2)));
+    manager.set_route_floor(Some(1.3));
+    assert!(manager.map().is_occupied(Vector3::new(1., 1., 1.1)));
+    assert!(!manager.map().is_occupied(Vector3::new(1., 1., 1.7)));
+    manager.set_route_floor(None);
+    assert!(!manager.map().is_occupied(Vector3::new(1., 1., 1.1)));
+    assert!(manager.map().is_occupied(Vector3::new(1., 1., -0.6)));
+    assert!(manager.map().is_occupied(Vector3::new(1., 1., 2.3)));
+}
+
+#[test]
 fn coordinated_stopping_prefixes_progress_through_unknown_air_without_reversing_heading() {
     let mut m = open_manager();
     m.update_motion_context(crate::motion::MotionContext {
@@ -308,7 +320,7 @@ fn localization_correction_invalidates_trajectory_preserving_goal_and_stop() {
 fn rmuc_22m_initial_trajectory_is_executable() {
     let file = firefly_map::MapFile::from_file(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/firefly/planner/maps/rmuc2027-1.0.0.ffmap"),
+            .join("../../apps/firefly/planner/maps/rmuc2027.ffmap"),
     )
     .unwrap();
     let mut map = file.to_grid_map(0.4).unwrap();
@@ -1001,6 +1013,20 @@ fn in_collision_goal_modified_to_nearest_free_point() {
     );
     assert!(!r.finished);
     assert!(!r.emergency_stop);
+    let stopped = state_at(new_goal.coords);
+    let end = m.local().unwrap().start_time + m.local().unwrap().traj.duration();
+    assert!(!m.cycle(end, Some(stopped)).finished);
+    assert!(!m.is_finished());
+    for i in 18..=21 {
+        for j in 1..=3 {
+            for k in 1..=3 {
+                m.map_mut().set_state([i, j, k], VoxelState::Free);
+            }
+        }
+    }
+    m.map_mut().inflate_obstacles();
+    let _ = m.cycle(end + 0.1, Some(stopped));
+    assert_eq!(m.goal(), old_goal);
 }
 
 #[test]

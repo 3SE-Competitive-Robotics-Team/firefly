@@ -2,7 +2,7 @@ use super::{
     common_types::{FeatureTracks, ImageFeaturePair, Landmarks, Matches, TrackId},
     union_find::UnionFind,
 };
-use firefly_calibration::observation::TimeCamId;
+use firefly_camera_models::observation::TimeCamId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Builds connected feature tracks from inlier pairwise matches.

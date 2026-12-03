@@ -10,7 +10,6 @@ use firefly_hil::frame::{Frame, FrameReader, FrameWriter};
 use firefly_hil::ingress::stereo_checksums;
 use firefly_hil::protocol::{
     Hello, IMAGE_CHUNK_DATA_MAX, ImageChunkHeader, Kind, Message, ROLE_HOST, STEREO_CHUNK_SENSOR,
-    VERSION,
 };
 use firefly_hil::topics::{SensorSubscribers as Downlink, TelemetryPublishers as Uplink};
 use firefly_pubsub::camera::{DownImageMessage, FrameCadence, StereoImageMessage};
@@ -138,7 +137,6 @@ fn usb_writer(
     writer.set_session(session);
     writer
         .write_message(&Message::Hello(Hello {
-            version: VERSION,
             role: ROLE_HOST,
             session,
         }))

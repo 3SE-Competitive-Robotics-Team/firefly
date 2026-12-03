@@ -1,4 +1,4 @@
-use firefly_calibration::image::image::ManagedImage;
+use firefly_camera_models::image::image::ManagedImage;
 use firefly_error::Result;
 use nalgebra::{Isometry3, Vector2, Vector3};
 use serde::{Deserialize, Serialize};

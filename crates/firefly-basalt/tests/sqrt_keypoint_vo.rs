@@ -6,10 +6,10 @@ use firefly_basalt::{
         vio_estimator::{VioEstimatorEngine, VioStatus, VioWorkerOutputs},
     },
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::camera::generic_camera::GenericCamera;
-use firefly_calibration::camera::pinhole_camera::PinholeCamera;
-use firefly_calibration::scalar::BasaltScalar;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::camera::generic_camera::GenericCamera;
+use firefly_camera_models::camera::pinhole_camera::PinholeCamera;
+use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{Isometry3, Vector2, Vector3, Vector4};
 use std::{collections::BTreeMap, sync::Arc};
 

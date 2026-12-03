@@ -3,10 +3,8 @@ use serde::Deserialize;
 
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct SceneSpec {
-    /// 配置取值，`<赛季>@<版本>`。
+    /// 配置取值，`<赛季>`。
     pub name: &'static str,
-    /// `models/` 下的版本目录。
-    pub dir: &'static str,
     /// 目录内视觉 glb 文件名。
     pub visual: &'static str,
     /// 机体起点（米，`MuJoCo` 系；真值到达前的初始摆位）。
@@ -17,17 +15,16 @@ impl SceneSpec {
     /// 相对 [`firefly_render::scene::models_dir`] 的 asset 路径（对照 `AssetPlugin.file_path`）。
     #[must_use]
     pub fn asset_path(&self) -> String {
-        format!("{}/{}", self.dir, self.visual)
+        format!("{}/{}", self.name, self.visual)
     }
 }
 
 /// 默认场景；必须与 `configs/scene.toml` 的缺省一致。
-pub const DEFAULT_SCENE: &str = "rmuc2027@1.0.0";
+pub const DEFAULT_SCENE: &str = "rmuc2027";
 
-/// 已接入的场地版本。新增版本：目录 `models/<赛季>/v<版本>/` 加一行。
+/// 已注册场景的资产目录为 `models/<赛季>/`。
 const SCENES: &[SceneSpec] = &[SceneSpec {
-    name: "rmuc2027@1.0.0",
-    dir: "rmuc2027/v1.0.0",
+    name: "rmuc2027",
     visual: "field.glb",
     start: [-13.0, 0.0, 0.405],
 }];

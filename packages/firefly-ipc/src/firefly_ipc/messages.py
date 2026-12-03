@@ -93,7 +93,7 @@ class FcStatusMessage(ctypes.Structure):
 
     @staticmethod
     def type_name() -> str:
-        return "FireflyFcStatusV4"
+        return "FireflyFcStatus"
 
 
 #: 图像分辨率（与 Rust `firefly_pubsub::camera::IMAGE_WIDTH/HEIGHT` 一致）
@@ -112,14 +112,12 @@ class TraceContext(ctypes.Structure):
     """User Header：与 Rust `firefly_pubsub::trace::TraceContext` 布局一致。"""
 
     _fields_ = [
-        ("version", ctypes.c_uint8),
-        ("flags", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8 * 2),
         ("trace_id_hi", ctypes.c_uint64),
         ("trace_id_lo", ctypes.c_uint64),
         ("span_id", ctypes.c_uint64),
         ("send_ts_secs", ctypes.c_int64),
         ("send_ts_nanos", ctypes.c_uint32),
+        ("flags", ctypes.c_uint8),
         ("send_ts_mono_ns", ctypes.c_uint64),
     ]
 
@@ -205,7 +203,7 @@ class LandingTargetMessage(ctypes.Structure):
 
     @staticmethod
     def type_name() -> str:
-        return "FireflyLandingTargetMessageV2"
+        return "FireflyLandingTargetMessage"
 
 
 assert ctypes.sizeof(LandingTargetMessage) == 136
@@ -235,6 +233,7 @@ class GoalMessage(ctypes.Structure):
         ("position_y", ctypes.c_double), ("position_z", ctypes.c_double),
         ("yaw", ctypes.c_double), ("has_yaw", ctypes.c_uint64),
         ("arrival", ctypes.c_uint64), ("next_position", ctypes.c_double * 3),
+        ("max_drop_below_goal_m", ctypes.c_double),
     ]
 
     @staticmethod
@@ -458,7 +457,7 @@ class LogMessage(ctypes.Structure):
 
 def _self_check() -> None:
     """布局自检：与 Rust 侧测试一致（改布局时同步更新两侧断言）。"""
-    assert ctypes.sizeof(TraceContext) == 56, ctypes.sizeof(TraceContext)
+    assert ctypes.sizeof(TraceContext) == 48, ctypes.sizeof(TraceContext)
     assert ctypes.sizeof(ImuMessage) == 56
     assert ctypes.sizeof(StereoImageMessage) == 153608
     assert StereoImageMessage.data.offset == 8
@@ -515,7 +514,7 @@ class AttitudeMessage(ctypes.Structure):
 
     @staticmethod
     def type_name() -> str:
-        return "FireflyVioAttitudeV2"
+        return "FireflyVioAttitude"
 
 
 class VizMessage(ctypes.Structure):

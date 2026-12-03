@@ -11,8 +11,8 @@ use crate::utils::{
     keypoints::{compute_essential, detect_keypoints},
     vio_config::VioConfig,
 };
-use firefly_calibration::calibration::Calibration;
-use firefly_calibration::image::image::Image;
+use firefly_camera_models::calibration::Calibration;
+use firefly_camera_models::image::image::Image;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{Matrix2, Matrix4, SVector, Vector2, Vector3, Vector4};
 use rayon::prelude::*;

@@ -132,8 +132,8 @@ fn calibrated_streams_filter_saturation_gaps_and_write_corrected_poses() {
         io::dataset_io::GyroData,
         time_alignment::{align, write_aligned_poses},
     };
-    use firefly_calibration::calibration::Calibration;
-    use firefly_calibration::calibration::MocapCalibration;
+    use firefly_camera_models::calibration::Calibration;
+    use firefly_camera_models::calibration::MocapCalibration;
     use nalgebra::{Isometry3, Translation3};
     let mut dataset = Dataset {
         times: vec![0, 5_000_000, 10_000_000, 15_000_000, 40_000_000],
