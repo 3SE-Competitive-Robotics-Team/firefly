@@ -126,40 +126,35 @@ fn mission_groups(data: &Evidence, report: &mut Report) -> Option<Groups> {
     Some(groups)
 }
 
-fn lifecycle(data: &FlightEvidence<'_>, session: &Value) -> Report {
-    let mut report = Report::default();
-    if let Some(timeline) = Timeline::read(data, &mut report) {
-        let pad = timeline.phases.contains_key("pad_approach");
-        report.check(
-            pad || (!session.is_null() && timeline.home["session"] == *session),
-            "shared VIO session changed",
-        );
-        let modes = data.scalar("/fc/debug/state", timeline.start, timeline.end());
-        let mut last = timeline.start;
-        let coverage = modes.iter().all(|s| {
-            let dt = s.0 - last;
-            last = s.0;
-            dt <= 0.35 && s.1[0] != 6.
-        });
-        report.check(
-            coverage && timeline.end() - last <= 0.35,
-            "FC status gap or attitude fallback during flight",
-        );
-        let takeoff = modes.iter().position(|s| s.1[0] == 2.);
-        let land = modes.iter().position(|s| {
-            if pad {
-                s.0 >= timeline.phases["land"].timestamp && s.1[0] == 4.
-            } else {
-                s.1[0] == 5.
-            }
-        });
-        report.check(
-            takeoff.zip(land).is_some_and(|(a, b)| a < b)
-                && modes.last().is_some_and(|s| s.1[0] == 0.),
-            "FC takeoff, landing or final disarm evidence missing",
-        );
-    }
-    report
+fn lifecycle(data: &FlightEvidence<'_>, timeline: &Timeline, session: &Value, report: &mut Report) {
+    let pad = timeline.phases.contains_key("pad_approach");
+    report.check(
+        pad || (!session.is_null() && timeline.home["session"] == *session),
+        "shared VIO session changed",
+    );
+    let modes = data.scalar("/fc/debug/state", timeline.start, timeline.end());
+    let mut last = timeline.start;
+    let coverage = modes.iter().all(|s| {
+        let dt = s.0 - last;
+        last = s.0;
+        dt <= 0.35 && s.1[0] != 6.
+    });
+    report.check(
+        coverage && timeline.end() - last <= 0.35,
+        "FC status gap or attitude fallback during flight",
+    );
+    let takeoff = modes.iter().position(|s| s.1[0] == 2.);
+    let land = modes.iter().position(|s| {
+        if pad {
+            s.0 >= timeline.phases["land"].timestamp && s.1[0] == 4.
+        } else {
+            s.1[0] == 5.
+        }
+    });
+    report.check(
+        takeoff.zip(land).is_some_and(|(a, b)| a < b) && modes.last().is_some_and(|s| s.1[0] == 0.),
+        "FC takeoff, landing or final disarm evidence missing",
+    );
 }
 
 fn grade_groups(data: &Evidence, groups: &Groups, board: bool, report: &mut Report) -> Result<()> {
@@ -178,13 +173,11 @@ fn grade_groups(data: &Evidence, groups: &Groups, board: bool, report: &mut Repo
             .find(|e| e.1["name"] == "complete")
             .unwrap_or(&events[events.len() - 1])
             .0;
-        let release_end = rows(&data.events, "phase")
-            .find(|(stamp, row)| {
-                *stamp >= end
-                    && row["name"] == "arm"
-                    && row["mission_id"] != events[0].1["mission_id"]
-            })
-            .map_or(end + 0.5, |(stamp, _)| (end + 0.5).min(stamp.next_down()));
+        let deadline = end + 0.5;
+        let settling = super::window(&data.events, end, deadline, |e| e.0);
+        let release_end = rows(settling, "phase")
+            .find(|(_, row)| row["name"] == "arm" && row["mission_id"] != events[0].1["mission_id"])
+            .map_or(deadline, |(stamp, _)| stamp.next_down());
         let part = FlightEvidence::new(data, events, start, end, release_end);
         let mut boundary = Report::default();
         let pad = rows(events, "phase").any(|e| e.1["name"] == "pad_takeoff");
@@ -216,24 +209,25 @@ fn grade_groups(data: &Evidence, groups: &Groups, board: bool, report: &mut Repo
                 "next flight requires a disarmed ground interval",
             );
         }
-        let mut flight_report = if board {
-            Report::default()
-        } else {
-            flight::grade(&part, frame, i == 0)?
-        };
-        let mut extra =
-            json!({"flight_id":id,"mission_id":settings["mission_id"],"shape":settings["shape"]});
-        let life = lifecycle(&part, &session);
-        for msg in &life.failures {
-            if !flight_report.failures.contains(msg) {
-                flight_report.failures.push(msg.clone());
-            }
+        let mut life = Report::default();
+        let mut flight_report = Report::default();
+        let timeline = Timeline::read(&part, &mut life);
+        if !board {
+            flight_report.metrics.clone_from(&life.metrics);
         }
-        extra["lifecycle"] = life.value();
-        extra["phase"] = rows(events, "phase")
-            .last()
-            .map_or(Value::Null, |e| e.1["name"].clone());
-        extra["ground_truth_available"] = json!(!part.poses.is_empty());
+        if let Some(timeline) = timeline {
+            if !board {
+                flight::grade(&part, &timeline, frame, i == 0, &mut flight_report)?;
+            }
+            lifecycle(&part, &timeline, &session, &mut life);
+        }
+        let mut seen = std::collections::HashSet::new();
+        flight_report.failures.extend(
+            life.failures
+                .iter()
+                .filter(|msg| !board || seen.insert(*msg))
+                .cloned(),
+        );
         flight_report.failures.extend(boundary.failures);
         report.failures.extend(
             flight_report
@@ -245,10 +239,14 @@ fn grade_groups(data: &Evidence, groups: &Groups, board: bool, report: &mut Repo
             report.metrics.extend(flight_report.metrics.clone());
         }
         let mut result = flight_report.value();
-        result
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        result["flight_id"] = json!(id);
+        result["mission_id"] = settings["mission_id"].clone();
+        result["shape"] = settings["shape"].clone();
+        result["lifecycle"] = life.value();
+        result["phase"] = rows(events, "phase")
+            .last()
+            .map_or(Value::Null, |e| e.1["name"].clone());
+        result["ground_truth_available"] = json!(!part.poses.is_empty());
         flights.push(result);
         previous = Some(end);
     }

@@ -525,17 +525,15 @@ fn pad_takeoff_and_hover(poses: &[Pose], timeline: &Timeline, report: &mut Repor
 
 pub(super) fn grade(
     data: &FlightEvidence<'_>,
+    timeline: &Timeline,
     frame: Option<Frame>,
     first: bool,
-) -> Result<Report> {
-    let mut report = Report::default();
-    let Some(timeline) = Timeline::read(data, &mut report) else {
-        return Ok(report);
-    };
+    report: &mut Report,
+) -> Result<()> {
     let precision = timeline.settings["precision_land"] == true;
     let pad_flight = timeline.phases.contains_key("pad_approach");
     if precision {
-        resources::images(data, &timeline, &mut report);
+        resources::images(data, timeline, report);
     }
     report.check(
         data.source.capture["scene"]
@@ -548,9 +546,9 @@ pub(super) fn grade(
     report.metrics.insert("complete_s".into(), json!(end));
     let poses = window(data.poses, start - 0.05, end + 0.05, |s| s.0);
     let modes = data.scalar("/fc/debug/state", start, end);
-    check_coverage(poses, modes, start, end, &mut report);
+    check_coverage(poses, modes, start, end, report);
     if !report.failures.is_empty() {
-        return Ok(report);
+        return Ok(());
     }
     let frame = frame
         .filter(|_| !pad_flight)
@@ -604,11 +602,11 @@ pub(super) fn grade(
             && (0.015..=0.03).contains(&(home.z - pad.z)),
         "mission did not start on the configured team pad",
     );
-    height_envelope(poses, home, &timeline, flight_start, &mut report);
+    height_envelope(poses, home, timeline, flight_start, report);
     if pad_flight {
-        pad_takeoff_and_hover(poses, &timeline, &mut report);
+        pad_takeoff_and_hover(poses, timeline, report);
     } else {
-        takeoff(data, poses, modes, &timeline, &frame, home, &mut report);
+        takeoff(data, poses, modes, timeline, &frame, home, report);
     }
     let track = Track {
         poses,
@@ -619,11 +617,11 @@ pub(super) fn grade(
         speeds: velocities(poses),
     };
     if !timeline.legs.is_empty() {
-        track.route(&timeline, approach, &mut report);
+        track.route(timeline, approach, report);
     }
     if precision && !pad_flight {
-        resources::precision(data, &timeline, &mut report);
+        resources::precision(data, timeline, report);
     }
-    track.land(&timeline, precision || pad_flight, &mut report);
-    Ok(report)
+    track.land(timeline, precision || pad_flight, report);
+    Ok(())
 }

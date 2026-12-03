@@ -91,12 +91,20 @@ def test_visual_span_uses_rrd_nanosecond_precision(last, passed):
     assert evaluate(data)["passed"] == passed
 
 
-def test_missing_waypoint_offset_reports_the_invalid_declaration():
-    data = successful_evidence()
-    next(row for _, row in data.events if row["kind"] == "waypoint")["offset"] = None
-    report = evaluate(data)
-    assert not report["passed"]
-    assert "flight 1: invalid declared waypoint offset" in report["failures"]
+@pytest.mark.parametrize("board", [False, True])
+def test_repeated_waypoint_failures_are_preserved_per_scoring_scope(board):
+    data = successful_evidence(points=((2., 0.), (2., 2.)))
+    for _, row in data.events:
+        if row["kind"] == "waypoint":
+            row["offset"] = None
+    report = evaluate(data, board=board)
+    flight = report["metrics"]["flights"][0]
+    invalid = "invalid declared waypoint offset"
+    expected = [invalid, "waypoint 0: phase identity/goal differs from the declared route",
+                invalid, "waypoint 1: phase identity/goal differs from the declared route"]
+    assert flight["lifecycle"]["failures"] == expected
+    assert flight["failures"] == (list(dict.fromkeys(expected)) if board else expected)
+    assert report["failures"] == [f"flight 1: {reason}" for reason in flight["failures"]]
 
 
 def test_duplicate_down_camera_timestamp_reports_the_clock_error():
@@ -145,6 +153,17 @@ def test_landing_worker_can_confirm_release_during_ground_settling():
     assert evaluate(data)["passed"]
     runtime.append((end - .1, [1., 110., 1., 0.]))
     assert not evaluate(data)["passed"]
+
+
+@pytest.mark.parametrize(("delay", "passed"), [(0., False), (.25, True), (.5, True), (.500001, False)])
+def test_next_mission_arm_excludes_samples_at_its_timestamp(delay, passed):
+    data = successful_evidence()
+    end = next(t for t, row in data.events if row.get("name") == "complete")
+    data.scalars["/landing/runtime"].append((end + .5, [1., 101., 1., 0.]))
+    for i, phase in enumerate(("arm", "recover", "interrupted")):
+        data.events.append((end + delay + i, dict(kind="phase", name=phase, run="boot",
+                                                  mission_id="cancelled", flight_id=None)))
+    assert evaluate(data)["passed"] == passed
 
 
 def test_scoring_uses_initial_full_coordinate_alignment():
