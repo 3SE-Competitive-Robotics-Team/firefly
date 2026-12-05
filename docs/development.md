@@ -179,10 +179,10 @@ cargo test -p firefly-pubsub --test python_interop -- --ignored
 uv run --all-packages --extra test pytest tests/system/test_sensor_startup.py -q
 ```
 
-以下系统测试需要 GPU 和量化模型，分别检查往返任务的执行与归档，以及推理资源的回收。
+以下系统测试需要 GPU 和量化模型，用于检查精降推理资源的回收和重新启用。
 
 ```bash
-uv run --all-packages --extra test pytest tests/system/test_flight_mission.py tests/system/test_landing_lifecycle.py -q
+uv run --all-packages --extra test pytest tests/system/test_landing_lifecycle.py -q
 ```
 
 以下 Rust 专项回归从仓库根下的固定位置读取外部数据。准备好对应输入后，用 `cargo test` 选择该用例并传 `-- --ignored`。

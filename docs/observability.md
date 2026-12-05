@@ -26,7 +26,7 @@ Every observation change must include these steps in the same review:
    Queues absorb bounded bursts. Resolve sustained overload by correcting production and serialization costs
    while preserving registered observations and queue budgets.
 7. Test names, layouts, units, disabled gates, exact timestamps and values, loss detection and shutdown.
-   Write and read a real RRD. Report passed, skipped, and failed tests separately. Run the startup and mission command tests separately.
+   Write and read a real RRD. Report passed, skipped, and failed tests separately. Run the sensor startup test separately.
 
 ## Data contract
 
