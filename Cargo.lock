@@ -3853,24 +3853,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "firefly-verify"
-version = "0.1.0"
-dependencies = [
- "firefly-archive",
- "firefly-error",
- "firefly-mission",
- "futures-lite",
- "nalgebra",
- "re_log_encoding",
- "re_log_msg",
- "re_log_types",
- "serde",
- "serde_json",
- "tempfile",
- "usage-rs",
-]
-
-[[package]]
 name = "firefly-vio-runtime"
 version = "0.1.0"
 dependencies = [

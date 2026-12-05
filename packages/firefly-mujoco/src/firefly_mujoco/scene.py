@@ -78,7 +78,7 @@ class Scene:
 
 
 #: 已注册场景的资产目录为 `models/<赛季>/`。
-# CAD part 10, H 中心及支撑面高度。独立评分器嵌入同一份场地数据。
+# CAD part 10, H 中心及支撑面高度。
 SCENES = {
     name: Scene(name, {team: tuple(point) for team, point in pads.items()})
     for name, pads in json.loads(Path(__file__).with_name("hangars.json").read_text()).items()

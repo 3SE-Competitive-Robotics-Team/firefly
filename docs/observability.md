@@ -26,7 +26,7 @@ Every observation change must include these steps in the same review:
    Queues absorb bounded bursts. Resolve sustained overload by correcting production and serialization costs
    while preserving registered observations and queue budgets.
 7. Test names, layouts, units, disabled gates, exact timestamps and values, loss detection and shutdown.
-   Write and read a real RRD. Report passed, skipped, and failed tests separately. Run the startup and flight acceptance checks separately.
+   Write and read a real RRD. Report passed, skipped, and failed tests separately. Run the startup and mission command tests separately.
 
 ## Data contract
 
@@ -40,7 +40,7 @@ Every observation change must include these steps in the same review:
 | Keypoints | `cameras/stereo/{left_points,right_points}` Points2D, `track_id` and `detected_count` | One row per eye observation carries positions, IDs and detected count at the original image timestamp. Display coordinates add half a pixel and right-eye x includes the 320-pixel left image. |
 | Configuration and calibration | `mimir/config`, static camera components | Only data constant for the recording is static |
 
-Numeric state codes remain available for scoring; labels and enum meanings come from the producer definitions
+Numeric state codes are available for replay. Labels and enum meanings come from the producer definitions
 in `firefly-flight`. Mimir records states in the numeric observation stream.
 Ground truth, local odometry and map odometry retain their original frames. Offline comparisons state their frame alignment explicitly.
 
@@ -68,7 +68,7 @@ This catalog covers all production topic constants; test topics use isolated nam
 | `Firefly/Viz` | VIO, render, planner, localization → mimir | Registered spatial observations; sequence checked |
 | `Firefly/VizVoxels` | planner → mimir | Complete ordered map updates; missing chunks fail |
 | `Firefly/Log` | Rust applications, sim, flight scripts → mimir | Sequence and producer loss count checked |
-| `Firefly/GroundTruth` | sim → render, mimir, tools | Pose and trajectory; independent scoring samples |
+| `Firefly/GroundTruth` | sim → render, mimir, tools | Pose and trajectory in the simulation world frame |
 | `Firefly/CameraRig` | Board camera or Render → Mimir | One retained 288-byte snapshot per capture process start. The board currently publishes the online RootSLAM design model. Each configured camera carries resolution, pixel-center intrinsics and the body←RDF transform. An absent down camera has an all-zero entry. Late subscribers receive the current rig. Offline Render uses `Firefly/Offline/CameraRig`. Mimir stores one static baseline per configured camera per segment and rejects changes during a recording. |
 | `Firefly/VioPrediction` | VIO → Mimir, directly or via HIL | With VIO diagnostics enabled, at most 50 samples per measurement second. Each 136-byte sample carries the measured pose and velocity, plus angular velocity and posterior age when attitude is available. One publisher, 16 receive slots, sequence checked. HIL carries 129 payload bytes per sample. |
 | `Firefly/CorrectedOdometry` | VIO/localization → mimir, tools | Map-frame pose and trajectory |
@@ -157,8 +157,8 @@ of subsequent business events. Known loss makes the recording fail.
 | `planner/fsm_timing_ms` | Per execution callback: `fsm_ms` for the FSM call, `step_ms` for input/map/FSM/worker handoff/status work, and start-to-start `period_ms` |
 | `traj/sample_hz`, `traj/reference_hz` | Actual trajectory sample calls with valid odometry and successful Reference publications per wall second; zero while the corresponding work is idle |
 | `traj/timing_ms` | Per timer callback: `tick_ms` for inputs/decoding/sampling/publication, sampler `sample_ms`, local Reference IPC `publish_ms`, and start-to-start `period_ms` |
-| `logs/flight` | Mission daemon → Mimir and offline scoring. Each accepted plan emits settings, its ground anchor and up to 16 ordered waypoint declarations. Ground and complete events use the FC status measurement timestamp. Other phase, airborne and lease events use the odometry measurement timestamp on the same timeline. Each TextLog uses the existing 512-byte limit and Log queue. |
-| `logs/render` | Render publishes one capture declaration per startup at simulation epoch zero, carrying the selected scene and configured downward capture rate for image scoring. |
+| `logs/flight` | Mission daemon → Mimir. Each accepted plan emits settings, its ground anchor and up to 16 ordered waypoint declarations. Ground and complete events use the FC status measurement timestamp. Other phase, airborne and lease events use the odometry measurement timestamp on the same timeline. Each TextLog uses the existing 512-byte limit and Log queue. |
+| `logs/render` | Render publishes one capture declaration per startup at simulation epoch zero, carrying the selected scene and configured downward capture rate. |
 | `mimir/*`, `logs/*` | Configuration, queue high-water, lifecycle, failures and process events |
 | `logs/pilot` estimator-loss event | One message per transition. Includes active feedback, frame alignment and elapsed seconds for the odometry receipt. The four VIO ages are prediction and posterior measurement ages, followed by their wall-clock receipt ages. |
 | `mimir/status/{fc/tick_rate,vio/processing,vio/posterior_age,vio/landmarks,camera/publish_rate,camera/publish_latency}` | Six independent recorder-derived numeric documents from existing scalar observations; at most 2 Hz per entity in measurement time, six cached values and one constant-space publication counter on existing observations |

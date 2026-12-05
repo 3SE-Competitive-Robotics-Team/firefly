@@ -31,7 +31,7 @@ Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给
 cargo xtask sil configs/mission/hover.toml
 ```
 
-SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终参与 Pad 起降。RootSLAM 和 depth 在感知初始化阶段启动。任务文件用 `pad_hold = [0.0, 0.0, 1.0]` 设置悬停点，单位为米。验收器用该高度评分实际起飞。返场时，规划器先飞到 `return_offset` 和 `altitude` 指定的位置，再到 H 中心上方的 `pad_hold[2]` 高度交给 landing。
+SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终参与 Pad 起降。RootSLAM 和 depth 在感知初始化阶段启动。任务文件用 `pad_hold = [0.0, 0.0, 1.0]` 设置悬停点，单位为米。返场时，规划器先飞到 `return_offset` 和 `altitude` 指定的位置，再到 H 中心上方的 `pad_hold[2]` 高度交给 landing。
 
 可在同一次调用中依次验收多个计划，例如 `cargo xtask sil configs/mission/square.toml configs/mission/cuboid.toml`。各架次在感知初始化阶段建立自己的 odom 坐标系。每次落稳上锁后，任务服务等到一条晚于上架结束时刻的 DISARMED 回报，再接受下一项任务。若已有飞行进程占用 IPC，用 `cargo xtask processes .` 查看 PID。
 
@@ -61,7 +61,7 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 
 任务回放从归档中的起飞阶段事件计时。1.5 秒内未确认 H、跟踪后超过 0.25 秒没有连续有效观测，或 6 秒内未形成接管候选，进入相应的中止状态。导航、精降、恢复和取消关闭窗口，下一项任务重新确认。即使图像断流，回放也会在截止时刻输出一次 `kind=timeout`。
 
-在线起飞先用 FC `TAKEOFF` 爬升到 25 cm。FC 进入 HOLD 且 H 稳定后，任务进入 `pad_takeoff`，由 landing 给出 TRACK 参考。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接的验收使用任务归档和飞行验收器。[Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)
+在线起飞先用 FC `TAKEOFF` 爬升到 25 cm。FC 进入 HOLD 且 H 稳定后，任务进入 `pad_takeoff`，由 landing 给出 TRACK 参考。历史回放仍以 `TAKEOFF` 回报开启候选窗口，因此仅用于离线检查历史观测及 H 几何。在线起飞和交接过程可在任务归档中回放。[Pad 飞行状态机](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/plan/pad-flight-state-machine.md)
 
 #### USB 看门狗
 
@@ -80,7 +80,7 @@ USB 切换先确认旧服务已停止，再装载完整的仿真 HIL 清单，�
 
 恢复时每次等待 systemctl 客户端最多 20 秒。普通任务的停机保护仍由 daemon 和 systemd 执行。如果无法确认服务已经停止，看门狗报告错误并释放切换锁，等下一轮。成功停止后才恢复清单、重建并绑定 ADB，再启动正常服务。桌面 SIL 的清理期限属于该次启动器创建的本地仿真进程。
 
-SIL 和 HIL 都在录制结束后逐架次评分。要重新评分，向 `target/release/firefly-verify --transport sil` 或 `--transport hil` 传入对应的运行目录。评分器将 JSON 写到标准输出，通过时返回 0。[运行归档与回放](mimir.md#录制与读取)
+SIL 和 HIL 收尾时向标准输出写入运行摘要。`commands_completed` 表示所有任务命令均等到完成回执，`cleanup_errors` 列出收尾错误，`recording` 指向本次运行目录。任务命令和收尾均成功时退出码为 0。[运行归档与回放](mimir.md#录制与读取)
 
 ### 板上任务服务
 
@@ -180,7 +180,7 @@ uv run --all-packages --extra test pytest tests/system/test_sensor_startup.py::t
 uv run --all-packages --extra test pytest tests/system/test_sensor_startup.py::test_takeoff_hover_and_land -q
 ```
 
-完整精降验收需要 GPU 和量化模型，包含任务往返和推理资源回收两组用例。
+以下系统测试需要 GPU 和量化模型，分别检查往返任务的执行与归档，以及推理资源的回收。
 
 ```bash
 uv run --all-packages --extra test pytest tests/system/test_flight_mission.py tests/system/test_landing_lifecycle.py -q
@@ -219,7 +219,7 @@ Rust 应用和跨 crate 的业务接口用 `firefly_error::Result<T>` 传播失�
 3. 用线程的返回值或通道传递错误。线程退出后，由所有者收回线程并完成清理。需要多个读者查看同一次失败时，可克隆 `Error`。产生错误的一侧测试分类、原始原因和关键上下文，执行重试的一侧测试重试条件和停止条件。
 4. 在进程入口调用 `firefly_error::report("应用名", result)`。成功返回 0，运行失败把诊断写入 stderr 并返回 1。已经接入进程日志的入口可用 `report_with` 写日志，并在退出前排空队列。命令行解析器负责用法错误。Python 仿真保留原生异常，在 CLI 入口报告运行失败。
 
-调用方读取任务回执或评分 JSON 时，沿用已发布的字段和退出码。只在生成协议响应、评分报告或日志时将错误转成文本。对协议的回归测试应从实际命令读取 stdout、stderr 和退出码。
+调用方读取任务回执或运行摘要 时，沿用已发布的字段和退出码。只在生成协议响应、运行摘要或日志时将错误转成文本。对协议的回归测试应从实际命令读取 stdout、stderr 和退出码。
 
 ## Rust 命令行
 
