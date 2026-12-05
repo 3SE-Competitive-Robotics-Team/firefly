@@ -637,7 +637,11 @@ mod tests {
         let m = Manifest::read(run.path()).unwrap();
         assert_eq!(m.rrd_last, 6);
         assert!(m.evicted["rrd"].last >= 2);
-        assert!(run.path().join("rrd/000006.rrd").exists());
+        let retained = reader::RecordingFiles::retained(run.path()).unwrap();
+        let expected: Vec<_> = (m.evicted["rrd"].last + 1..=m.rrd_last)
+            .map(|number| run.path().join(format!("rrd/{number:06}.rrd")))
+            .collect();
+        assert_eq!(retained.paths(), expected);
         assert!(run.path().join("text/camera.000004.log").exists());
         assert!(!run.path().join("text/camera.000001.log").exists());
     }

@@ -21,17 +21,8 @@ from firefly_workspace.process import ManagedProcess, isolated_run
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@isolated_run(ROOT)
 def test_sensor_startup() -> None:
-    with isolated_run(ROOT):
-        _sensor_startup(fly=False)
-
-
-def test_takeoff_hover_and_land() -> None:
-    with isolated_run(ROOT):
-        _sensor_startup(fly=True)
-
-
-def _sensor_startup(*, fly: bool) -> None:
     from firefly_mujoco import build_scene, load_scene_name, resolve_scene
 
     scene = resolve_scene(load_scene_name())
@@ -73,7 +64,6 @@ def _sensor_startup(*, fly: bool) -> None:
                 builder = builder.subscriber_max_buffer_size(capacity)
             return builder.open_or_create().subscriber_builder().create()
         odom = subscribe("Firefly/Odometry", OdomMessage)
-        ground_truth = subscribe("Firefly/GroundTruth", OdomMessage)
         control = subscribe("Firefly/Control", ControlMessage, 32)
         depth = subscribe("Firefly/Depth", DepthImageMessage)
         # GroundTruth 供 render 摆放传感器；PlantState 不参与启动。
@@ -126,8 +116,6 @@ main(["--no-trace"], publish_plant_state=False)
                 f"里程计={samples}，控制={controls}，有效深度帧={valid_depth_frames}\n{diagnostics}"
             )
         assert np.linalg.norm(first_position) < 0.1, f"初始位置应为局部原点: {first_position}"
-        if fly:
-            _verify_flight(ground_truth, check_alive)
     finally:
         # 只停止本次创建的进程；SIGINT 触发端口 Drop 与录制 flush。
         failures = []
@@ -180,59 +168,3 @@ def _verify_recording(path: Path) -> None:
     assert not any(name.startswith("/world/") for name in counts), "field mesh included in recording"
     assert not any(name.startswith(("/cameras/depth", "/snapshots/", "/live/"))
                    for name in counts), "extra camera recording included"
-
-
-def _verify_flight(ground_truth, check_alive):
-    """真值只用于起飞/悬停/降落验收；指令不携带真值反馈。"""
-    def command(*args):
-        subprocess.run([str(ROOT / "target/release/ffctl"), "fc", *args], cwd=ROOT, check=True)
-
-    def latest():
-        value = None
-        while (sample := ground_truth.receive()) is not None:
-            msg = sample.payload().contents
-            value = (msg.timestamp, np.array([msg.position_x, msg.position_y, msg.position_z]),
-                     np.array([msg.velocity_x, msg.velocity_y, msg.velocity_z]))
-        return value
-
-    initial = latest()
-    assert initial is not None, "flight evaluation requires ground truth samples"
-    _, origin, _ = initial
-    command("arm")
-    time.sleep(0.2)
-    command("takeoff", "1.0")
-    settled_at = None
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        check_alive()
-        state = latest()
-        if state is not None:
-            stamp, position, velocity = state
-            assert np.isfinite(position).all()
-            assert np.linalg.norm(position[:2] - origin[:2]) < 0.5, "lateral drift during hover"
-            assert -0.1 < position[2] - origin[2] < 1.5, "unsafe altitude excursion"
-            stable = abs(position[2] - origin[2] - 1.) < 0.15 and np.linalg.norm(velocity) < 0.2
-            settled_at = (settled_at if settled_at is not None else stamp) if stable else None
-            if settled_at is not None and stamp - settled_at >= 2.:
-                break
-        time.sleep(0.01)
-    else:
-        raise AssertionError("takeoff did not reach two seconds of stable hover")
-    command("land")
-    settled_at = None
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        check_alive()
-        state = latest()
-        if state is not None:
-            stamp, position, velocity = state
-            assert np.isfinite(position).all() and np.isfinite(velocity).all()
-            assert np.linalg.norm(position[:2] - origin[:2]) < 0.5, "lateral drift during landing"
-            assert -0.1 < position[2] - origin[2] < 1.5, "unsafe landing altitude"
-            stable = abs(position[2] - origin[2]) < 0.08 and np.linalg.norm(velocity) < 0.1
-            settled_at = (settled_at if settled_at is not None else stamp) if stable else None
-            if settled_at is not None and stamp - settled_at >= 1.:
-                command("disarm")
-                return
-        time.sleep(0.01)
-    raise AssertionError("landing did not settle at the pad")

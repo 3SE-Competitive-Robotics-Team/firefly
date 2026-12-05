@@ -1,5 +1,4 @@
 //! Locked snapshots of recording segments in archive order.
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -7,13 +6,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-
-#[derive(Deserialize)]
-struct Manifest {
-    rrd_last: u64,
-    gaps: BTreeMap<String, serde_json::Value>,
-    evicted: BTreeMap<String, serde_json::Value>,
-}
 
 pub struct RecordingFiles {
     paths: Vec<PathBuf>,
@@ -36,23 +28,11 @@ fn read_lock(run: &Path) -> io::Result<File> {
 }
 
 impl RecordingFiles {
-    /// Open a recording file or lock all segments of a managed run for reading.
-    ///
-    /// # Errors
-    /// The run is incomplete, inconsistent, inaccessible, or has no sealed recording.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        Self::read(path, true)
-    }
-
     /// Open the retained, sealed ranges of a possibly incomplete run for inspection.
     ///
     /// # Errors
     /// Returns I/O errors or an invalid archive identity or segment name.
     pub fn retained(path: &Path) -> io::Result<Self> {
-        Self::read(path, false)
-    }
-
-    fn read(path: &Path, complete: bool) -> io::Result<Self> {
         if !path.is_dir() {
             if path.extension().is_some_and(|ext| ext == "partial") {
                 return Err(io::Error::other("recording segment is unfinished"));
@@ -72,39 +52,14 @@ impl RecordingFiles {
             });
         }
         let guard = read_lock(path)?;
-        let writer_lock = path.join(".rrd.lock");
-        let _snapshot = if complete && writer_lock.try_exists()? {
-            let writer = File::open(writer_lock)?;
-            writer
-                .try_lock_shared()
-                .map_err(|e| io::Error::other(format!("recording still active: {e}")))?;
-            Some(writer)
-        } else {
-            None
-        };
-        let manifest: Manifest = serde_json::from_reader(File::open(crate::manifest_path(path))?)?;
-        if complete {
-            if let Some(gap) = manifest.gaps.get("rrd") {
-                let detail = gap["detail"].as_str().unwrap_or("RRD gap recorded");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("run has missing recording evidence: {detail}"),
-                ));
-            }
-            if manifest.evicted.contains_key("rrd") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "run has missing recording evidence: RRD segments evicted",
-                ));
-            }
-        }
+        crate::Manifest::read(path)?;
         let mut segments = BTreeMap::new();
         for entry in fs::read_dir(path.join("rrd"))? {
             let entry = entry?;
             let path = entry.path();
             if path
                 .extension()
-                .is_some_and(|ext| ext == "credit" || (!complete && ext == "partial"))
+                .is_some_and(|ext| ext == "credit" || ext == "partial")
             {
                 continue;
             }
@@ -120,7 +75,7 @@ impl RecordingFiles {
                 return Err(io::Error::other("unfinished or invalid recording segment"));
             }
         }
-        if segments.is_empty() || (complete && segments.keys().copied().ne(1..=manifest.rrd_last)) {
+        if segments.is_empty() {
             return Err(io::Error::other("missing recording segment"));
         }
         Ok(Self {
