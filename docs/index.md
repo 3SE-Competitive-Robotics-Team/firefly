@@ -6,7 +6,7 @@ Firefly 是 RoboMaster 四旋翼自主飞行系统。开发者可以在 MuJoCo �
 
 - [开发指南](development.md)给出构建、部署、仿真和测试命令。
 - [系统架构](architecture.md)用图说明传感器数据如何进入定位、规划和飞控，以及各进程如何执行一次任务。
-- [原生占据地图管理设计](map-management.md)说明比赛场地先验、在线障碍和规划器查询的拟议契约。
+- [原生占据地图管理设计](map-management.md)说明如何配置固定场地、查询在线障碍和规划净距，并列出后续设计目标与验收条件。
 - [硬件规格](hw/spec.md)列出计算板、飞控电调板、相机和供电接口。
 
 ## 运行与测评
@@ -18,7 +18,7 @@ Firefly 是 RoboMaster 四旋翼自主飞行系统。开发者可以在 MuJoCo �
 ## 模块文档
 
 | 主题 | 仓库原文 |
-| --- | --- |
+| -- | -- |
 | 仿真与场地 | [MuJoCo 物理仿真](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/firefly/firefly-sim/README.md)、[CAD 场地资产](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/packages/firefly-cad/README.md)、[quad 交互演示](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/firefly/quad/README.md) |
 | 定位与建图 | [相机模型](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-camera-models/README.md)、[Basalt](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-basalt/README.md)、[OpenGV](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-opengv/README.md)、[RootSLAM 建图](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/crates/firefly-rootslam-mapping/README.md) |
 | 录制 | [Mimir 应用](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/firefly/mimir/README.md) |

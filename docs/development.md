@@ -17,7 +17,7 @@ container system start
 cargo xtask release --target board
 ```
 
-Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给出了镜像、可刷写 HEX 的位置和协议测试入口。[Matrix 固件构建](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/third-party/README.md#编译-matrix-bmi270-固件)
+Matrix BMI270 固件使用单独的 `linux/amd64` 镜像。容器构建说明给出了镜像、可刷写 HEX 的位置和协议测试入口。[Matrix 固件构建](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/third-party/README.md#%E7%BC%96%E8%AF%91-matrix-bmi270-%E5%9B%BA%E4%BB%B6)
 
 ## 运行
 
@@ -39,7 +39,7 @@ SIL 从 `configs/processes-sil.toml` 读取感知进程清单。landing 始终�
 
 ### USB 硬件在环（HIL）
 
-Mac 运行 MuJoCo、render、模拟飞控和 Mimir。Orange Pi 运行任务和在线算法。Mac 与 Orange Pi 之间的 USB 连接传输仿真测量、杆量和遥测。Mac 枚举到 USB 接口后，等待板端第一帧遥测，再开始下发仿真测量。首帧等待上限为 20 秒。[部署分工](architecture.md#部署与验证边界)
+Mac 运行 MuJoCo、render、模拟飞控和 Mimir。Orange Pi 运行任务和在线算法。Mac 与 Orange Pi 之间的 USB 连接传输仿真测量、杆量和遥测。Mac 枚举到 USB 接口后，等待板端第一帧遥测，再开始下发仿真测量。首帧等待上限为 20 秒。[部署分工](architecture.md#%E9%83%A8%E7%BD%B2%E4%B8%8E%E9%AA%8C%E8%AF%81%E8%BE%B9%E7%95%8C)
 
 ```bash
 cargo xtask deploy-hil
@@ -70,7 +70,7 @@ cargo run --release -p landing -- --takeoff-replay logs/algorithm-perf/pad-launc
 看门狗每 5 秒尝试取得 USB 切换锁。锁忙时等下一轮。持锁时按以下规则操作。
 
 | 板端状态 | 看门狗动作 |
-|---|---|
+| -- | -- |
 | HIL 已配置 | 板端持续收到主机数据时，每 500 ms 向 `/run/firefly-hil-heartbeat.sock` 非阻塞发送一个心跳。独立看门狗合并本轮收到的心跳，使用单调时钟计时。进入 HIL、重启看门狗或观察到新心跳后有 60 秒宽限。心跳停滞后结束仿真并恢复实机进程清单和 ADB。 |
 | 本次开机的显式切换中断 | 取得锁后观察 60 秒，仍有未完成标记就执行同一恢复流程。 |
 | 唯一配置仅链接 `ffs.adb`，`ep1` 和 `ep2` 就绪，`UDC` 明确为空，唯一控制器报告 `not attached` 或 `configured` | 将控制器名称写入 `UDC`，回读确认。A733 在解绑后可能保留上次的 `configured` 链路状态。飞行进程和 `adbd` 持续运行。 |
@@ -80,13 +80,13 @@ USB 切换先确认旧服务已停止，再装载完整的仿真 HIL 清单，�
 
 恢复时每次等待 systemctl 客户端最多 20 秒。普通任务的停机保护仍由 daemon 和 systemd 执行。如果无法确认服务已经停止，看门狗报告错误并释放切换锁，等下一轮。成功停止后才恢复清单、重建并绑定 ADB，再启动正常服务。桌面 SIL 的清理期限属于该次启动器创建的本地仿真进程。
 
-SIL 和 HIL 收尾时向标准输出写入运行摘要。`commands_completed` 表示所有任务命令均等到完成回执，`cleanup_errors` 列出收尾错误，`recording` 指向本次运行目录。任务命令和收尾均成功时退出码为 0。[运行归档与回放](mimir.md#录制与读取)
+SIL 和 HIL 收尾时向标准输出写入运行摘要。`commands_completed` 表示所有任务命令均等到完成回执，`cleanup_errors` 列出收尾错误，`recording` 指向本次运行目录。任务命令和收尾均成功时退出码为 0。[运行归档与回放](mimir.md#%E5%BD%95%E5%88%B6%E4%B8%8E%E8%AF%BB%E5%8F%96)
 
 ### 板上任务服务
 
 用 `ffctl mission status` 查看能否提交任务。任务服务需要最新的机体参数、已上锁的飞控和下视图像。下视帧的接收时间距现在须在 150 ms 内，采集时间与飞控时间之差也须在 150 ms 内。相机启动期间，`waiting` 显示 `waiting for fresh down-camera frames`。带航点的任务还需要规划器心跳。
 
-用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json` 和板端双目深度模型 `zipdepth/metric-center-fine4-640x240.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#板端模型)
+用 `adb devices` 核对 Orange Pi 的设备号。在仓库的 `models/` 下备齐精降的 `h-marker.nb`、`viplite.json` 和板端双目深度模型 `zipdepth/metric-center-fine4-640x240.nb`。部署会停止服务，更新 `/opt/firefly` 的程序、配置和模型，再启动服务。[打包文件清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/xtask/src/deploy.rs) · [板端模型准备](#%E6%9D%BF%E7%AB%AF%E6%A8%A1%E5%9E%8B)
 
 先确认机体已上锁，再停止或更新任务服务。Pad 任务仍在空中时，正常停止会等待飞控持续确认上锁。期间可用 `systemctl status firefly-daemon` 查看停机状态。
 
@@ -96,7 +96,7 @@ cargo xtask deploy --device firefly-0001
 adb -s firefly-0001 shell
 ```
 
-在 Orange Pi 上运行 `ffctl process status` 检查 `pilot` 和 `firefly-rootslam`，用 `ffctl mission status` 查询任务服务。HIL 提供任务所需的机体参数和飞控状态反馈。用 `ffctl mission submit inspection-001 configs/mission/square.toml` 提交计划，再用 `ffctl mission status inspection-001` 查询回执。相同 ID 和计划可重试。飞行中用 `ffctl mission return inspection-001` 请求返航，用 `ffctl mission cancel inspection-001` 取消任务并执行 pad 收尾。[任务阶段和回执](architecture.md#系统运行架次和任务)
+在 Orange Pi 上运行 `ffctl process status` 检查 `pilot` 和 `firefly-rootslam`，用 `ffctl mission status` 查询任务服务。HIL 提供任务所需的机体参数和飞控状态反馈。用 `ffctl mission submit inspection-001 configs/mission/square.toml` 提交计划，再用 `ffctl mission status inspection-001` 查询回执。相同 ID 和计划可重试。飞行中用 `ffctl mission return inspection-001` 请求返航，用 `ffctl mission cancel inspection-001` 取消任务并执行 pad 收尾。[任务阶段和回执](architecture.md#%E7%B3%BB%E7%BB%9F%E8%BF%90%E8%A1%8C%E6%9E%B6%E6%AC%A1%E5%92%8C%E4%BB%BB%E5%8A%A1)
 
 进程启用项、命令和 CPU 亲和性以[实机清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes.toml)和 [HIL 清单](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes-hil.toml)为准。装好相机后用 `ffctl process enable camera` 启用。板端需要 RRD 时手动启动 `firefly-mimir.service`，HIL 由 Mac 录制。
 
@@ -109,9 +109,9 @@ adb -s firefly-0001 shell
 1. 运行 `ls -l /dev/serial/by-id/`，将实际设备路径与 `/opt/firefly/configs/pilot.toml` 的 `device` 对照。
 2. 在空闲台架上用 `ffctl process stop pilot` 停止采集。用 `ffctl process restart firefly-rootslam` 开始一轮独立计数，再用 `ffctl process start pilot` 建立会话。
 3. 查看本次开机运行目录的 `text/pilot.*.log` 和 `text/firefly-rootslam.*.log`。等本轮出现 `Matrix USB session ready` 和 `gravity initialized`，让板子静置至少 120 秒。
-4. 停止 pilot，再重启 RootSLAM。查看刚退出实例的 `IMU accepted=` 汇总和 pilot 的 `stick frames sent`。核对整个窗口只有一次会话，按样本数和实际采集时长估算频率。纯接收测试应有 0 帧杆量。用 `ffctl process start pilot` 恢复采集。[运行目录](mimir.md) · [本批次台架实测](hw/spec.md#飞控电调板)
+4. 停止 pilot，再重启 RootSLAM。查看刚退出实例的 `IMU accepted=` 汇总和 pilot 的 `stick frames sent`。核对整个窗口只有一次会话，按样本数和实际采集时长估算频率。纯接收测试应有 0 帧杆量。用 `ffctl process start pilot` 恢复采集。[运行目录](mimir.md) · [本批次台架实测](hw/spec.md#%E9%A3%9E%E6%8E%A7%E7%94%B5%E8%B0%83%E6%9D%BF)
 
-要用 Mac 上的 Betaflight Configurator，先停止 pilot 并等一秒多，再把 Matrix 的 USB 数据线接到 Mac。配置完成后接回 Orange Pi 并启动 pilot。[USB 会话状态图](architecture.md#matrix-usb-会话)
+要用 Mac 上的 Betaflight Configurator，先停止 pilot 并等一秒多，再把 Matrix 的 USB 数据线接到 Mac。配置完成后接回 Orange Pi 并启动 pilot。[USB 会话状态图](architecture.md#matrix-usb-%E4%BC%9A%E8%AF%9D)
 
 ## 板端模型
 
@@ -142,7 +142,7 @@ shasum -a 256 -c docs/zipdepth-models.sha256
 
 将混合精度 A733 模型放入 `models/zipdepth/metric-center-fine4-640x240.nb`。输入 `pair` 是一张 640×240 UINT8 灰度图，每行左目在前。左右目按物理位置命名。正视差 `d = x_left − x_right`，左图每个像素在右图的 `x_left − d` 处匹配。粗匹配和 4×4 图块细化都在左侧边界屏蔽越界候选。输出为左目 320×240 FP32 轴向米制深度。[ZipDepth 源权重](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints)
 
-实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。相机发布经过极线校正的 `Firefly/CameraStereo` 样本。实机 USB 双目发布和深度选帧均以采集时钟零点为起点。每个 30 Hz 窗口发布第一张有效双目图。每个 15 Hz 窗口覆盖两个双目窗口，深度进程选取其中第一张收到的合格帧，将整帧复制到已绑定的 VIPLite 输入缓冲，释放 IPC 样本并刷新缓存后提交推理。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。
+实机、HIL 和桌面 SIL 均运行 `depth`。实机与 HIL 使用 A733 NPU。相机发布经过极线校正的 `Firefly/CameraStereo` 样本。实机 USB 双目发布和深度选帧均以采集时钟零点为起点。每个 30 Hz 窗口发布第一张有效双目图。每个 15 Hz 窗口覆盖两个双目窗口，深度进程选取其中第一张收到的合格帧，将整帧复制到已绑定的 VIPLite 输入缓冲，释放 IPC 样本并刷新缓存后提交推理。主线程在推理期间继续接收通知，合并待处理请求。输出保留采集时间，距离在 (0, 5\] 米的像素写入 `Firefly/Depth`，其余写零。规划器收到发布通知后按深度时间插值位姿并融合，HIL 桥将同一深度图送回 Mimir。
 
 桌面 SIL 使用 `models/zipdepth/metric-center-fine4-640x240.onnx`。ONNX Runtime 接收 `pair` 为 `uint8[1,1,240,640]`，输出 `metres` 为 `float32[1,1,240,320]`。SIL 和板端共用选帧和深度发布逻辑。
 
@@ -188,12 +188,14 @@ uv run --all-packages --extra test pytest tests/system/test_landing_lifecycle.py
 以下 Rust 专项回归从仓库根下的固定位置读取外部数据。准备好对应输入后，用 `cargo test` 选择该用例并传 `-- --ignored`。
 
 | 用例 | 输入及来源 |
-|---|---|
+| -- | -- |
 | `frozen_original_tracks_match_setup_and_optimizer_stages` | `datasets/basalt-reference/mapper/` 内放同一批次的边缘化缓存 `cache/`、Basalt 的 `tumvi_512_config.json` 和 `tumvi_512_ds_calib.json`，以及用这三项输入运行上游 Mapper 对照程序 `--freeze` 得到的 `frozen.json`。 |
 | `fixed_input_patch_intermediates` | `datasets/basalt-reference/optical_flow_patch_trace.json`，由 C++ 光流探针读取 TUM VI room1 双目数据和对应配置生成。Mapper 与光流探针源码见本仓库提交 `7ffdb4d` 的 `crates/firefly-basalt/tests/reference/{mapper,optical_flow_patch_trace}.cpp`。 |
 | `frozen_single_precision_system_meets_unchanged_gradient_criterion` | `datasets/rootslam-reference/linear_system.json`，使用单精度 LSQR 求解失败时由 `linear_system_archive` 导出的原始矩阵和残差。 |
 
 ## 预览和构建文档站
+
+从仓库根目录运行 `prek run markdown-format --all-files`，统一自有 Markdown 的列表、表格、代码块和段落间距。提交钩子会格式化暂存的文档，CI 用同一规则检查全仓。RootSLAM 站点入口只包含引入指令，格式化作用于它引用的 README。第三方原样引入的 `vendor/` 文件沿用上游格式。
 
 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，在干净检出中运行以下命令。uv 会按锁文件安装文档工具，Zensical 会在终端打印本地预览地址。修改 `docs/` 下的 Markdown 即可查看更新。
 

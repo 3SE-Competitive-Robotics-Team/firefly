@@ -12,15 +12,15 @@ streams transform them, terminal calls execute. This skill is the generic
 mechanics only. Decide the data model first (`rerun-data-model`), then pick the
 importer skill for each source:
 
-| Source                                    | Reader                                  | Skill           |
-| ----------------------------------------- | --------------------------------------- | --------------- |
-| MCAP file (ROS2, protobuf, Foxglove)      | `McapReader(path).stream()`             | `rerun-mcap`    |
-| URDF robot model (+ joint states → FK)    | `UrdfTree.from_file_path(...).stream()` | `rerun-urdf`    |
-| Parquet table (trajectories, sensor logs) | `ParquetReader(path).stream()`          | `rerun-parquet` |
-| mp4 camera video                          | `Mp4Reader(path).stream()`              | `rerun-mp4`     |
-| LeRobot dataset directory                 | built-in importer, then `RrdReader`     | `rerun-lerobot` |
-| Existing RRD                              | `RrdReader(path)`                       | here, below     |
-| Sidecar files (JSON calib, metadata)      | `Chunk.from_columns` + `from_iter`      | here, below     |
+| Source | Reader | Skill |
+| -- | -- | -- |
+| MCAP file (ROS2, protobuf, Foxglove) | `McapReader(path).stream()` | `rerun-mcap` |
+| URDF robot model (+ joint states → FK) | `UrdfTree.from_file_path(...).stream()` | `rerun-urdf` |
+| Parquet table (trajectories, sensor logs) | `ParquetReader(path).stream()` | `rerun-parquet` |
+| mp4 camera video | `Mp4Reader(path).stream()` | `rerun-mp4` |
+| LeRobot dataset directory | built-in importer, then `RrdReader` | `rerun-lerobot` |
+| Existing RRD | `RrdReader(path)` | here, below |
+| Sidecar files (JSON calib, metadata) | `Chunk.from_columns` + `from_iter` | here, below |
 
 The chunk API is `rerun.chunk`; when
 behavior matters, check the installed surface:
@@ -168,9 +168,7 @@ Lenses reshape, fix, or derive components without iterating rows. Apply with
 - `MutateLens(component, selector, keep_row_ids=False)` modifies an existing
   component in place.
 - `DeriveLens(component, output_entity=None, scatter=False)` creates new
-  columns, optionally at another entity. Chain `.to_component(descriptor,
-selector)` per output; `.to_timeline(name, "sequence" | "duration_ns" |
-"timestamp_ns", selector)` extracts a time column from the data itself.
+  columns, optionally at another entity. Chain `.to_component(descriptor, selector)` per output; `.to_timeline(name, "sequence" | "duration_ns" | "timestamp_ns", selector)` extracts a time column from the data itself.
   `scatter=True` explodes one input row into N output rows (one per list
   element).
 - Scope with `content=` whenever the same component name exists under multiple

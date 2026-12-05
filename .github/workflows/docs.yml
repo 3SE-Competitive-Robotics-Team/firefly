@@ -4,7 +4,8 @@ on:
   pull_request:
     paths:
       - 'docs/**'
-      - 'apps/firefly/rootslam/README.md'
+      - '**/*.md'
+      - 'prek.toml'
       - 'zensical.toml'
       - 'pyproject.toml'
       - 'uv.lock'
@@ -13,7 +14,8 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
-      - 'apps/firefly/rootslam/README.md'
+      - '**/*.md'
+      - 'prek.toml'
       - 'zensical.toml'
       - 'pyproject.toml'
       - 'uv.lock'
@@ -29,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.4.0
+      - name: Check Markdown formatting
+        run: uvx prek==0.6.0 run markdown-format --all-files --show-diff-on-failure
       - run: uv run --locked --only-group docs zensical build --clean --strict
       - uses: actions/upload-pages-artifact@v5.0.0
         if: github.ref == 'refs/heads/main'

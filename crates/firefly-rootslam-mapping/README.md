@@ -11,7 +11,7 @@ results are in the [RootSLAM guide](../../apps/firefly/rootslam/README.md).
 The map stores four edge kinds with separate optimization and retrieval roles:
 
 | Kind | Stored relative pose | Current role |
-|---|---|---|
+| -- | -- | -- |
 | `Temporal` | Odometry measurement at insertion | PGO and global BA |
 | `Loop` | Geometrically verified gP3P measurement | PGO and global BA |
 | `Covisibility` | Current map estimate | Retrieval islands and connectivity |

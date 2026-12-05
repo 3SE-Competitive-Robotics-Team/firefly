@@ -6,7 +6,7 @@ applicable declarations; package SPDX expressions remain in their Cargo manifest
 Source distributions include this directory and the repository README.
 
 | Package or component | License metadata | License text |
-|---|---|---|
+| -- | -- | -- |
 | `apps/firefly/rootslam` | BSD-3-Clause | [RootSLAM](apps/rootslam/LICENSE) |
 | ZipDepth ONNX and A733 models | MIT | [license](apps/zipdepth/LICENSE), [upstream checkpoint](https://github.com/fabiotosi92/ZipDepth/tree/91f3fd21e131641f51e8d35736d1958350180e3a/checkpoints) |
 | `firefly-basalt` | BSD-3-Clause, MPL-2.0, MIT | [summary](crates/firefly-basalt/LICENSE), [BSD-3-Clause](crates/firefly-basalt/LICENSE-BSD-3-Clause), [MPL-2.0](crates/firefly-basalt/LICENSE-MPL-2.0), [MIT](crates/firefly-basalt/LICENSE-MIT) |

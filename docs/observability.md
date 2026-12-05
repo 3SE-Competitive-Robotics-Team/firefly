@@ -31,7 +31,7 @@ Every observation change must include these steps in the same review:
 ## Data contract
 
 | Data | RRD representation | Time and integrity |
-|---|---|---|
+| -- | -- | -- |
 | Numeric diagnostics, enums and bit masks | Scalars plus named SeriesLines | Original measurement `sim_time`; preserve every row, including duplicate timestamps |
 | Poses, keypoints and maps | Transform3D, Points2D, VoxelGridMap | Explicit source coordinates; conversions belong to the display layer |
 | Process events | `logs/<app>` TextLog | `sim_time` if available, otherwise `wall_time` |
@@ -63,7 +63,7 @@ Python wire mirrors live in [firefly-ipc/messages.py](https://github.com/3SE-Com
 This catalog covers all production topic constants; test topics use isolated names.
 
 | Topic | Producers → consumers; purpose | Recording policy |
-|---|---|---|
+| -- | -- | -- |
 | `Firefly/VizScalars` | FC, VIO, render, depth, localization, planner, traj and HIL → mimir | Ten publisher slots, including the simulated FC and pilot. Every registered numeric row; publisher sequence checked |
 | `Firefly/Viz` | VIO, render, planner, localization → mimir | Registered spatial observations; sequence checked |
 | `Firefly/VizVoxels` | planner → mimir | Complete ordered map updates; missing chunks fail |
@@ -81,7 +81,7 @@ This catalog covers all production topic constants; test topics use isolated nam
 | `Firefly/LandingStatus` | landing → daemon | Latest report at up to 20 Hz. The message includes the observed and locked FC yaw, the applied command timestamp, phase, measured height, lateral residual, H visibility and touchdown. No recorder subscription. |
 | `Firefly/PadOdometry` | landing → pilot and daemon | Latest measured Pad position, velocity and paired heading on the down-camera clock. Landing publishes it for valid H measurements while a Pad command is active. One receive slot per consumer. |
 | `Firefly/PadReference` | landing → pilot and daemon | Latest Pad position, velocity and heading target on the FC clock. `goal_timestamp` identifies the landing command. Landing publishes preview and active references. The LANDING lease and a fresh pair qualify the Pilot's selection. One receive slot per consumer. |
-| `Firefly/Depth` | depth → planner-owned EGO mapper and Mimir | Latest 320×240 float32 axial metres in the left camera frame, with its capture timestamp. The inference process publishes measurements in (0, 5] m and writes zero for all other pixels. Publication signals the mapper. HIL forwards the board's center-weighted, 4×4-refined metric NPU output to the host recorder. Offline dataset labels use a separate namespace. |
+| `Firefly/Depth` | depth → planner-owned EGO mapper and Mimir | Latest 320×240 float32 axial metres in the left camera frame, with its capture timestamp. The inference process publishes measurements in (0, 5\] m and writes zero for all other pixels. Publication signals the mapper. HIL forwards the board's center-weighted, 4×4-refined metric NPU output to the host recorder. Offline dataset labels use a separate namespace. |
 | `Firefly/Imu` | Matrix pilot or sim → RootSLAM, simulation controllers | Optional replay observations use the registered `vio/input/*` diagnostic gate |
 | `Firefly/FcAttitude` | Matrix pilot → pilot control on hardware. Simulated `fc` → local pilot in SIL. Mac `fc` → USB HIL priority downlink → Orange Pi `camera --hil` → board pilot. | 64 bytes, one publisher per IPC service, 16 receive slots per subscriber, nominal 100 Hz. Hamilton xyzw rotates the FLU body into the FC local-level frame. Both timestamps carry the capture time on the IMU timeline. Matrix projects FA capture time through its IMU clock anchor. The simulated FC reports on the simulation clock while its estimator tracks. Sequences count publications within the Matrix USB or simulated estimator session. The board relay preserves the source session, sequence and timestamps. Mimir records pilot diagnostics. |
 | `Firefly/Odometry` | VIO → control, planning, flight scripts and Mimir | Mimir samples initialized local odometry at up to 10 Hz on the measurement clock for `vio/odom` and its display trail |
@@ -116,7 +116,7 @@ of subsequent business events. Known loss makes the recording fail.
 ## Observation groups
 
 | Group | Owner, purpose and enabling condition |
-|---|---|
+| -- | -- |
 | `fc/debug/*`, `fc/imu/*`, `fc/arming/*`, `fc/failsafe/*` | FC position, attitude, control, freshness and safety summaries; producer-defined cadence |
 | `fc/imu/source` | Always on at up to 10 Hz on the pilot measurement timeline. One scalar, `0` unavailable or `1` FC report. Pilot transition and status logs use the same source. |
 | `fc/imu/health` | Always on at 1 Hz. Three scalars for control attitude availability, FC sequence and session continuity, and FC capture age in seconds (`-1` until a sample arrives). |
@@ -164,6 +164,8 @@ of subsequent business events. Known loss makes the recording fail.
 | `mimir/status/{fc/tick_rate,vio/processing,vio/posterior_age,vio/landmarks,camera/publish_rate,camera/publish_latency}` | Six independent recorder-derived numeric documents from existing scalar observations; at most 2 Hz per entity in measurement time, six cached values and one constant-space publication counter on existing observations |
 | `frames/{map,odom,world}` | Recorder-owned display transforms: root←map identity, temporal map←odom from Navigation, and optional constant map←world startup alignment; display-layer data |
 
+### Mission events and Pad handovers
+
 Every native mission event contains the OS boot ID (`run`), caller's `mission_id` and nullable `flight_id`. Before measured liftoff, the flight ID is null. An `airborne` event binds the mission to a positive sortie number for that run. A cancelled ground attempt retains a null flight ID. Settings declare only the accepted plan. The home anchor records the VIO session. Acceptance, airborne assignment and phase changes are recorded after the corresponding receipt commits, using the timestamp captured at the transition. Phase names use the same serialized Rust enum as the durable receipt and CLI.
 
 Waypoint Pad missions add up to four `handover` events to the existing `flight` log. `requested` records paired timestamps at the lease decision. The outbound event includes the fixed Pad alignment and checked odom goal generation. `confirmed` uses the Pilot's FC status timestamp and includes the generation actually used. The `return` phase carries the planned odom goal, and `pad_approach` marks the following approach.
@@ -171,6 +173,8 @@ Waypoint Pad missions add up to four `handover` events to the existing `flight` 
 The daemon announces the boot ID on the first fresh FC status after startup. The record uses the FC measurement clock, including a cold start with VIO stopped. Announcements from restarts of the same daemon carry the same boot ID. A recording can start after the announcement because each mission event carries the identity. An accepted 16-point plan emits 19 records at submission (settings, waypoints, home, arm). The existing Log buffer holds 256 records. USB HIL carries correlated JSON mission requests and replies, with one active host request and an 8192-byte payload limit. The board daemon executes the request through the same local socket as ffctl.
 
 FC attitude-source and health rows report FC attitude availability and continuity.
+
+### Planner and trajectory timing
 
 The planner/traj performance consumers are the default Viewer Planner and Traj tabs and offline RRD checks.
 These bounded observations are always produced and are independent of log severity filters.
@@ -204,6 +208,8 @@ publisher/queue limits and complete-retention checks apply. Normal one-Hz replan
 before HIL framing; the nominal 100-Hz completion bound gives 39.2 kB/s, with a maximum nine-row burst.
 The existing HIL scalar path forwards these observations without additional topics or queue budgets.
 
+### Map updates and resource usage
+
 The **Map** tab in the lower panel reads these four numeric entities on the depth measurement
 `sim_time`. The mapping worker publishes them directly on `Firefly/VizScalars` with standard logging
 settings. The voxel display worker opens only the voxel port. Depth publication wakes the mapper.
@@ -219,7 +225,7 @@ Validation checks production with log output disabled, field order/units, clock 
 counts, observed queue high-water, source continuity and RRD shutdown integrity. Performance run environment
 and resource snapshots use bounded `logs/performance` events on the existing Log channel (512-byte limit).
 
-### Spatial frames
+### USB HIL forwarding and queues
 
 HIL forwards Navigation, spatial/voxel diagnostics, numeric diagnostics and process logs to the
 host recorder. Navigation retains its atomic odometry, alignment, revision and external-map fields,
@@ -236,11 +242,26 @@ reads the bulk pipe synchronously and hands decoded frames to the IPC thread. Se
 each source publisher. The board retires disconnected publisher IDs after draining their
 queued samples. The host checks every USB message sequence after the first frame and ends the
 session on a gap or board writer restart. It assigns one continuous sequence per forwarded topic.
+
+### Estimator loss and mission timeouts
+
 Pilot records IMU time, FC capture age and wall time since reception on attitude availability transitions. Once per sensing initialization timeout, the daemon records the latest stereo landmark
 count, posterior age, depth readiness, Pad measurement age and alignment status in `logs/flight`. The same event includes the longest continuous VIO hold, the number of ticks with stale posteriors or insufficient stereo support and the number of drift-window resets.
 Sensing and Pad approach timeouts record goal, lease and pose-pair checks and aligned reference differences in time, position, velocity and yaw. Sensing timeouts include the last fully healthy outbound check when available. Approach timeouts include the observed Pad height and the vertical translation used for the approach goal. Pilot reports attitude readiness, session validity, odometry and IMU freshness when estimator loss triggers a failsafe. Log trace IDs and producer loss counts survive transport. A source gap or known producer loss
-fails the run. HIL traffic summaries
-use simulation timestamps; heartbeat deadlines use local monotonic wall time. For a stall of at least 20 ms, the receiving camera and sending host each log a peak frame's session, sequence, capture time and local stage durations in microseconds, at most once per second per side. Host timings cover idle time before the write, time buffering bytes (including backpressure and full-buffer submission), and the final submission call. Host warnings include time since the measured frame was submitted. IPC-loop warnings give idle, uplink dispatch, sensor forwarding, and image/housekeeping times for a slow iteration, at most once per second. On macOS the bridge requests the same 1 ms scheduling period as the simulated FC for the IPC, USB OUT and USB IN threads and reports scheduling failures. The host submits each frame immediately and allows up to 256 outstanding USB transfers (4 MiB at the default transfer size). The writer checks completions when it reuses slots, after 100 ms idle and at session shutdown. The board reports read, time outside read and dispatch on the chosen frame. The IMU gap spans all intervening frames. Correlate by wire session and sequence. Both warning streams use the standard log filter.
+fails the run.
+
+### USB stall diagnostics
+
+HIL traffic summaries use simulation timestamps; heartbeat deadlines use local monotonic wall time.
+
+For a stall of at least 20 ms, the receiving camera and sending host each log a peak frame's session, sequence, capture time and local stage durations in microseconds, at most once per second per side. Host timings cover idle time before the write, time buffering bytes (including backpressure and full-buffer submission), and the final submission call. Host warnings include time since the measured frame was submitted. IPC-loop warnings give idle, uplink dispatch, sensor forwarding, and image/housekeeping times for a slow iteration, at most once per second.
+
+On macOS the bridge requests the same 1 ms scheduling period as the simulated FC for the IPC, USB OUT and USB IN threads and reports scheduling failures. The host submits each frame immediately and allows up to 256 outstanding USB transfers (4 MiB at the default transfer size). The writer checks completions when it reuses slots, after 100 ms idle and at session shutdown.
+
+The board reports read, time outside read and dispatch on the chosen frame. The IMU gap spans all intervening frames. Correlate by wire session and sequence. Both warning streams use the standard log filter.
+
+### USB image and telemetry bandwidth
+
 The host selects stereo and down frames at their capture timestamps and forwards each selected frame immediately. HIL carries each stereo pair as one 153,600-byte image split into ten image chunks.
 The chunks add 570 bytes per pair, for 4.6251 MB/s at 30 Hz. The default four-slot image
 queue holds up to 614,400 pixel bytes across stereo pairs and down-camera images.
@@ -257,12 +278,14 @@ The forwarded payloads retain measurement and goal timestamps, alignment fields 
 values. Command events use `logs/flight`,
 with at most one 512-byte message per command or transition on the existing Log queue budget.
 
+### Spatial frames
+
 All registered 3D payloads declare their source frame in `mimir/schema.rs`; adding a spatial entity
 requires registering both its payload kind and its frame. `Transform3D.parent_frame` labels raw poses;
 `CoordinateFrame` labels lines, arrows and voxels in the same row, preserving their association across recursive clears. Raw positions, orientations, timestamps remain unchanged.
 
 | Entities | Frame |
-|---|---|
+| -- | -- |
 | `gt/{pose,traj}` | Simulator `world` |
 | `vio/{odom,traj}`, `vio/posterior/pose_imu_world`, `vio/prediction/pose_body_odom` | Local estimator `odom`; posterior “world” means the estimator's local world |
 | `vio/map/*`, `corr/*` | Navigation `map` |
@@ -286,6 +309,8 @@ external-map sessions leave `world` disconnected, with a warning in `logs/mimir`
 separate world-frame 3D view. This startup heuristic identifies a session from pose and motion:
 starting the recorder after a return to the estimated origin can still qualify for alignment.
 Start recording before producers. Score absolute drift from the original trajectories and evaluation alignment.
+
+### VIO tracking and estimator diagnostics
 
 Hover evidence includes truth, posterior, prediction, targets/errors, velocity, bias, posterior age,
 attitude source, safety state, per-frame residuals and optimization corrections.
@@ -319,6 +344,8 @@ evaluations; each optimized image emits three four-scalar rows at its `sim_time`
 camera rate, through the existing topic and queue budget. Production is off by default; retain every
 enabled row through shutdown. Costs are dimensionless and the step mixes the solver's state units.
 
+### IMU inputs for replay
+
 `RUST_LOG=info,vio-input=debug` records every IMU measurement admitted by the VIO runtime as
 `vio/input/gyro_rad_s` and `vio/input/accel_m_s2`, in IMU axes at the original measurement
 `sim_time`. Together with the complete timestamped left/right keypoint IDs and positions, these
@@ -328,6 +355,8 @@ is off by default. The simulated 1 kHz IMU adds two three-scalar rows per sample
 the existing subscriber, queue and retention policies apply. A diagnostic run must verify matching
 gyro/accel timestamps, the expected IMU sampling intervals, coverage of every processed image,
 publisher continuity, and recording completion before treating its inputs as replayable.
+
+### Offline RootSLAM comparisons
 
 Offline backend comparisons retain derived states in a separate RRD at the source image
 `sim_time`: `{rust,upstream}/pose` is the IMU pose in odom, `p` and `q` preserve its
@@ -363,6 +392,8 @@ selected frame: landmark ID, host timestamp, inverse distance, and each retained
 timestamp, camera, residual and Huber weight. The offline probe records explicitly selected time windows;
 production uses the bounded summary observations.
 
+### RootSLAM processing times
+
 `rootslam/frame_processing_ms` starts at stereo enqueue and ends at posterior consumption in the IMU
 thread, including queue time.
 `RUST_LOG=info,basalt-profile=debug` records stage events in `logs/firefly-rootslam`.
@@ -378,6 +409,9 @@ configuration and result; verify complete stage events and clean RRD shutdown af
 Global BA reports optimized and deferred landmark counts once at INFO level (below
 512 bytes). Deferred landmarks lack two distinct camera views; they remain in the map.
 Use these counts to distinguish the map size from the actual optimization problem.
+
+### Planner callback timing
+
 `RUST_LOG=info,planner-profile=debug` records planner callbacks taking at least 10 ms in
 `logs/planner`, including sensor polling, map synchronization, execution, safety, display handoff
 (`display-submit`) and the independent display worker (`display`).
@@ -385,6 +419,9 @@ Each event contains the stage and elapsed wall time; aggregation accounts for ne
 Production is off by default, bounded by the existing 100/20/10 Hz callback rates and 512-byte log limit.
 Depth-input expiry/termination logs one warning when planner enters the latched emergency state,
 including odometry measurement time, in the existing `logs/planner` stream (512-byte limit).
+
+### Loop detection and render timings
+
 `rootslam-loop=debug` adds one retrieval summary per keyframe and one rejection/acceptance event
 per tested loop candidate to `logs/firefly-rootslam`. Fields are frame IDs, descriptor/match/inlier
 counts and rejection stage in a bounded summary. At most `1 + max_candidates` events
@@ -402,7 +439,7 @@ Before the first IMU anchor, pilot uses USB arrival time. Start the onboard reco
 before the flight with `systemctl start firefly-mimir.service`.
 
 | Entity under `matrix/` | Recorded fields |
-|---|---|
+| -- | -- |
 | `link` | Slot since handshake and raw 32-bit FC capture time in µs. A skipped slot identifies missing coverage. |
 | `attitude` | Betaflight roll, pitch and yaw in degrees. |
 | `control/state`, `control/sticks`, `control/motors` | Armed, RX signal, companion applied, mode mask. Effective primary channels in µs and four MSP motor commands. |

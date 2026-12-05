@@ -3,12 +3,12 @@
 ## 部署与验证边界
 
 | 环境 | IMU 和相机从哪里来 | 谁产生杆量，谁驱动电机 |
-|---|---|---|
+| -- | -- | -- |
 | 实机 | Orange Pi 的 `pilot` 从 Matrix USB 接收 BMI270 样本并发布 `Firefly/Imu`。Linux `camera` 按装配启用。 | 板上发布者向 `Firefly/Sticks` 写四通道杆量。`pilot` 下发给 Matrix，由 Betaflight 自稳、混控并输出 DShot。 |
 | Mac 软件在环（SIL） | MuJoCo 生成 IMU 和机体状态，`render` 生成双目和下视图像。Mac `fc` 用仿真 IMU 估计姿态，以 100 Hz 发布 `Firefly/FcAttitude`。 | `pilot --simulation` 将任务参考转换成杆量。Mac `fc` 用杆量和仿真 IMU 计算四电机推力，MuJoCo 推进动力学。 |
 | USB 硬件在环（HIL） | Mac 通过 USB 桥把 IMU、图像和 `Firefly/FcAttitude` 发给 Orange Pi 的 `camera --hil`，由它发布到板端 IPC。 | 任务、感知、规划和仿真 pilot 在 Orange Pi 运行。`motor --hil` 回传杆量，Mac `fc` 解算推力。宿主机 Mimir 同时录制板端遥测与仿真真值。 |
 
-实机已在台架上验证 Matrix → pilot → RootSLAM 的 IMU 链路。固件还以 5 Hz 回传飞控诊断快照，pilot 通过 `Firefly/VizScalars` 发布给 Mimir。daemon 受理实机任务所需的机体参数与任务状态反馈仍待接入。SIL 和 HIL 提供这两项反馈。[台架结果](hw/spec.md#飞控电调板) · [板端进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes.toml) · [HIL 进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes-hil.toml)
+实机已在台架上验证 Matrix → pilot → RootSLAM 的 IMU 链路。固件还以 5 Hz 回传飞控诊断快照，pilot 通过 `Firefly/VizScalars` 发布给 Mimir。daemon 受理实机任务所需的机体参数与任务状态反馈仍待接入。SIL 和 HIL 提供这两项反馈。[台架结果](hw/spec.md#%E9%A3%9E%E6%8E%A7%E7%94%B5%E8%B0%83%E6%9D%BF) · [板端进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes.toml) · [HIL 进程](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/processes-hil.toml)
 
 ## Matrix USB 会话
 
@@ -78,7 +78,7 @@ flowchart LR
 ### 坐标、时间与地图所有权
 
 | 数据 | 使用约定 |
-|---|---|
+| -- | -- |
 | `odom` | 本次 VIO 初始化建立的连续局部坐标。每一架次重新记录起飞点，任务偏移沿同一组轴相加。规划器、精降和 FC 使用局部反馈。 |
 | pilot 控制姿态 | `Firefly/FcAttitude` 给出机体到飞控本地水平系的旋转。建立位置反馈时，pilot 用近同时的里程计和飞控航向锁存水平换基；控制姿态继续按飞控样本更新。VIO 后验时效和会话用于检查位置反馈，角速率取最新的 `Firefly/Imu`。 |
 | 相机与机体 | 相机 ID 统一使用光学轴（右、下、前），机体轴为前、左、上。默认外参由 `firefly_base::rig::body_from_optical` 提供，Bevy 在相机挂载处转换渲染轴。在线深度沿左目光轴计米，离线渲染深度以独立深度机位为原点。建图和精降按采集时间配对机体位姿，再应用各自的相机外参。 |
@@ -98,7 +98,7 @@ RootSLAM 在静止窗口中估计重力方向，首帧航向确定 `odom` 的水
 任务调度由 daemon 单独持有。RootSLAM 提供初始爬升的位置反馈。landing 在低位接管后提供 Pad 参考。悬停点到位后，daemon 启动 depth。下表是 H 模式的接入契约。
 
 | 触发场景 | 任务侧需求 | 定位侧动作 |
-|---|---|---|
+| -- | -- | -- |
 | 从 H 坪提交悬停或巡航 | 受理要求机体参数和新鲜的 FC 上锁回报 | 下视持续出帧、RootSLAM 就绪且 FC 允许解锁后，daemon 发送 ARM。landing 在低位悬停稳定后接管并锁存飞控航向。 |
 | 客户端超时、重发相同 ID 和计划 | 返回原回执，包含当前进度；同 ID 改计划报冲突 | 沿用已记录的开始时间、已确认观测和中止结果。 |
 | A 活动时提交 B，或 B 尝试取消 A 以外的 ID | 拒绝竞争提交，取消按 ID 定位。需要排队的客户端等 A 终态后再提交 B | A 保持控制权；迟到的 A 事件只属于 A。 |
@@ -120,12 +120,12 @@ H 的观测契约为 `T_body_H`。平移单位为米，机体系为 FLU，四元
 
 正常停止 Pad 任务服务时，daemon 发送 Abort，持续续租，等连续 0.75 s 的 DISARMED 回报后释放 Pad 控制权并退出。Abort 回报确认 landing 已暂停动作。Pad 停机等待期间，daemon 向 systemd 报告状态并定期发送 `EXTEND_TIMEOUT_USEC`。停止父服务时，systemd 先等待 daemon 退出，再停止提供反馈的 `firefly.service`。进程故障仍受 watchdog、管理器超时和租约到期约束。[服务停止时限](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) · [服务停止顺序](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Before=)
 
-USB HIL 的 IMU 和 FC 状态来自 Mac。切换到完整仿真清单之前，旧服务须已停止。切换程序在本次开机的 `/run` 登记 HIL 会话，daemon 在启动时读取身份。USB 看门狗判定主机失联后，只对该会话发出停止请求。daemon 验证启动身份和当前仿真清单，将未结束的仿真任务记为中断，然后退出。看门狗在服务停止后恢复实机清单和 ADB。[USB 看门狗](development.md#usb-看门狗)
+USB HIL 的 IMU 和 FC 状态来自 Mac。切换到完整仿真清单之前，旧服务须已停止。切换程序在本次开机的 `/run` 登记 HIL 会话，daemon 在启动时读取身份。USB 看门狗判定主机失联后，只对该会话发出停止请求。daemon 验证启动身份和当前仿真清单，将未结束的仿真任务记为中断，然后退出。看门狗在服务停止后恢复实机清单和 ADB。[USB 看门狗](development.md#usb-%E7%9C%8B%E9%97%A8%E7%8B%97)
 
 回执保存在 `state/missions/<boot-id>/<mission-id>.json`。同一开机内重试相同 ID 和计划会得到已有回执。首次受理落盘后才发送 ARM，架次号落盘后才发布离地事件。daemon 重启时从持久回执恢复，未完成任务进入收尾。桌面 SIL 用独立安装目录区分同一次 Mac 开机内的不同场景。[任务实现](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/apps/firefly/firefly-daemon/src/flight.rs)
 
 | 对外阶段 | daemon 推进条件 |
-|---|---|
+| -- | -- |
 | `arm` | 启动 RootSLAM，发 Hold 指令预热下视测量。下视帧持续更新、起飞里程计有效且 FC 报告 `can_arm` 后请求解锁。 |
 | `takeoff` | FC 按相对解锁点 40 cm 的目标爬升并进入 HOLD。高度误差小于 5 cm、两路估计速度都低于 0.15 m/s，且连续 350 ms 收到可见 H 和配对反馈后，daemon 允许 landing 接管。 |
 | `pad_takeoff` | FC 从低位 HOLD 进入 TRACK。landing 引导爬升到 `pad_hold`。到位要求水平与垂直残差至多 5 cm，航向偏差至多 3°。起飞超时 8 秒、航向偏差超过 10° 持续 1 秒或 H 连续 1 秒不可见时转着陆。 |
@@ -167,4 +167,4 @@ RootSLAM 随姿态预测发送本次后验中左右相机共同看到的既有�
 ### 任务回执与运行归档
 
 1. daemon 将请求和阶段写入任务回执，Mimir 把任务事件、机载状态和配置写入本次运行目录的 `rrd/` 分段。前者供服务恢复，后者供回放。板端按开机身份归档，同一次桌面命令的子进程共享运行目录。
-2. xtask 等待各任务的完成回执，收尾后输出命令完成状态、收尾错误和运行目录。Rerun 可沿同一测量时间查看图像、估计、轨迹与真值，定位哪一步产生了偏差。[录制契约](mimir.md) · [运行入口](development.md#运行)
+2. xtask 等待各任务的完成回执，收尾后输出命令完成状态、收尾错误和运行目录。Rerun 可沿同一测量时间查看图像、估计、轨迹与真值，定位哪一步产生了偏差。[录制契约](mimir.md) · [运行入口](development.md#%E8%BF%90%E8%A1%8C)

@@ -28,16 +28,16 @@ the archetype off each chunk (see `rerun-chunk-processing`).
 
 ## 2. Map archetype to view
 
-| Archetype family                                                                      | View                                                |
-| ------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `Points2D`, `Image`, `EncodedImage`, `Boxes2D`, `LineStrips2D`, `Pinhole` projections | `Spatial2DView`                                     |
-| `Points3D`, `Mesh3D`, `Boxes3D`, `LineStrips3D`, `Transform3D`, `Asset3D`             | `Spatial3DView`                                     |
-| `Scalars`, `SeriesLines`, `SeriesPoints`                                              | `TimeSeriesView`                                    |
-| `TextLog` / `TextDocument` / `BarChart`                                               | `TextLogView` / `TextDocumentView` / `BarChartView` |
-| `Tensor`, `DepthImage` (heatmap)                                                      | `TensorView`                                        |
-| `GeoPoints`, `GeoLineStrings`                                                         | `MapView`                                           |
-| `GraphNodes`, `GraphEdges`                                                            | `GraphView`                                         |
-| tabular / catalog data                                                                | `DataframeView`                                     |
+| Archetype family | View |
+| -- | -- |
+| `Points2D`, `Image`, `EncodedImage`, `Boxes2D`, `LineStrips2D`, `Pinhole` projections | `Spatial2DView` |
+| `Points3D`, `Mesh3D`, `Boxes3D`, `LineStrips3D`, `Transform3D`, `Asset3D` | `Spatial3DView` |
+| `Scalars`, `SeriesLines`, `SeriesPoints` | `TimeSeriesView` |
+| `TextLog` / `TextDocument` / `BarChart` | `TextLogView` / `TextDocumentView` / `BarChartView` |
+| `Tensor`, `DepthImage` (heatmap) | `TensorView` |
+| `GeoPoints`, `GeoLineStrings` | `MapView` |
+| `GraphNodes`, `GraphEdges` | `GraphView` |
+| tabular / catalog data | `DataframeView` |
 
 ## 3. Group entities into views
 

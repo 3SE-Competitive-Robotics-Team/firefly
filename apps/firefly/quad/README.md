@@ -13,7 +13,7 @@ cargo run --release -p quad
 ## 操作
 
 | 键 | 作用 |
-|---|---|
+| -- | -- |
 | `W` / `S` | 前倾 / 后倾（松手自动回正） |
 | `A` / `D` | 左倾 / 右倾 |
 | `Space` / `Shift` | 上升 / 下降（速度控制，松手定高） |
@@ -26,4 +26,4 @@ cargo run --release -p quad
 
 `configs/quad.toml` 当前覆盖了姿态和角速度控制增益。`[manual]` 可调整按键映射参数，`[drone]` 和 `[airframe]` 可调整质量、惯量和旋翼。`field` 选择 `models/` 内的场地，`start` 设定起点。[安装配置](../../../configs/quad.toml) · [可选字段与默认值](src/config.rs)
 
-动力学以 240 Hz 积分，机体系为 +X 向前、+Y 向左、+Z 向上。模型挂载时从 glTF 的 Y-up 坐标转换到世界 Z-up。要运行带传感器、定位和任务服务的场景，使用[完整 SIL](../../../docs/development.md#运行)。
+动力学以 240 Hz 积分，机体系为 +X 向前、+Y 向左、+Z 向上。模型挂载时从 glTF 的 Y-up 坐标转换到世界 Z-up。要运行带传感器、定位和任务服务的场景，使用[完整 SIL](../../../docs/development.md#%E8%BF%90%E8%A1%8C)。

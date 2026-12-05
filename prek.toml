@@ -14,6 +14,15 @@ hooks = [
 repo = "local"
 hooks = [
   {
+    id = "markdown-format",
+    name = "Format Markdown",
+    language = "system",
+    entry = "uvx --from mdformat==1.0.0 --with mdformat-gfm==1.0.0 --with mdformat-frontmatter==2.2.0 mdformat --number --compact-tables",
+    files = '\.md$',
+    # The RootSLAM page is a Zensical include; its Markdown source is formatted.
+    exclude = '^(vendor/|docs/rootslam\.md$)',
+  },
+  {
     id = "cargo-fmt",
     name = "cargo fmt (CI: cargo fmt --all --check)",
     language = "system",

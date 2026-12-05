@@ -26,7 +26,7 @@ make -C apps/third-party/betaflight/src/test -f ../../../betaflight-build/tests.
     CC=/usr/bin/clang CXX=/usr/bin/clang++ test
 ```
 
-日常检查可直接看 [pilot 和 RootSLAM 的台架日志](../../docs/development.md#验证-matrix-imu)。要单独检查固件，在 Orange Pi 上停止 pilot，将已上锁的 Matrix 接到 USB Host。从板上的源码目录运行以下脚本，或将脚本复制到板上并使用对应路径。设备名以实际枚举结果为准。
+日常检查可直接看 [pilot 和 RootSLAM 的台架日志](../../docs/development.md#%E9%AA%8C%E8%AF%81-matrix-imu)。要单独检查固件，在 Orange Pi 上停止 pilot，将已上锁的 Matrix 接到 USB Host。从板上的源码目录运行以下脚本，或将脚本复制到板上并使用对应路径。设备名以实际枚举结果为准。
 
 ```sh
 ffctl process stop pilot

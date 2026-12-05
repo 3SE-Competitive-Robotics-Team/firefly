@@ -14,7 +14,7 @@ logs/runs/log_0001/
 ```
 
 | 日志 | 用途与写入方 |
-|---|---|
+| -- | -- |
 | `text/` | 受管子进程的 stdout、stderr。启动器分流、标记来源并在后台写入。 |
 | `system/` | 板端从 journal 收集本次开机的内核和 Firefly 服务日志，服务重启后从上次保存的游标续读。 |
 | `rrd/` | Mimir 订阅 IPC 并写入 Rerun 观测。进程事件沿用 `Firefly/Log`。当前段写入 `.partial`，完成 footer 和文件同步之后发布 `.rrd`。每段携带蓝图、静态元数据和回放基线。 |
@@ -44,7 +44,7 @@ cargo xtask view "$run"
 固定安装配置为 [configs/archive.toml](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/archive.toml)，所有容量单位为字节。
 
 | 配置 | 默认值 |
-|---|---:|
+| -- | -: |
 | `max_bytes`，受管归档总预算 | 8 GiB |
 | `cleanup_bytes`，触发清理后的目标 | 7 GiB |
 | `keep_free_bytes`，文件系统可用余量 | 2 GiB |

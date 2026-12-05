@@ -9,7 +9,7 @@ description: 准备 Firefly 双目标定用的棋盘格录制，或从已有 RRD
 
 **输入。** 选一个已封口的 Mimir `.rrd` 文件。`/cameras/stereo/image` 须为 640×240 的 8 位灰度图，左半幅是左眼，右半幅是右眼，每眼 320×240。
 
-**运行。** 在仓库根目录执行，路径换成实际录制文件。首次使用时按[开发指南](../../../docs/development.md#构建)同步依赖。
+**运行。** 在仓库根目录执行，路径换成实际录制文件。首次使用时按[开发指南](../../../docs/development.md#%E6%9E%84%E5%BB%BA)同步依赖。
 
 ```bash
 cargo xtask calibrate-camera logs/runs/log_0001/rrd/000001.rrd

@@ -20,7 +20,7 @@ For exact signatures, the docs at `rerun.io/docs/concepts/logging-and-ingestion`
 Modeling decides _what_ each datum becomes; this decides _how_ it gets there — and the default is **a reader + lenses, not hand-built chunks**:
 
 - **Does a reader exist for this source?** MCAP→`McapReader`, URDF→`UrdfTree`, parquet→`ParquetReader`, RRD→`RrdReader`, LeRobot dir→`log_file_from_path`. **Yes →** `reader.stream()` + lenses; the reader produces the chunks, you do not.
-- **No, and it is genuine external metadata** (JSON calibration, offsets) or a specific custom use case that can't be covered by a generic reader**→** `Chunk.from_columns`.
+- **No, and it is genuine external metadata** (JSON calibration, offsets) or a specific custom use case that can't be covered by a generic reader\*\*→\*\* `Chunk.from_columns`.
 - **Otherwise**: consider if you are about to hand-build something a reader or lens should produce and ask for clarification.
 
 For MCAP specifically: a Foxglove- or ROS-decodable file emits archetypes like `Transform3D`, `Pinhole`, and `VideoStream` for certain supported message schemas ready-made — pass those through, never re-derive them; only custom protobuf signal topics need lenses. The full decision tree and the anti-pattern list are in `rerun-chunk-processing`.
@@ -63,13 +63,13 @@ Keep them separate `.rrd`s.
 
 ## The mapping table (produce before coding)
 
-| Source (topic/column/key) | Entity path          | Archetype                             | Component(s)         | Timeline      | Static/temporal             | Base/layer | Property? |
-| ------------------------- | -------------------- | ------------------------------------- | -------------------- | ------------- | --------------------------- | ---------- | --------- |
-| mcap `/joint_states`      | `/robot/<joint>`     | `Scalars`                             | `scalars`            | `sensor_time` | temporal                    | base       | no        |
-| `cam0/color.mp4`          | `/camera/cam0/video` | `VideoStream`                         | codec+sample         | `video_time`  | codec static, samples temporal | base    | no        |
-| `calibration.json`        | `/camera/cam0`       | `Pinhole` (+`Transform3D` extrinsics) | `image_from_camera`  | —             | static                      | base       | no        |
-| URDF + joints (computed)  | `/robot/<link>`      | `Transform3D`                         | translation/rotation | `sensor_time` | temporal                    | **layer**  | no        |
-| `episode.json` operator   | segment              | —                                     | —                    | —             | —                           | —          | **yes**   |
+| Source (topic/column/key) | Entity path | Archetype | Component(s) | Timeline | Static/temporal | Base/layer | Property? |
+| -- | -- | -- | -- | -- | -- | -- | -- |
+| mcap `/joint_states` | `/robot/<joint>` | `Scalars` | `scalars` | `sensor_time` | temporal | base | no |
+| `cam0/color.mp4` | `/camera/cam0/video` | `VideoStream` | codec+sample | `video_time` | codec static, samples temporal | base | no |
+| `calibration.json` | `/camera/cam0` | `Pinhole` (+`Transform3D` extrinsics) | `image_from_camera` | — | static | base | no |
+| URDF + joints (computed) | `/robot/<link>` | `Transform3D` | translation/rotation | `sensor_time` | temporal | **layer** | no |
+| `episode.json` operator | segment | — | — | — | — | — | **yes** |
 
 ## Patterns worth knowing
 

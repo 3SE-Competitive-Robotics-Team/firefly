@@ -5,7 +5,7 @@ images and IMU samples. The flight stack reads live samples over IPC. Dataset ru
 feed recorded samples to the same Basalt estimator and can also run persistent
 mapping, loop closure, and final global bundle adjustment.
 
-For a connected Matrix, use the [two-minute IMU check](https://3se-competitive-robotics-team.github.io/firefly/development/#验证-matrix-imu). For stereo tracking and IPC configuration, see [online operation](#online-operation-and-validation).
+For a connected Matrix, use the [two-minute IMU check](https://3se-competitive-robotics-team.github.io/firefly/development/#%E9%AA%8C%E8%AF%81-matrix-imu). For stereo tracking and IPC configuration, see [online operation](#online-operation-and-validation).
 
 ## Public-dataset evaluation
 
@@ -22,7 +22,7 @@ mkdir -p logs/tumvi_room2/float64
 ### Inputs and calibration
 
 | Dataset | Input layout | Calibration | Example |
-|---|---|---|---|
+| -- | -- | -- | -- |
 | [LaMAria](https://lamaria.inf.ethz.ch/slam_datasets) | ASL sequence containing `aria/` | Matching `pinhole_calibrations/<sequence>.json` | [LaMAria config](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly-rootslam-dataset.toml) |
 | [UZH FPV](https://fpv.ifi.uzh.ch/datasets/) | Snapdragon archive with `left_images.txt`, `right_images.txt`, `imu.txt` | Matching Kalibr directory or Basalt JSON | [UZH config](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly-rootslam-uzh.toml) |
 | [EuRoC](https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) | Sequence containing `mav0/` | Basalt `euroc_ds_calib.json` | [EuRoC config](https://github.com/3SE-Competitive-Robotics-Team/firefly/blob/main/configs/firefly-rootslam-euroc.toml) |
@@ -121,7 +121,7 @@ already in progress completes at its existing synchronous boundary.
 ### Score and reproduce
 
 | Artifact | Meaning |
-|---|---|
+| -- | -- |
 | `local_trajectory` | Causal VIO posterior at calibrated camera times |
 | `trajectory` | Final map-corrected trajectory, or local trajectory in VIO mode |
 | `metrics_path` | Final SE(3) ATE RMSE in metres, six-input-frame RTE, associations and frame coverage |
@@ -212,7 +212,7 @@ the requested frame range and final trajectory. Formats are `tum` (seconds/XYZW)
 Each task validates its own inputs and writes the requested outputs.
 
 | Task | Main inputs and outputs |
-|---|---|
+| -- | -- |
 | `kitti-eval` | `ground_truth`, `estimate`, `output` |
 | `time-align` | `dataset_path`, `dataset_type`, `output`; optional paired `calibration`/`mocap_calibration`, `output_ground_truth` |
 | `opt-flow` | `calibration`, `dataset_path`, `dataset_type`, optional `vio_config` |
@@ -254,5 +254,5 @@ uv run python -B -m unittest discover -s apps/firefly/rootslam/tests -p test_exp
 ```
 
 Full-workspace checks are in the
-[development guide](https://3se-competitive-robotics-team.github.io/firefly/development/#测试). Observation ownership and recorder
+[development guide](https://3se-competitive-robotics-team.github.io/firefly/development/#%E6%B5%8B%E8%AF%95). Observation ownership and recorder
 budgets are described in [observability](https://3se-competitive-robotics-team.github.io/firefly/observability/).

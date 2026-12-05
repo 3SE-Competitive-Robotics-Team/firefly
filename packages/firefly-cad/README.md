@@ -20,7 +20,7 @@ uv run --package firefly-cad firefly-cad-build <场地.stp> --scene <赛季>
 ## 产物
 
 | 文件 | 消费者与契约 |
-|---|---|
+| -- | -- |
 | `models/<赛季>/derived/raw/field_raw.npz` | 归一化顶点、三角形、逐面颜色、零件 tag |
 | `models/<赛季>/field.glb` | Bevy / Rerun；保留三角面与顶点的 CAD 颜色和程序化材质 |
 | `models/<赛季>/<赛季>_collision.json` | MuJoCo；米制 `[cx,cy,cz,hx,hy,hz]` 碰撞盒 |
@@ -60,4 +60,4 @@ uv run --all-packages --extra test pytest packages/firefly-cad/tests/ apps/firef
 uv run --all-packages --extra test pytest tests/system/test_rmuc_assets.py -q -p no:cacheprovider
 ```
 
-工作区测试命令见[开发指南](../../docs/development.md#测试)。
+工作区测试命令见[开发指南](../../docs/development.md#%E6%B5%8B%E8%AF%95)。
