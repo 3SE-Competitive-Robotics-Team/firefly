@@ -11,28 +11,78 @@ use fastrace::prelude::*;
 use firefly_pubsub::log::{LOG_BUFFER_SIZE, LOG_MAX_PUBLISHERS, LOG_TOPIC, LogMessage, level};
 use firefly_pubsub::node::IpcNode;
 use firefly_pubsub::publish::Publisher;
-use logforth::filter::rustlog::RustLogFilterBuilder;
+use logforth::Filter;
+use logforth::bridge::log::LogBridge;
+use logforth::filter::rustlog::{RustLogFilter, RustLogFilterBuilder};
+use logforth::record::{Level, RecordBuilder};
 
 pub fn init() {
     init_with_stderr(logforth::append::Stderr::default(), None);
 }
 
+fn rust_log_filter() -> RustLogFilter {
+    RustLogFilterBuilder::from_default_env()
+        .unwrap_or_else(|err| {
+            eprintln!("warning: invalid RUST_LOG ({err}); using the default filter");
+            RustLogFilterBuilder::default()
+        })
+        .build()
+}
+
+/// Answers `log_enabled!` with the record target, which `LogBridge` cannot do because its
+/// `Logger::enabled` only receives a severity.
+#[derive(Debug)]
+struct TargetAwareLog {
+    bridge: LogBridge,
+    filter: RustLogFilter,
+}
+
+impl log::Log for TargetAwareLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        let record = RecordBuilder::new()
+            .level(match metadata.level() {
+                log::Level::Error => Level::Error,
+                log::Level::Warn => Level::Warn,
+                log::Level::Info => Level::Info,
+                log::Level::Debug => Level::Debug,
+                log::Level::Trace => Level::Trace,
+            })
+            .module_path(Some(metadata.target()))
+            .build();
+        !matches!(
+            self.filter.filter(&record, &()),
+            logforth::filter::FilterResult::Reject
+        )
+    }
+
+    fn log(&self, record: &log::Record) {
+        self.bridge.log(record);
+    }
+
+    fn flush(&self) {
+        self.bridge.flush();
+    }
+}
+
 fn init_with_stderr(stderr: impl logforth::Append, fixed_tag: Option<&'static str>) {
-    logforth::starter_log::builder()
+    let filter = rust_log_filter();
+    let logger = logforth::builder()
         .dispatch(|d| {
-            d.filter(RustLogFilterBuilder::from_default_env().build())
+            d.filter(filter.clone())
                 .diagnostic(logforth::diagnostic::FastraceDiagnostic::default())
                 .append(stderr)
         })
         .dispatch(|d| {
-            d.filter(RustLogFilterBuilder::from_default_env().build())
+            d.filter(filter.clone())
                 .append(logforth::append::FastraceEvent::default())
         })
-        .dispatch(|d| {
-            d.filter(RustLogFilterBuilder::from_default_env().build())
-                .append(IpcAppend { fixed_tag })
-        })
-        .apply();
+        .dispatch(|d| d.filter(filter.clone()).append(IpcAppend { fixed_tag }))
+        .build();
+    let bridge = LogBridge::new(logger);
+    let max_level = bridge.max_level();
+    log::set_boxed_logger(Box::new(TargetAwareLog { bridge, filter }))
+        .expect("failed to install global log logger");
+    log::set_max_level(max_level);
 
     fastrace::set_reporter(CompactReporter, fastrace::collector::Config::default());
 }
@@ -230,7 +280,7 @@ impl logforth::append::Append for IpcAppend {
     fn append(
         &self,
         record: &logforth::record::Record,
-        _diags: &[Box<dyn logforth::Diagnostic>],
+        _diags: &dyn logforth::Diagnostic,
     ) -> Result<(), logforth::Error> {
         if !IPC_ARMED.load(Ordering::Acquire) {
             return Ok(());
@@ -317,7 +367,7 @@ mod tests {
             .payload(format_args!("bounded queue probe"))
             .build();
         for _ in 0..=QUEUE_CAP {
-            IpcAppend::default().append(&record, &[]).unwrap();
+            IpcAppend::default().append(&record, &()).unwrap();
         }
         assert_eq!(DROPPED_RECORDS.load(Ordering::Relaxed), 1);
         pump_log_ipc(&log_ipc);

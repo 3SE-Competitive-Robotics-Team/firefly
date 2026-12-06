@@ -7,7 +7,7 @@ use firefly_pubsub::viz::{ScalarMessage, VOXELS_MAX, kind};
 use firefly_pubsub::{navigation::NavigationMessage, odom::OdomMessage};
 use re_byte_size::SizeBytes as _;
 use re_chunk::{Chunk, PendingRow, TimeColumn, TimePoint, Timeline};
-use re_sdk_types::{AsComponents, archetypes as rr, datatypes::Quaternion};
+use re_sdk_types::{AsComponents, archetypes as rr, encodings::Quaternion};
 
 use crate::{
     config::Options,
@@ -217,7 +217,7 @@ impl Archive {
 
     fn spatial(&mut self, name: &str, stamp: f64, value: &dyn AsComponents) -> Result<()> {
         let frame = schema::frame(name).ok_or_else(|| invalid(format!("missing frame: {name}")))?;
-        // Attach the frame in the same row, including after recursive clears.
+        // Attach the frame in the same row, including after clears.
         self.write(
             name,
             Some(stamp),
@@ -446,7 +446,19 @@ impl Archive {
                     .retain(|key, _| key != name && !key.starts_with(&format!("{name}/")));
                 self.previous_positions
                     .retain(|key, _| key != name && !key.starts_with(&format!("{name}/")));
-                self.write(name, stamp, &rr::Clear::recursive())
+                // Rerun's recursive clear is deprecated; clear every registered entity at or
+                // below the path with its own flat clear.
+                let prefix = format!("{name}/");
+                let cleared: Vec<_> = self
+                    .entities
+                    .iter()
+                    .filter(|entity| entity.as_str() == name || entity.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for entity in cleared {
+                    self.write(&entity, stamp, &rr::Clear::flat())?;
+                }
+                Ok(())
             }
         }
     }
@@ -742,7 +754,7 @@ fn transform(xyz: [f64; 3], quat: [f64; 4]) -> Result<rr::Transform3D> {
     }
     Ok(rr::Transform3D::from_translation_rotation(
         xyz.map(|v| v as f32),
-        Quaternion::from_xyzw(quat.map(|v| v as f32)),
+        Quaternion::from(quat.map(|v| v as f32)),
     ))
 }
 

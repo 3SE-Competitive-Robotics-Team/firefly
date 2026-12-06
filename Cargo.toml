@@ -19,13 +19,13 @@ firefly-archive = { path = "crates/firefly-archive" }
 firefly-mission = { path = "crates/firefly-mission" }
 firefly-landing = { path = "crates/firefly-landing" }
 firefly-viplite = { path = "crates/firefly-viplite" }
-re_build_info = "=0.43.2"
-re_byte_size = "=0.43.2"
-re_chunk = "=0.43.2"
-re_log_encoding = { version = "=0.43.2", features = ["encoder", "decoder"] }
-re_log_msg = "=0.43.2"
-re_log_types = "=0.43.2"
-re_sdk_types = { version = "=0.43.2", default-features = false }
+re_build_info = "=0.45.0"
+re_byte_size = "=0.45.0"
+re_chunk = "=0.45.0"
+re_log_encoding = { version = "=0.45.0", features = ["encoder", "decoder"] }
+re_log_msg = "=0.45.0"
+re_log_types = "=0.45.0"
+re_sdk_types = { version = "=0.45.0", default-features = false }
 firefly-camera-models = { path = "crates/firefly-camera-models" }
 firefly-basalt = { path = "crates/firefly-basalt" }
 firefly-rootslam-mapping = { path = "crates/firefly-rootslam-mapping" }
@@ -43,10 +43,10 @@ bevy = "0.20.1"
 fastrace = { version = "0.7.19", default-features = false }
 iceoryx2 = "0.10.1"
 iceoryx2-bb-posix = "0.10.1"
-jiff = "1.0.3"
+jiff = "1.1.0"
 log = "0.4.35"
 logcall = "0.2.1"
-logforth = { version = "0.30.1", default-features = false }
+logforth = { version = "0.31.0", default-features = false }
 nalgebra = "0.35.0"
 nusb = { version = "0.2.9", path = "vendor/nusb" }
 # 板端 `camera --hil` 通过 `fs` feature 的 `nix::fcntl` 设置 O_NONBLOCK。

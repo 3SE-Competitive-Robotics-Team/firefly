@@ -18,9 +18,10 @@ impl logforth::Append for QueuedStderr {
     fn append(
         &self,
         record: &logforth::record::Record,
-        diagnostics: &[Box<dyn logforth::Diagnostic>],
+        diagnostics: &dyn logforth::Diagnostic,
     ) -> Result<(), logforth::Error> {
-        let mut line = PlainTextLayout::default().format(record, diagnostics)?;
+        let mut line = Vec::new();
+        PlainTextLayout::default().format(record, diagnostics, &mut line)?;
         line.push(b'\n');
         if self.lines.try_send(line).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
@@ -120,16 +121,16 @@ mod tests {
         let record = logforth::record::RecordBuilder::default()
             .payload(format_args!("test heartbeat"))
             .build();
-        appender.append(&record, &[]).unwrap();
-        appender.append(&record, &[]).unwrap();
+        appender.append(&record, &()).unwrap();
+        appender.append(&record, &()).unwrap();
         assert_eq!(appender.lost.load(Ordering::Relaxed), 1);
-        let expected = [
-            PlainTextLayout::default().format(&record, &[]).unwrap(),
-            vec![b'\n'],
-        ]
-        .concat();
+        let mut expected = Vec::new();
+        PlainTextLayout::default()
+            .format(&record, &(), &mut expected)
+            .unwrap();
+        expected.push(b'\n');
         assert_eq!(rx.try_recv().unwrap(), expected);
-        appender.append(&record, &[]).unwrap();
+        appender.append(&record, &()).unwrap();
         assert_eq!(rx.try_recv().unwrap(), expected);
     }
 }
