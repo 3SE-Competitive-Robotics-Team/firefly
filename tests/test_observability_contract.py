@@ -71,7 +71,7 @@ def test_camera_grid_order_and_landing_quality_series():
     assert values[f"/{depth_view}/ViewContents"]["ViewContents:query"] == ["/cameras/left/depth"]
     assert values[f"/{down}/ViewContents"]["ViewContents:query"] == ["/cameras/down/image", "/cameras/down/points"]
     [scene] = [path for path, fields in values.items() if "/plan/collision" in fields.get("ViewContents:query", [])]
-    assert "/cameras/left/depth" in values[scene]["ViewContents:query"]
+    assert "/cameras/left/depth" not in values[scene]["ViewContents:query"]
     assert values[scene.removesuffix("/ViewContents") + "/SpatialInformation"]["SpatialInformation:target_frame"] == ["odom"]
     assert values[f"/{depth_view}/defaults"]["DepthImage:depth_range"] == [[0., 5.]]
     assert any("/landing/quality/visualizers/" in path

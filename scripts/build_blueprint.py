@@ -36,7 +36,7 @@ def build():
         spatial_information=bp.SpatialInformation(target_frame="odom"),
         contents=["/gt/**", "/vio/odom", "/vio/traj", "/vio/map/**", "/plan/drone",
                   "/plan/global_path", "/plan/local_traj", "/plan/collision",
-                  "/cameras/left", "/cameras/left/depth", "/cameras/right", "/cameras/down"],
+                  "/cameras/left", "/cameras/right", "/cameras/down"],
         overrides={path: [rr.LineStrips3D.from_fields(colors=color), history]
                    for path, color in [("/gt/traj", 0x50AAF0FF), ("/vio/traj", 0xFFA040FF),
                                        ("/vio/map/traj", 0xE66EE0FF)]},
