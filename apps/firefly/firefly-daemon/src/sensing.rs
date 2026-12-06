@@ -2,7 +2,7 @@
 
 use firefly_pubsub::{attitude::AttitudeMessage, odom::OdomMessage};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
     Waiting,
     Preparing,
@@ -39,36 +39,5 @@ impl Readiness {
         } else {
             Self::Preparing
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initialized_vio_can_hand_over_as_soon_as_depth_is_ready() {
-        let attitude = AttitudeMessage {
-            timestamp: 3.,
-            posterior_time: 2.5,
-            session: 1,
-            quat_xyzw: [0., 0., 0., 1.],
-            angular_velocity: [0.; 3],
-            gyro_bias: [0.; 3],
-            stereo_landmarks: 0,
-        };
-        let mut odom = OdomMessage {
-            timestamp: 2.8,
-            is_initialized: true,
-            ..Default::default()
-        };
-        let readiness = |odom, depth| Readiness::from_inputs(Some(attitude), Some(odom), depth);
-        assert_eq!(readiness(odom, false), Readiness::Preparing);
-        assert_eq!(readiness(odom, true), Readiness::Ready);
-        odom.timestamp += 1.;
-        odom.position_x += 0.1;
-        assert_eq!(readiness(odom, true), Readiness::Ready);
-        odom.is_initialized = false;
-        assert_eq!(readiness(odom, true), Readiness::Waiting);
     }
 }

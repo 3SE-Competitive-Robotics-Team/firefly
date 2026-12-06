@@ -47,18 +47,6 @@ fn float_gradient_reduction_can_reject_an_independent_reference_solution() {
     let precise_gradient = precise.transpose() * (&precise * &reference - rhs.map(f64::from));
     let rounded_step_gradient = precise.transpose()
         * (&precise * reference.map(|v| f64::from(v as f32)) - rhs.map(f64::from));
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../logs/rootslam_lsqr_precision.json");
-    serde_json::to_writer_pretty(
-        std::fs::File::create(path).unwrap(),
-        &serde_json::json!({
-            "initial_gradient":initial,"threshold":threshold,
-            "reference_gradient":precise_gradient.norm(),
-            "rounded_step_gradient":rounded_step_gradient.norm(),
-            "float_reduction_gradient":float_gradient.norm()
-        }),
-    )
-    .unwrap();
     assert!(precise_gradient.norm() < threshold);
     assert!(
         rounded_step_gradient.norm() < threshold,
