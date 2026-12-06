@@ -54,7 +54,8 @@ def test_camera_grid_order_and_landing_quality_series():
         batch = chunk.to_record_batch()
         for name in batch.schema.names:
             if name.startswith(("ContainerBlueprint:", "ViewBlueprint:", "ViewContents:query",
-                                "SpatialInformation:target_frame", "SeriesLines:", "DepthImage:depth_range")):
+                                "SpatialInformation:target_frame", "SeriesLines:", "DepthImage:depth_range",
+                                "VisualBounds2D:range")):
                 for row in batch.column(name).to_pylist():
                     if row is not None:
                         values.setdefault(str(chunk.entity_path), {})[name] = row
@@ -63,6 +64,9 @@ def test_camera_grid_order_and_landing_quality_series():
     depth_view, down = values["/" + lower]["ContainerBlueprint:contents"]
     assert values[f"/{stereo}/ViewContents"]["ViewContents:query"] == [
         "/cameras/stereo/image", "/cameras/stereo/left_points", "/cameras/stereo/right_points",
+    ]
+    assert values[f"/{stereo}/VisualBounds2D"]["VisualBounds2D:range"] == [
+        {"x_range": [0., 640.], "y_range": [0., 240.]},
     ]
     assert values[f"/{depth_view}/ViewContents"]["ViewContents:query"] == ["/cameras/left/depth"]
     assert values[f"/{down}/ViewContents"]["ViewContents:query"] == ["/cameras/down/image", "/cameras/down/points"]

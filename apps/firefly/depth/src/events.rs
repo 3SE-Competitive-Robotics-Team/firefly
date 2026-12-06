@@ -17,7 +17,7 @@ impl Worker {
     pub(super) fn ready(&self) -> Result<bool> {
         let sent = self
             .completed
-            .blocking_send(&[1])
+            .try_send(&[1])
             .map_err(|e| Error::caused_by(ErrorKind::Io, "signal depth worker availability", e))?;
         if sent != 1 {
             return Err(Error::new(ErrorKind::Io, "short depth worker notification"));
@@ -52,7 +52,7 @@ pub(super) fn run(infer: impl FnOnce(&Worker) -> Result<()> + Send + 'static) ->
     let result = wait_and_process(&waitset, "depth events", |id| {
         if id.has_event_from(&done) {
             let mut byte = [0];
-            if socket.blocking_receive(&mut byte).map_err(|e| {
+            if socket.try_receive(&mut byte).map_err(|e| {
                 Error::caused_by(ErrorKind::Io, "receive depth worker notification", e)
             })? == 0
             {

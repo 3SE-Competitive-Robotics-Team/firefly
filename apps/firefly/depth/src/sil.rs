@@ -19,6 +19,8 @@ impl DepthModel for Model {
         let path = firefly_config::paths::models("zipdepth/metric-center-fine4-640x240.onnx");
         let session = Session::builder(&env)
             .map_err(inference_error)?
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+            .map_err(inference_error)?
             .with_intra_threads(1)
             .map_err(inference_error)?
             .with_intra_op_spinning(false)

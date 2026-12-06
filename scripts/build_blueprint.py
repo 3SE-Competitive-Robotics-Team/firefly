@@ -43,6 +43,7 @@ def build():
     )
     cameras = bp.Vertical(
         bp.Spatial2DView(name="Stereo / tracks", origin="/cameras/stereo",
+                         visual_bounds=bp.VisualBounds2D(x_range=[0, 640], y_range=[0, 240]),
                          contents=["/cameras/stereo/image", "/cameras/stereo/left_points", "/cameras/stereo/right_points"]),
         bp.Horizontal(
             bp.Spatial2DView(name="Inferred depth · m", origin="/cameras/left/depth",
@@ -122,7 +123,7 @@ def build():
                     bp.TextLogView(name="Logs", origin="/logs"), active_tab=0),
             row_shares=[.08, .57, .35],
         ),
-        bp.TimePanel(state="collapsed", timeline="sim_time", play_state="following"),
+        bp.TimePanel(state="collapsed", timeline="sim_time"),
         auto_layout=False, auto_views=False, collapse_panels=True,
     )
 
