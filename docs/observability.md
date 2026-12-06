@@ -246,7 +246,7 @@ session on a gap or board writer restart. It assigns one continuous sequence per
 ### Estimator loss and mission timeouts
 
 Pilot records IMU time, FC capture age and wall time since reception on attitude availability transitions. Once per sensing initialization timeout, the daemon records the latest stereo landmark
-count, posterior age, depth readiness, Pad measurement age and alignment status in `logs/flight`. The same event includes the longest continuous VIO hold, the number of ticks with stale posteriors or insufficient stereo support and the number of drift-window resets.
+count, posterior age, depth readiness, Pad measurement age and alignment status in `logs/flight`.
 Sensing and Pad approach timeouts record goal, lease and pose-pair checks and aligned reference differences in time, position, velocity and yaw. Sensing timeouts include the last fully healthy outbound check when available. Approach timeouts include the observed Pad height and the vertical translation used for the approach goal. Pilot reports attitude readiness, session validity, odometry and IMU freshness when estimator loss triggers a failsafe. Log trace IDs and producer loss counts survive transport. A source gap or known producer loss
 fails the run.
 

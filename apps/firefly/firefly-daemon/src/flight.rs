@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crate::{
     bus::{Bus, nanos, speed},
     events,
-    sensing::{Readiness, Sensing},
+    sensing::Readiness,
     supervisor::Action,
 };
 use firefly_flight::FlightState as Mode;
@@ -349,7 +349,6 @@ pub struct Flight {
     pad_yaw0: Option<f64>,
     yaw_since: Option<Instant>,
     lost_since: Option<Instant>,
-    sensing: Sensing,
     last_ready_check: Option<(f64, &'static str)>,
     alignment: Option<PadAlignmentMessage>,
     launch: Option<(u64, f64)>,
@@ -373,7 +372,6 @@ impl Flight {
             pad_yaw0: None,
             yaw_since: None,
             lost_since: None,
-            sensing: Sensing::default(),
             last_ready_check: None,
             alignment: None,
             launch: None,
@@ -1089,7 +1087,6 @@ impl Flight {
                 {
                     bus.supervisor.request(Action::Restart, &["depth"]);
                     bus.depth_health.reset_streak();
-                    self.sensing.reset();
                     self.enter(Step::SensingInit {
                         retries: 0,
                         started: Instant::now(),
@@ -1121,15 +1118,16 @@ impl Flight {
                             "depth_ready": bus.depth_health.ready(fc.timestamp),
                             "pad_age_s": bus.pad_odom.fresh().map(|p| fc.timestamp - p.timestamp),
                             "aligned": self.alignment.is_some(),
-                            "longest_vio_hold_s": self.sensing.longest_vio_hold.as_secs_f64(),
-                            "stale_posterior_ticks": self.sensing.stale_posterior_ticks,
-                            "sparse_stereo_ticks": self.sensing.sparse_stereo_ticks,
-                            "drift_resets": self.sensing.drift_resets,
                         }),
                     );
                     self.enter(Step::SensingTimeout { retries });
                 } else {
-                    let readiness = self.sensing.observe(bus);
+                    let depth_ready = bus
+                        .fc
+                        .within(Duration::from_millis(250))
+                        .is_some_and(|fc| bus.depth_health.ready(fc.timestamp));
+                    let readiness =
+                        Readiness::from_inputs(bus.attitude.fresh(), bus.odom.fresh(), depth_ready);
                     if readiness == Readiness::Ready
                         || (readiness == Readiness::Preparing
                             && !self.mission.plan.waypoints.is_empty())
@@ -1149,7 +1147,6 @@ impl Flight {
                         bus.supervisor.request(Action::Restart, &["depth"]);
                         bus.depth_health.reset_streak();
                     }
-                    self.sensing.reset();
                     self.last_ready_check = None;
                     self.enter(Step::SensingInit {
                         retries: retries + 1,

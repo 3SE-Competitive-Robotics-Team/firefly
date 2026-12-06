@@ -1,91 +1,74 @@
-//! 感知初始化健康判据：VIO 与深度同时连续健康才允许交接。
+//! Pad 到里程计控制交接前的感知就绪判定。
 
-use crate::bus::Bus;
-use nalgebra::Vector3;
-use std::time::{Duration, Instant};
+use firefly_pubsub::{attitude::AttitudeMessage, odom::OdomMessage};
 
-const VIO_HOLD: Duration = Duration::from_secs(1);
-const POSTERIOR_AGE_MAX_S: f64 = 0.1;
-const STEREO_LANDMARKS_MIN: u32 = 40;
-const DRIFT_WINDOW_S: f64 = 1.;
-const DRIFT_MAX_M: f64 = 0.03;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Readiness {
     Waiting,
     Preparing,
     Ready,
 }
 
-#[derive(Default)]
-pub struct Sensing {
-    vio_since: Option<Instant>,
-    drift_anchor: Option<(f64, Vector3<f64>)>,
-    pub longest_vio_hold: Duration,
-    pub stale_posterior_ticks: u32,
-    pub sparse_stereo_ticks: u32,
-    pub drift_resets: u32,
-}
-
-impl Sensing {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn observe(&mut self, bus: &Bus) -> Readiness {
-        let now = Instant::now();
-        if !self.vio(bus) {
-            self.vio_since = None;
-            self.drift_anchor = None;
-            return Readiness::Waiting;
-        }
-        let held = now.duration_since(*self.vio_since.get_or_insert(now));
-        self.longest_vio_hold = self.longest_vio_hold.max(held);
-        if held >= VIO_HOLD
-            && bus
-                .fc
-                .within(Duration::from_millis(250))
-                .is_some_and(|fc| bus.depth_health.ready(fc.timestamp))
-        {
-            Readiness::Ready
-        } else {
-            Readiness::Preparing
-        }
-    }
-
-    fn vio(&mut self, bus: &Bus) -> bool {
-        let (Some(attitude), Some(odom)) = (bus.attitude.fresh(), bus.odom.fresh()) else {
-            return false;
+impl Readiness {
+    pub fn from_inputs(
+        attitude: Option<AttitudeMessage>,
+        odom: Option<OdomMessage>,
+        depth_ready: bool,
+    ) -> Self {
+        let (Some(attitude), Some(odom)) = (attitude, odom) else {
+            return Self::Waiting;
         };
-        let stale =
-            !(0.0..=POSTERIOR_AGE_MAX_S).contains(&(attitude.timestamp - attitude.posterior_time));
-        let sparse = attitude.stereo_landmarks < STEREO_LANDMARKS_MIN;
-        self.stale_posterior_ticks += u32::from(stale);
-        self.sparse_stereo_ticks += u32::from(sparse);
+        let posterior_age = attitude.timestamp - attitude.posterior_time;
         if attitude.session == 0
             || !odom.is_initialized
-            || stale
-            || sparse
-            || (attitude.timestamp - odom.timestamp).abs() > POSTERIOR_AGE_MAX_S
+            || !posterior_age.is_finite()
+            || posterior_age < 0.
+            || ![
+                odom.timestamp,
+                odom.position_x,
+                odom.position_y,
+                odom.position_z,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
         {
-            return false;
+            return Self::Waiting;
         }
-        let position = Vector3::new(odom.position_x, odom.position_y, odom.position_z);
-        if !position.iter().all(|v| v.is_finite()) {
-            return false;
+        if depth_ready {
+            Self::Ready
+        } else {
+            Self::Preparing
         }
-        match self.drift_anchor {
-            None => self.drift_anchor = Some((odom.timestamp, position)),
-            Some((stamp, anchor)) if odom.timestamp >= stamp + DRIFT_WINDOW_S => {
-                let drifting = (position - anchor).norm() > DRIFT_MAX_M;
-                self.drift_anchor = Some((odom.timestamp, position));
-                if drifting {
-                    self.drift_resets += 1;
-                    return false;
-                }
-            }
-            Some(_) => {}
-        }
-        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialized_vio_can_hand_over_as_soon_as_depth_is_ready() {
+        let attitude = AttitudeMessage {
+            timestamp: 3.,
+            posterior_time: 2.5,
+            session: 1,
+            quat_xyzw: [0., 0., 0., 1.],
+            angular_velocity: [0.; 3],
+            gyro_bias: [0.; 3],
+            stereo_landmarks: 0,
+        };
+        let mut odom = OdomMessage {
+            timestamp: 2.8,
+            is_initialized: true,
+            ..Default::default()
+        };
+        let readiness = |odom, depth| Readiness::from_inputs(Some(attitude), Some(odom), depth);
+        assert_eq!(readiness(odom, false), Readiness::Preparing);
+        assert_eq!(readiness(odom, true), Readiness::Ready);
+        odom.timestamp += 1.;
+        odom.position_x += 0.1;
+        assert_eq!(readiness(odom, true), Readiness::Ready);
+        odom.is_initialized = false;
+        assert_eq!(readiness(odom, true), Readiness::Waiting);
     }
 }
