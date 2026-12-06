@@ -8,13 +8,13 @@ from firefly_ipc.activity import ActivityLease, LANDING
 from firefly_ipc.messages import (
     SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS, AttitudeMessage, DownImageMessage, ScalarMessage, TraceContext,
 )
-from firefly_workspace.process import ManagedProcess, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_owner_silence_releases_inference_and_can_wake_again():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         recorder = ManagedProcess([str(ROOT / "target/release/mimir")], cwd=ROOT, env=os.environ.copy())
         landing = None
         try:

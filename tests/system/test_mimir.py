@@ -14,7 +14,7 @@ import pytest
 from rerun.chunk import RrdReader
 from rerun.encodings import ChannelDatatype
 
-from firefly_workspace.process import ManagedProcess, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 from firefly_workspace.recording import recording_chunks, recording_files
 from firefly_ipc.messages import (
     CAMERA_RIG_TOPIC, CAMERA_STEREO_TOPIC, CameraRig, VIO_PREDICTION_TOPIC, VIO_PREDICTION_BUFFER_SIZE, VioPrediction,
@@ -71,7 +71,7 @@ def recording(*, env=None):
 
 @pytest.mark.parametrize("zone", ["Asia/Shanghai", "America/New_York"])
 def test_numbered_archive_seals_one_segment_in_any_timezone(zone):
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         start = time.time_ns() // 1_000_000
         process, path = recording(env={"TZ": zone})
         try:
@@ -88,12 +88,12 @@ def test_numbered_archive_seals_one_segment_in_any_timezone(zone):
 
 
 def test_consecutive_recordings_preserve_existing_files():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, first = recording()
         assert process.stop() == 0
         with recording_files(first) as files:
             fingerprint = [digest(file) for file in files]
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, second = recording()
         assert process.stop() == 0
         assert second != first
@@ -137,7 +137,7 @@ def read(path, *, complete=True):
 
 def test_map_worker_to_recorded_map_panel():
     """Drive only mapping inputs and check the original IPC rows against the sealed recording."""
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         recorder, path = recording()
         worker = None
         live = {}
@@ -228,7 +228,7 @@ def test_map_worker_to_recorded_map_panel():
 @pytest.mark.parametrize("rate", [1000, 5000])
 @pytest.mark.parametrize("repeat", range(3))
 def test_ipc_recording_retains_every_sample(rate, repeat):
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         iox2.set_log_level(iox2.LogLevel.Error)
         process, path = recording()
         node = port = events = camera_port = navigation_port = None
@@ -280,7 +280,7 @@ def test_ipc_recording_retains_every_sample(rate, repeat):
 
 @pytest.mark.parametrize("fault", ["sequence", "producer_loss", "unknown_entity", "fc_status_gap", "prediction_gap"])
 def test_incomplete_recording_is_an_error(fault):
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         try:
@@ -313,7 +313,7 @@ def test_incomplete_recording_is_an_error(fault):
 
 @pytest.mark.parametrize("stream", ["scalars", "logs"])
 def test_shutdown_drains_delivered_backlog(stream):
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         ports = []
@@ -364,7 +364,7 @@ def test_shutdown_drains_delivered_backlog(stream):
 
 
 def test_stereo_images_and_keypoint_ids_survive_recording():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         stereo = publisher(node, CAMERA_STEREO_TOPIC, StereoImageMessage, 2, 2)
@@ -438,7 +438,7 @@ def test_stereo_images_and_keypoint_ids_survive_recording():
 
 
 def test_spatial_batches_retain_repeated_and_out_of_order_times():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         geometry = publisher(node, "Firefly/Viz", VizMessage, 256, 8)
@@ -471,7 +471,7 @@ def test_spatial_batches_retain_repeated_and_out_of_order_times():
 
 
 def test_spatial_frames_preserve_raw_poses_and_follow_navigation():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         service = (node.service_builder(iox2.ServiceName.new(CAMERA_RIG_TOPIC)).publish_subscribe(CameraRig)
                    .user_header(TraceContext).history_size(1).subscriber_max_buffer_size(1).max_publishers(1)
@@ -574,7 +574,7 @@ def test_spatial_frames_preserve_raw_poses_and_follow_navigation():
 
 
 def test_fc_status_preserves_modes_and_measurement_times_without_viz():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         try:
             node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
@@ -590,7 +590,7 @@ def test_fc_status_preserves_modes_and_measurement_times_without_viz():
 
 
 def test_metric_cards_use_measurement_time_and_preserve_sources():
-    with isolated_run(ROOT):
+    with archive_session(ROOT):
         process, path = recording()
         node = iox2.NodeBuilder.new().create(iox2.ServiceType.Ipc)
         port = publisher(node, "Firefly/VizScalars", ScalarMessage, SCALAR_BUFFER_SIZE, VIZ_MAX_PUBLISHERS)

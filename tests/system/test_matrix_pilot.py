@@ -14,7 +14,7 @@ from firefly_ipc.messages import (
     IMU_SERVICE_MAX, STICKS_BUFFER_SIZE, STICKS_TOPIC, TOPIC_IMU, ImuMessage,
     SticksMessage, TraceContext,
 )
-from firefly_workspace.process import ManagedProcess, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 from test_mimir import recording, read
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +27,7 @@ def packet(payload):
 def test_pilot_duplex_and_stale_sticks():
     work = ROOT / "target" / "pilot-protocol-tests"
     work.mkdir(exist_ok=True)
-    with isolated_run(ROOT), tempfile.TemporaryDirectory(dir=work) as tmp:
+    with archive_session(ROOT), tempfile.TemporaryDirectory(dir=work) as tmp:
         master, slave = pty.openpty()
         recorder, run = recording()
         try:

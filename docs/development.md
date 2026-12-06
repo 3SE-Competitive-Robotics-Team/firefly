@@ -173,7 +173,7 @@ cargo test -p firefly-pubsub --test python_interop -- --ignored
 用 `cargo test -p firefly-daemon depth_readiness` 检查 Depth 启动门禁。用例覆盖帧尺寸、重复和过期帧、连续时间窗，以及像素内容变化时的帧计数。
 
 常规 pytest 收集单元测试。已有桌面 release 后，可运行 `uv run pytest tests/system/test_matrix_pilot.py -q`，用伪终端检查 USB 握手、心跳、有效杆量和过期杆量。系统验收按 `tests/system` 下的文件或用例名显式运行。
-有场地资产和图形会话时，先退出其他仿真进程，再检查传感器启动和录制：
+有场地资产和图形会话时，可运行传感器启动和录制检查：
 
 ```bash
 uv run --all-packages --extra test pytest tests/system/test_sensor_startup.py -q

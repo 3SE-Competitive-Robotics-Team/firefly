@@ -16,12 +16,12 @@ import numpy as np
 
 from firefly_ipc.messages import ControlMessage, DepthImageMessage, OdomMessage, TraceContext
 
-from firefly_workspace.process import ManagedProcess, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@isolated_run(ROOT)
+@archive_session(ROOT)
 def test_sensor_startup() -> None:
     from firefly_mujoco import build_scene, load_scene_name, resolve_scene
 

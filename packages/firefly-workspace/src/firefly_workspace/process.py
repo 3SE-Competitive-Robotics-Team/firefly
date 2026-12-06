@@ -1,4 +1,4 @@
-"""工作区进程的身份检查、输出消费与 SIGINT 收尾。"""
+"""工作区子进程的输出归档与 SIGINT 收尾。"""
 
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from queue import Full, Queue
-import fcntl
 import json
 import os
 import selectors
@@ -19,7 +18,7 @@ from firefly_workspace import workspace_root
 
 
 class _Archive:
-    """One Rust archive writer serves all processes launched inside isolated_run."""
+    """One Rust archive writer serves the managed processes in a session."""
 
     def __init__(self, root):
         self.root = root
@@ -170,32 +169,13 @@ class ManagedProcess:
         return self.recording
 
 
-def active_processes(root: Path) -> list[int]:
-    """读取 xtask 对指定工作区的进程检查结果。"""
-    workspace = workspace_root(Path(__file__))
-    occupied = json.loads(subprocess.check_output(
-        ["cargo", "xtask", "processes", str(root.resolve())], cwd=workspace,
-    ))
-    return [pid for pid in occupied if pid != os.getpid()]
-
-
-def require_idle(root: Path) -> None:
-    if occupied := active_processes(root):
-        raise RuntimeError(f"repository flight processes already running: {occupied}")
-
-
 @contextmanager
-def isolated_run(root: Path):
-    """独占运行锁，并在确认仓库进程空闲后启动一轮验收。"""
-    directory = root / "logs"
-    directory.mkdir(exist_ok=True)
-    with (directory / "run.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require_idle(root)
-        session = _Archive(root)
-        token = _archive.set(session)
-        try:
-            yield
-        finally:
-            _archive.reset(token)
-            session.close()
+def archive_session(root: Path):
+    """将上下文中启动的受管子进程输出写入同一运行归档。"""
+    session = _Archive(root)
+    token = _archive.set(session)
+    try:
+        yield
+    finally:
+        _archive.reset(token)
+        session.close()

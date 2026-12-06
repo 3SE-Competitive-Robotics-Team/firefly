@@ -337,25 +337,6 @@ fn fly(
     Ok(())
 }
 
-fn claim_environment(root: &Path) -> firefly_error::Result<fs::File> {
-    fs::create_dir_all(root.join("logs"))?;
-    let lock = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("logs/run.lock"))?;
-    lock.try_lock()
-        .map_err(|e| Error::from(e).with_operation("claim simulation environment"))?;
-    let occupied = xtask::processes::active(root)?;
-    if !occupied.is_empty() {
-        return Err(Error::new(
-            ErrorKind::Unavailable,
-            format!("repository flight processes already running: {occupied:?}"),
-        ));
-    }
-    Ok(lock)
-}
-
 fn install_daemon(root: &Path, prefix: &Path, plans: &[Plan]) -> io::Result<PathBuf> {
     fs::create_dir(prefix.join("bin"))?;
     fs::create_dir(prefix.join("configs"))?;
@@ -503,7 +484,6 @@ pub fn run(hil: bool, paths: &[PathBuf], seed: u64) -> firefly_error::Result<()>
         plans.push(Plan::load(path)?);
     }
     let release = root.join("target/release");
-    let _lock = claim_environment(&root)?;
     let mut stack = Stack::new(&root, if hil { "hil" } else { "sil" })?;
     let python = root.join(".venv/bin/python");
     if hil
@@ -652,7 +632,6 @@ mod tests {
     #[ignore = "requires release SIL stack, GPU and scene assets"]
     fn daemon_restart_preserves_receipts_and_recovers_airborne_mission() {
         let root = super::super::target::workspace_root();
-        let _lock = claim_environment(&root).unwrap();
         let release = root.join("target/release");
         let prefix = tempfile::Builder::new()
             .prefix("sil-")

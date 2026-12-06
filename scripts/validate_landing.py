@@ -18,7 +18,7 @@ from PIL import Image
 from firefly_ipc.messages import DownImageMessage, OdomMessage, TraceContext, LogMessage
 from firefly_mujoco.scene import resolve
 from firefly_workspace import workspace_root
-from firefly_workspace.process import ManagedProcess, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
     args = parser.parse_args()
     root = workspace_root(Path(__file__))
     args.output.mkdir(parents=True, exist_ok=False)
-    with isolated_run(root):
+    with archive_session(root):
         env = {**os.environ, "RUST_LOG": "info"}
         recorder = ManagedProcess([str(root/"target/release/mimir")], cwd=root, env=env)
         render = None

@@ -1,4 +1,4 @@
-"""使用本地子进程验证所有权、退出回收和运行互斥。"""
+"""使用本地子进程验证输出归档和退出回收。"""
 
 import os
 import json
@@ -10,56 +10,29 @@ import threading
 
 import pytest
 
-from firefly_workspace.process import ManagedProcess, active_processes, isolated_run
+from firefly_workspace.process import ManagedProcess, archive_session
 
 
-@pytest.mark.parametrize("entry", ["firefly-sim", "mimir",
-                                  "firefly_sim.main"])
-def test_stop_reaps_child_and_output_thread(tmp_path, entry):
-    if entry.startswith("firefly_sim."):
-        package = tmp_path / "firefly_sim"
-        package.mkdir()
-        (package / "__init__.py").write_text("")
-        script = package / (entry.rsplit(".", 1)[1] + ".py")
-        command = [sys.executable, "-m", entry]
-    else:
-        script = tmp_path / entry
-        command = [sys.executable, str(script)]
-    script.write_text("""import signal, sys
+def test_stop_reaps_child_and_output_thread(tmp_path):
+    command = [sys.executable, "-c", """import signal, sys
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 print('ready', flush=True)
 signal.pause()
-""")
+"""]
     ready = threading.Event()
     child = ManagedProcess(command, cwd=tmp_path, env=dict(os.environ),
                            on_line=lambda line: ready.set())
     try:
         assert ready.wait(timeout=5.)
-        assert child.pid in active_processes(tmp_path)
-        with pytest.raises(RuntimeError, match="already running"):
-            with isolated_run(tmp_path):
-                pytest.fail("must refuse an occupied repository")
     finally:
         assert child.stop() == 0
     assert child.process.stdout.closed
     assert not child.reader.is_alive()
-    assert child.pid not in active_processes(tmp_path)
     assert child.stop() == 0
 
 
-def test_exclusive_run_releases_lock_on_failure(tmp_path):
-    with pytest.raises(ValueError):
-        with isolated_run(tmp_path):
-            with pytest.raises(BlockingIOError):
-                with isolated_run(tmp_path):
-                    pytest.fail("must refuse overlapping runs")
-            raise ValueError("failed run")
-    with isolated_run(tmp_path):
-        pass
-
-
 def test_managed_run_captures_both_streams_and_preserves_child_identity(tmp_path):
-    with isolated_run(tmp_path):
+    with archive_session(tmp_path):
         command = [sys.executable, "-c", (
             "import os, sys\n"
             "print('recording: ' + os.environ['FIREFLY_RUN_DIR'])\n"
