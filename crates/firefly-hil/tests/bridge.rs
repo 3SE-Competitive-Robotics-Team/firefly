@@ -222,20 +222,11 @@ fn image_ports_allow_native_consumers_to_start_before_the_bridge() {
 fn cif_chunks_preserve_pixels_and_interleaved_imu_wakes_consumers() {
     let node = create_node().unwrap();
     let prefix = prefix("images");
+    let mut ingress = SensorIngress::open(&node, &prefix).unwrap();
     let down =
         Subscriber::<DownImageMessage>::with_topic(&node, &format!("{prefix}/CameraDown")).unwrap();
-    let imu = Subscriber::<ImuMessage>::with_options(
-        &node,
-        &format!("{prefix}/Imu"),
-        SubscriberOptions {
-            buffer_size: 128,
-            service_max_buffer_size: Some(128),
-            max_publishers: Some(2),
-        },
-    )
-    .unwrap();
+    let imu = Subscriber::<ImuMessage>::with_topic(&node, &format!("{prefix}/Imu")).unwrap();
     let events = TopicListener::with_topic(&node, &format!("{prefix}/Imu")).unwrap();
-    let mut ingress = SensorIngress::open(&node, &prefix).unwrap();
     let pixels: Vec<u8> = (0..DOWN_SIZE).map(|i| (i % 251) as u8).collect();
     let chunks: Vec<Message> = pixels
         .chunks(IMAGE_CHUNK_DATA_MAX)

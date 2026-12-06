@@ -791,15 +791,16 @@ mod tests {
 
     #[test]
     fn disk_pressure_resumes_with_a_new_indexed_segment_and_fails_completeness() {
-        let (root, run) =
-            test_run("keep_free_bytes = 0\nmax_bytes = 16777216\ncleanup_bytes = 12582912\n");
+        let (root, run) = test_run(
+            "keep_free_bytes = 0\nmax_bytes = 16777216\ncleanup_bytes = 12582912\nrrd_segment_bytes = 4194304\n",
+        );
         let mut competing = run.rrd_segment().unwrap();
         competing.reserve(16 * 1024 * 1024 - 384 * 1024).unwrap();
         let path = run.path().to_owned();
         let mut archive = Archive::in_run(Options::default(), run).unwrap();
         assert!(archive.segments.lost_data());
         competing.discard().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1050));
+        std::thread::sleep(crate::segments::RETRY_PERIOD);
         archive
             .log("test", 7., wall_time_ns(), "recovered", "INFO")
             .unwrap();

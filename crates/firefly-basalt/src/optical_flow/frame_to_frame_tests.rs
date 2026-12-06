@@ -102,6 +102,7 @@ fn surviving_left_tracks_recover_depth_after_right_eye_occlusion() {
         optical_flow_levels: 1,
         optical_flow_detection_grid_size: 20,
         optical_flow_rematch_stereo: true,
+        optical_flow_skip_frames: 1,
         ..VioConfig::default()
     };
     let mut tracker = FrameToFrameOpticalFlow::<crate::optical_flow::patterns::Pattern50, 52>::new(
@@ -125,6 +126,9 @@ fn surviving_left_tracks_recover_depth_after_right_eye_occlusion() {
 
 #[test]
 fn all_three_tracking_modes_and_queues_match_cpp() {
+    let reference_config =
+        VioConfig::from_reader(include_bytes!("../../tests/reference/vio_config.json").as_slice())
+            .unwrap();
     for mode in ["frame_to_frame", "patch", "multiscale_frame_to_frame"] {
         for cameras in if mode == "multiscale_frame_to_frame" {
             2..=3
@@ -135,7 +139,8 @@ fn all_three_tracking_modes_and_queues_match_cpp() {
             let config = VioConfig {
                 optical_flow_type: mode.into(),
                 optical_flow_skip_frames: 2,
-                ..VioConfig::default()
+                optical_flow_rematch_stereo: false,
+                ..reference_config.clone()
             };
             let tracker = OpticalFlowFactory::create(&config, &calibration).unwrap();
             let reference: serde_json::Value = serde_json::from_str(
@@ -233,10 +238,12 @@ fn factory_supports_every_original_pattern_and_propagates_termination() {
 #[test]
 fn worker_connects_backend_queue_and_reports_processing_errors() {
     let calibration = calibration(2);
+    let config = VioConfig {
+        optical_flow_skip_frames: 1,
+        ..Default::default()
+    };
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let tracker =
-        OpticalFlowFactory::create_with_output(&VioConfig::default(), &calibration, sender)
-            .unwrap();
+    let tracker = OpticalFlowFactory::create_with_output(&config, &calibration, sender).unwrap();
     tracker.input_queue().send(Some(input(2, 0))).unwrap();
     tracker.input_queue().send(Some(input(2, 1))).unwrap();
     tracker.input_queue().send(None).unwrap();

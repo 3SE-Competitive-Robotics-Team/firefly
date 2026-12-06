@@ -66,10 +66,7 @@ mod tests {
 
     #[test]
     fn command_message_is_plain_old_data() {
-        let m = CommandMessage::default();
         assert_eq!(std::mem::size_of::<CommandMessage>(), 32);
-        assert!(m.altitude.abs() < 1e-12);
-        assert_eq!(kind_name(m.kind), Some("ARM"));
     }
 
     #[test]

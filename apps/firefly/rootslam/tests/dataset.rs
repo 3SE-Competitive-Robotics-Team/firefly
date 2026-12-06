@@ -111,6 +111,7 @@ fn full_image_imu_pipeline_outputs_states_and_shuts_down() {
     }));
     let config = VioConfig {
         optical_flow_skip_frames: 1,
+        vio_enforce_realtime: false,
         ..VioConfig::default()
     };
     let mut estimator = VioEstimatorFactory::create(

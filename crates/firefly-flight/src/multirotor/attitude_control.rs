@@ -268,6 +268,8 @@ mod tests {
         attitude_control.set_proportional_gain(Vector3f::new(6.5, 6.5, 2.8), 0.4);
         attitude_control.set_rate_limit(Vector3f::new(10.0, 10.0, 10.0));
         attitude_control.set_ref_model_frequency(10.0);
+        attitude_control.set_feed_forward_gain(1.0);
+        attitude_control.set_feed_forward_limit(0.0);
         attitude_control
     }
 
@@ -292,8 +294,10 @@ mod tests {
 
     #[test]
     fn all_zero_case() {
-        let attitude_control = AttitudeControl::default();
-        let rate_setpoint = attitude_control.update(Quatf::identity());
+        let mut attitude_control = feedforward_controller();
+        let heading = quat_from_rotation_vector(Vector3f::new(0., 0., 0.6));
+        attitude_control.update_reference(heading, 0., -1.);
+        let rate_setpoint = attitude_control.update(heading);
         assert_near(rate_setpoint.norm(), 0.0, 1e-12);
     }
 

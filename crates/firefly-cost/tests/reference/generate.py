@@ -49,8 +49,8 @@ struct ConstraintPoints {
   }
 };
 struct Peer {
-  int drone_id = 1;
-  double start_time = 0.15, duration = 1.4, des_clearance = 0.45;
+  int drone_id;
+  double start_time, duration, des_clearance;
   poly_traj::Trajectory traj;
 };
 struct PolyTrajOptimizer {
@@ -81,15 +81,6 @@ int main() {
   Eigen::MatrixXd waypoints(3,2);
   waypoints << 1.5,2.8, 0.8,1.5, 0.3,0.6;
   Eigen::VectorXd durations(3); durations << 0.8,1.0,1.2;
-  Eigen::Matrix3d peer_start = Eigen::Matrix3d::Zero(), peer_end = Eigen::Matrix3d::Zero();
-  peer_start.col(0) << 1.8,0.9,0.4;
-  peer_start.col(1) << 0.2,-0.1,0.05;
-  peer_end.col(0) << 2.1,1.1,0.5;
-  peer_end.col(1) << 0.3,0.1,-0.05;
-  poly_traj::MinJerkOpt peer_opt;
-  peer_opt.reset(peer_start,peer_end,1);
-  Eigen::VectorXd peer_time(1); peer_time << 1.4;
-  peer_opt.generate(Eigen::MatrixXd(3,0),peer_time);
   for (int variant=0; variant<3; ++variant) {
     PolyTrajOptimizer opt;
     opt.touch_goal_ = variant == 1;
@@ -97,8 +88,6 @@ int main() {
       opt.max_vel_ = opt.max_acc_ = opt.max_jer_ = 1e9;
       opt.obs_clearance_ = opt.obs_clearance_soft_ = -100;
     }
-    opt.peers.push_back(Peer()); opt.peers[0].traj=peer_opt.getTraj();
-    opt.min_ellip_dist2_.resize(1,1e100);
     opt.cps_.points.resize(3,16);
     opt.cps_.base_point.resize(16); opt.cps_.direction.resize(16);
     for (int index=0; index<16; ++index) {
@@ -109,9 +98,9 @@ int main() {
     opt.jerkOpt_.reset(start,end,3); opt.jerkOpt_.generate(waypoints,durations);
     std::cout << "TERMS\n";
     dump(opt.jerkOpt_.get_b());
-    for (int term=0; term<5; ++term) {
+    for (int term=0; term<4; ++term) {
       opt.wei_obs_=term==1?2.3:0; opt.wei_obs_soft_=term==1?0.7:0;
-      opt.wei_swarm_mod_=term==2?1.7:0; opt.wei_feas_=term==3?0.3:0; opt.wei_sqrvar_=term==4?0.8:0;
+      opt.wei_feas_=term==2?0.3:0; opt.wei_sqrvar_=term==3?0.8:0;
       double cost=0;
       Eigen::VectorXd grad_time(3);
       opt.jerkOpt_.initGradCost(grad_time,cost);
@@ -130,7 +119,7 @@ int main() {
       dump(grad_points); dump(grad_time);
     }
     std::cout << "CALLBACK\n";
-    opt.wei_obs_=2.3; opt.wei_obs_soft_=0.7; opt.wei_swarm_mod_=1.7;
+    opt.wei_obs_=2.3; opt.wei_obs_soft_=0.7;
     opt.wei_feas_=0.3; opt.wei_sqrvar_=0.8;
     opt.jerkOpt_.generate(waypoints,durations);
     double smoothness=0;

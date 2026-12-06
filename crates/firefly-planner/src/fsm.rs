@@ -363,7 +363,6 @@ mod tests {
     use super::*;
     use crate::{ManagerOptions, Planner, PlannerConfig};
     use firefly_map::GridMapBuilder;
-    use firefly_trajectory::{Endpoint, MincoBuilder, SolverOrder};
     use nalgebra::Point3;
 
     fn measured() -> State {
@@ -375,13 +374,20 @@ mod tests {
     }
     fn fsm() -> ReplanFsm {
         let planner = Planner::new(
-            PlannerConfig::default(),
+            PlannerConfig {
+                drone_id: 0,
+                ..Default::default()
+            },
             GridMapBuilder::new(0.5, [16, 16, 12]).build().unwrap(),
         );
         ReplanFsm::new(
             PlannerManager::with_planner(
                 planner,
-                ManagerOptions::default(),
+                ManagerOptions {
+                    replan_thresh: 0.5,
+                    emergency_recover_speed: 0.2,
+                    ..Default::default()
+                },
                 measured().position.coords,
                 Vector3::new(5.0, 1.0, 1.0),
             )
@@ -434,11 +440,16 @@ mod tests {
         let mut fsm = fsm();
         start(&mut fsm);
         let id = fsm.manager.traj_id();
-        let report = fsm.exec_tick(1.04, Some(measured()));
+        let after_threshold =
+            fsm.manager.local().unwrap().start_time + fsm.manager.options.replan_thresh + 0.01;
+        let report = fsm.exec_tick(after_threshold, Some(measured()));
         assert!(!report.replanned);
         assert_eq!(fsm.state(), ExecState::ReplanTraj);
         assert_eq!(fsm.manager.traj_id(), id);
-        assert!(fsm.exec_tick(1.05, Some(measured())).replanned);
+        assert!(
+            fsm.exec_tick(after_threshold + 0.01, Some(measured()))
+                .replanned
+        );
         assert_eq!(fsm.state(), ExecState::ExecTraj);
         assert_eq!(fsm.manager.traj_id(), id + 1);
     }
@@ -453,30 +464,6 @@ mod tests {
         assert_eq!(fsm.manager.local().unwrap().traj_id, id);
         assert!(fsm.exec_tick(0.21, Some(measured())).replanned);
         assert_eq!(fsm.manager.traj_id(), id + 1);
-    }
-    #[test]
-    fn first_generation_retries_ten_times_then_uses_random_initialization() {
-        let mut fsm = fsm();
-        let endpoint = Endpoint {
-            position: measured().position.coords,
-            velocity: Vector3::zeros(),
-            acceleration: Vector3::zeros(),
-        };
-        let peer = MincoBuilder::new(SolverOrder::MinimumJerk, endpoint, endpoint)
-            .build(&[], &[30.0])
-            .unwrap()
-            .solve()
-            .unwrap();
-        fsm.manager.register_swarm_traj(1, peer, 0.0, 0.5);
-        fsm.set_goal(0.0, Some(measured()), Vector3::new(5.0, 1.0, 1.0))
-            .unwrap();
-        let _ = fsm.exec_tick(0.0, Some(measured()));
-        let _ = fsm.exec_tick(0.01, Some(measured()));
-        assert!(!fsm.exec_tick(0.02, Some(measured())).replanned);
-        assert_eq!(fsm.state(), ExecState::SequentialStart);
-        assert_eq!(fsm.manager.consecutive_failures, 10);
-        assert!(!fsm.exec_tick(0.03, Some(measured())).replanned);
-        assert_eq!(fsm.manager.consecutive_failures, 20);
     }
     #[test]
     fn emergency_transition_and_recovery_take_separate_callbacks() {

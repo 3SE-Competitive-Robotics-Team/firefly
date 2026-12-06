@@ -64,11 +64,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_paper_drift_threshold() {
-        let options = CorrectionOptions::default();
-        assert!((options.commit_translation - 0.1).abs() < 1e-12);
-        assert!((options.commit_rotation - 1_f64.to_radians()).abs() < 1e-12);
-        assert!(options.validate().is_ok());
+    fn rejects_negative_commit_threshold() {
+        CorrectionOptions::default().validate().unwrap();
         assert!(
             CorrectionOptions {
                 commit_translation: -1.,
@@ -80,8 +77,11 @@ mod tests {
     }
 
     #[test]
-    fn commit_needs_paper_threshold_in_translation_or_rotation() {
-        let options = CorrectionOptions::default();
+    fn commit_needs_threshold_in_translation_or_rotation() {
+        let options = CorrectionOptions {
+            commit_translation: 0.1,
+            commit_rotation: 1_f64.to_radians(),
+        };
         let base = map_from_body([0.; 3], [0., 0., 0., 1.]);
         assert!(!options.committed(&map_from_body([0.09, 0., 0.], [0., 0., 0., 1.]), &base));
         assert!(options.committed(&map_from_body([0.11, 0., 0.], [0., 0., 0., 1.]), &base));

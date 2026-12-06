@@ -366,7 +366,10 @@ mod tests {
 
     #[test]
     fn all_zero_case() {
-        let mut trajectory = VelocitySmoothing::default();
+        let mut trajectory = VelocitySmoothing::new(0., 0., 0.);
+        trajectory.set_max_jerk(4.);
+        trajectory.set_max_accel(2.);
+        trajectory.set_max_vel(1.);
         trajectory.update_durations(0.0);
         trajectory.update_traj(0.0, 1.0);
         assert_eq!(trajectory.total_time(), 0.0);
@@ -378,7 +381,7 @@ mod tests {
 
     #[test]
     fn division_by_zero_is_safe() {
-        let mut trajectory = VelocitySmoothing::default();
+        let mut trajectory = VelocitySmoothing::new(0., 0., 0.);
         trajectory.set_max_jerk(0.0);
         trajectory.set_max_accel(0.0);
         trajectory.set_max_vel(1.0);

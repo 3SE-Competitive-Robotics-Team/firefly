@@ -129,8 +129,8 @@ fn archives_roundtrip_the_selected_preconditioner() {
     use firefly_rootslam_mapping::{
         global_optimization::Preconditioner, global_problem::ReplayResult,
     };
-    let (map, calibration, options) = scene();
-    assert_eq!(options.preconditioner, Preconditioner::ClusterJacobi);
+    let (map, calibration, mut options) = scene();
+    options.preconditioner = Preconditioner::ClusterJacobi;
     let problem = GlobalProblem::capture(&map, &calibration, &options).unwrap();
     let result = optimize_global(&map, &calibration, &options).unwrap();
     let result = ReplayResult::from_result(&result, options);

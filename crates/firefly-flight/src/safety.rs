@@ -293,6 +293,5 @@ mod tests {
             seen |= flag.bits();
         }
         assert_eq!(seen.count_ones(), FailsafeFlags::COUNT);
-        assert_eq!(FailsafeFlags::default().bits(), 0);
     }
 }

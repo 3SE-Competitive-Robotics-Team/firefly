@@ -100,12 +100,10 @@ pub(crate) fn validate(config: &Config) -> firefly_error::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn shipped_defaults_use_quantized_npu_and_validate_measured_mounting() {
+    fn shipped_config_is_valid_and_invalid_mounting_is_rejected() {
         let mut config: Config =
             toml::from_str(include_str!("../../../../configs/landing.toml")).unwrap();
         validate(&config).unwrap();
-        assert_eq!(config.backend, model::Backend::Viplite);
-        assert_eq!(config.camera_position, [-0.03, 0., 0.]);
         config.camera_rotation_xyzw = [0.; 4];
         assert!(validate(&config).is_err());
         assert!(toml::from_str::<Config>("unknown=1").is_err());

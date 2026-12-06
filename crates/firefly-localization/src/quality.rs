@@ -68,14 +68,18 @@ mod tests {
     use super::*;
     #[test]
     fn delayed_repeated_and_inconsistent_observations_remain_diagnostic() {
-        let o = QualityOptions::default();
+        let o = QualityOptions {
+            max_visual_age: 2.,
+            max_position_disagreement: 0.4,
+        };
         let mut q = Quality::default();
         assert!(!q.status(1., &o).recent_consistent);
         q.observe(1., 0.1);
-        assert!(q.status(2., &o).recent_consistent);
-        assert!(!q.status(4.01, &o).recent_consistent);
+        let expiry = 1. + o.max_visual_age;
+        assert!(q.status(expiry, &o).recent_consistent);
+        assert!(!q.status(expiry + 0.01, &o).recent_consistent);
         q.observe(1., 0.);
-        assert!(!q.status(4.01, &o).recent_consistent);
+        assert!(!q.status(expiry + 0.01, &o).recent_consistent);
         q.observe(5., 0.6);
         assert!(!q.status(5.1, &o).recent_consistent);
         q.observe(6., 0.1);

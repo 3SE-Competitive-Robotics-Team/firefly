@@ -942,19 +942,17 @@ mod tests {
 
     #[test]
     fn hold_restores_height_after_vertical_displacement() {
-        let mut fsm = FlightFsm::new(FsmParams::default());
-        let mut state = QuadState::default();
-        fsm.update(0.001, &state, None, ok_health());
-        fsm.command(Command::Arm, ok_health(), &state).unwrap();
-        fsm.command(Command::Takeoff { altitude: 1.0 }, ok_health(), &state)
-            .unwrap();
-        state.position.z = 1.0;
-        fsm.update(0.001, &state, None, ok_health());
-        assert_eq!(fsm.state(), FlightState::Hold);
-        for height in [0.7, 1.3, 0.9] {
-            state.position.z = height;
-            let out = fsm.update(0.001, &state, None, ok_health());
-            assert!((out.setpoint.position.z - 1.0).abs() < 1e-6);
+        let mut rig = Rig::new();
+        let target = rig.state.position.z + 1.;
+        rig.cmd(Command::Arm).unwrap();
+        rig.cmd(Command::Takeoff { altitude: 1. }).unwrap();
+        rig.state.position.z = target;
+        rig.tick();
+        assert_eq!(rig.fsm.state(), FlightState::Hold);
+        for displacement in [-0.3, 0.3, -0.1] {
+            rig.state.position.z = target + displacement;
+            let out = rig.fsm.update(DT, &rig.state, None, ok_health());
+            assert!((out.setpoint.position.z - target).abs() < 1e-6);
         }
     }
 
@@ -986,7 +984,32 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             let mut rig = Self {
-                fsm: FlightFsm::new(FsmParams::default()),
+                fsm: FlightFsm::new(FsmParams {
+                    min_takeoff_altitude: 0.15,
+                    max_takeoff_altitude: 3.,
+                    takeoff_climb_rate: 0.7,
+                    takeoff_accel: 1.2,
+                    takeoff_jerk: 3.5,
+                    takeoff_complete_frac: 0.08,
+                    takeoff_complete_climb_frac: 0.4,
+                    land_descent_rate: 0.45,
+                    land_accel: 0.9,
+                    land_jerk: 3.5,
+                    on_ground_altitude: 0.07,
+                    on_ground_velocity: 0.12,
+                    land_complete_hold: 0.8,
+                    reference_timeout: 0.6,
+                    precision: PrecisionParams {
+                        align_hold: 0.3,
+                        align_radius: 0.04,
+                        final_height: 0.25,
+                        final_timeout: 5.,
+                        target_timeout: 0.35,
+                        reacquire_timeout: 1.2,
+                        ..Default::default()
+                    },
+                    ..FsmParams::default()
+                }),
                 state: hovering(0.02),
             };
             let _ = rig.fsm.update(DT, &rig.state, None, ok_health());
@@ -1072,12 +1095,10 @@ mod tests {
 
     #[test]
     fn arm_in_air_is_rejected() {
-        let mut fsm = FlightFsm::new(FsmParams::default());
-        let ground = hovering(0.02);
-        let _ = fsm.update(DT, &ground, None, ok_health());
-        let air = hovering(1.0);
+        let mut rig = Rig::new();
+        rig.state.position.z += 2. * rig.fsm.params.on_ground_altitude;
         assert_eq!(
-            fsm.command(Command::Arm, ok_health(), &air),
+            rig.cmd(Command::Arm),
             Err(Reject::Arming(ArmingCheck::OnGround))
         );
     }
@@ -1089,7 +1110,8 @@ mod tests {
         let origin = rig.state.position;
         let yaw = crate::state::yaw_of(rig.state.attitude);
         rig.cmd(Command::Takeoff { altitude: 1.795 }).unwrap();
-        rig.state.position = origin + Vector3::new(0.2, -0.3, 1.795 * 0.91);
+        let within_tolerance = 1.795 * (1. - rig.fsm.params.takeoff_complete_frac / 2.);
+        rig.state.position = origin + Vector3::new(0.2, -0.3, within_tolerance);
         rig.state.attitude =
             nalgebra::UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw + 0.1);
         rig.state.velocity = Vector3::zeros();
@@ -1116,7 +1138,10 @@ mod tests {
         let before = rig.state.position.z;
         rig.tick();
         let step = rig.state.position.z - before;
-        assert!(step <= 0.6 * DT + 1e-6, "斜坡过陡：{step}");
+        assert!(
+            step <= rig.fsm.params.takeoff_climb_rate * DT + 1e-6,
+            "斜坡过陡：{step}"
+        );
 
         rig.ticks(1000);
         assert_eq!(rig.fsm.state(), FlightState::Hold);
@@ -1138,15 +1163,16 @@ mod tests {
     }
 
     #[test]
-    fn takeoff_without_altitude_uses_default() {
+    fn takeoff_without_altitude_uses_configured_height() {
         let mut rig = Rig::new();
+        let height = 1.3;
+        rig.fsm.params.takeoff_altitude = height;
         rig.cmd(Command::Arm).unwrap();
         rig.cmd(Command::Takeoff { altitude: 0.0 }).unwrap();
         rig.ticks(1000);
         assert_eq!(rig.fsm.state(), FlightState::Hold);
-        let default = FsmParams::default().takeoff_altitude;
         assert!(
-            (rig.fsm.altitude_above_origin(&rig.state) - default).abs() < 0.11,
+            (rig.fsm.altitude_above_origin(&rig.state) - height).abs() < 0.11,
             "缺省起飞高度 {:.3}",
             rig.fsm.altitude_above_origin(&rig.state)
         );
@@ -1155,6 +1181,8 @@ mod tests {
     #[test]
     fn takeoff_altitude_range_is_enforced() {
         let mut rig = Rig::new();
+        rig.fsm.params.min_takeoff_altitude = 0.20;
+        rig.fsm.params.max_takeoff_altitude = 2.0;
         rig.cmd(Command::Arm).unwrap();
         assert_eq!(
             rig.cmd(Command::Takeoff { altitude: 0.19 }),
@@ -1190,6 +1218,7 @@ mod tests {
     #[test]
     fn ordinary_land_restarts_confirmation_after_each_contact_veto() {
         let mut rig = Rig::new();
+        let hold_ticks = (rig.fsm.params.land_complete_hold / DT).round() as usize;
         rig.cmd(Command::Arm).unwrap();
         rig.cmd(Command::Land).unwrap();
         let grounded = Health {
@@ -1235,7 +1264,7 @@ mod tests {
             (0.02, -0.20, grounded),
             (0.02, 0.20, grounded),
         ] {
-            for _ in 0..120 {
+            for _ in 0..hold_ticks / 2 {
                 rig.fsm.update(DT, &rig.state, None, grounded);
             }
             rig.state.position.z = z;
@@ -1245,7 +1274,7 @@ mod tests {
             rig.state.position.z = 0.02;
             rig.state.velocity.z = 0.;
         }
-        for _ in 0..199 {
+        for _ in 0..hold_ticks - 1 {
             rig.fsm.update(DT, &rig.state, None, grounded);
         }
         assert_eq!(rig.fsm.state(), FlightState::Land);
@@ -1258,6 +1287,7 @@ mod tests {
     #[test]
     fn landing_requires_continuous_low_thrust_and_low_motion() {
         let mut rig = Rig::new();
+        let half_hold = (rig.fsm.params.land_complete_hold / (2. * DT)).round() as usize;
         rig.cmd(Command::Arm).unwrap();
         rig.state.position.z += 0.04;
         rig.cmd(Command::Land).unwrap();
@@ -1273,13 +1303,13 @@ mod tests {
         assert!(output.setpoint.position.z < rig.fsm.origin_z.expect("initialized origin"));
         assert!(output.setpoint.velocity.z < 0.0);
 
-        for _ in 0..100 {
+        for _ in 0..half_hold {
             rig.fsm.update(DT, &rig.state, None, ok_health());
         }
         rig.state.velocity.x = 0.3;
         rig.fsm.update(DT, &rig.state, None, ok_health());
         rig.state.velocity.x = 0.0;
-        for _ in 0..100 {
+        for _ in 0..half_hold {
             rig.fsm.update(DT, &rig.state, None, ok_health());
         }
         assert_eq!(
@@ -1288,7 +1318,7 @@ mod tests {
             "motion resets contact confirmation"
         );
         rig.fsm.update(DT, &rig.state, None, hovering);
-        for _ in 0..100 {
+        for _ in 0..half_hold {
             rig.fsm.update(DT, &rig.state, None, ok_health());
         }
         assert_eq!(
@@ -1296,7 +1326,7 @@ mod tests {
             FlightState::Land,
             "thrust resets contact confirmation"
         );
-        for _ in 0..102 {
+        for _ in 0..half_hold + 2 {
             rig.fsm.update(DT, &rig.state, None, ok_health());
         }
         assert_eq!(rig.fsm.state(), FlightState::Disarmed);
@@ -1371,7 +1401,7 @@ mod tests {
         assert_eq!(event, Event::FailsafeReferenceLost);
         assert!(out.flags.contains(FailsafeFlags::REFERENCE_LOST));
         assert_eq!(out.failsafe, FailsafeAction::Hold);
-        let timeout = FsmParams::default().reference_timeout;
+        let timeout = rig.fsm.params.reference_timeout;
         assert!(
             (ticks as f32 * DT - timeout).abs() <= DT,
             "失联判定用了 {:.3} s，期望 {timeout} s",

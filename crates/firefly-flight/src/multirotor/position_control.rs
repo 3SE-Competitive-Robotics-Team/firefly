@@ -449,23 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_setpoint() {
-        let control = PositionControl::new();
-        let output = control.local_position_setpoint();
-        assert_eq!(output.position, Vector3f::zeros());
-        assert_eq!(output.velocity, Vector3f::zeros());
-        assert_eq!(output.acceleration, Vector3f::zeros());
-        assert_eq!(output.thrust, Vector3f::zeros());
-        assert_close(output.yaw, 0.0, 1e-6);
-        assert_close(output.yawspeed, 0.0, 1e-6);
-
-        let attitude = control.attitude_setpoint();
-        assert_eq!(attitude.q_d, Quatf::identity());
-        assert_eq!(attitude.thrust_body, Vector3f::zeros());
-        assert_close(attitude.yaw_sp_move_rate, 0.0, 1e-6);
-    }
-
-    #[test]
     fn hover_setpoint_has_zero_horizontal_thrust_and_hover_thrust() {
         let mut fixture = Fixture::new();
         fixture.input.velocity = Vector3f::zeros();

@@ -29,10 +29,16 @@ fn disconnected_solver_retires_the_lane_and_never_resubmits() {
 fn fsm() -> ReplanFsm {
     let manager = PlannerManager::with_planner(
         Planner::new(
-            PlannerConfig::default(),
+            PlannerConfig {
+                drone_id: 0,
+                ..Default::default()
+            },
             GridMapBuilder::new(0.25, [40, 40, 16]).build().unwrap(),
         ),
-        ManagerOptions::default(),
+        ManagerOptions {
+            emergency_time: 1.0,
+            ..Default::default()
+        },
         state().position.coords,
         Vector3::new(4., 1., 1.),
     )
@@ -179,15 +185,6 @@ fn moving_window_revalidates_coverage_and_preserves_time_origin() {
             assert_eq!(fsm.manager.local().unwrap().start_time, 0.);
         }
     }
-}
-
-#[test]
-fn changed_peer_rejects_result() {
-    let mut fsm = fsm();
-    let result = completion(&fsm);
-    let peer = result.candidate.as_ref().unwrap().0.traj.clone();
-    fsm.manager.register_swarm_traj(1, peer, 0., 0.5);
-    assert!(!adopt(result, &mut fsm, 0.01, Some(state())));
 }
 
 #[test]

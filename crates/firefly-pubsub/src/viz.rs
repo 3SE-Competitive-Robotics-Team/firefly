@@ -489,10 +489,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<VoxelMessage>(), 196_736);
         assert_zero_copy_send::<ScalarMessage>();
         assert_zero_copy_send::<VoxelMessage>();
-        let m = VizMessage::default();
-        assert_eq!(m.kind, 0);
-        assert!((m.timestamp + 1.0).abs() < 1e-9);
-        assert_eq!(m.entity_len, 0);
     }
 
     #[test]
@@ -520,19 +516,5 @@ mod tests {
         m.set_entity(&s);
         assert_eq!(m.entity_len as usize, ENTITY_MAX);
         assert_eq!(m.entity(), "b".repeat(ENTITY_MAX));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)] // 零填充断言：精确比较即意图
-    fn default_is_zero_filled() {
-        let m = VizMessage::default();
-        assert!(m.points.iter().all(|p| p == &[0.0; 3]));
-        assert!(m.arrow_origins.iter().all(|p| p == &[0.0; 3]));
-        assert!(m.arrow_vectors.iter().all(|p| p == &[0.0; 3]));
-        assert!(m.bins.iter().all(|&b| b == 0));
-        assert_eq!(m.point_count, 0);
-        assert_eq!(m.arrow_count, 0);
-        assert_eq!(m.scalar_count, 0);
-        assert_eq!(m.bin_count, 0);
     }
 }

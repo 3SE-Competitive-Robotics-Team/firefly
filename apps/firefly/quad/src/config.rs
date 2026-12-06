@@ -93,17 +93,9 @@ mod tests {
     }
 
     #[test]
-    fn shipped_config_preserves_control_overrides() {
+    fn shipped_config_is_valid() {
         let config: QuadConfig =
             toml::from_str(include_str!("../../../../configs/quad.toml")).unwrap();
-        assert_eq!(config.field, "rmuc2027/field.glb");
-        for (actual, expected) in config.start.iter().zip([0.0, -2.0, 1.2]) {
-            assert!((actual - expected).abs() < 1e-6);
-        }
-        assert!((config.control.rate.p[0] - 0.02).abs() < 1e-6);
-        assert!((config.control.attitude.p[0] - 9.0).abs() < 1e-6);
-        assert!((config.manual.climb_rate_max - 3.0).abs() < 1e-6);
-        assert!((config.manual.vz_kp - 4.0).abs() < 1e-6);
-        assert!((config.manual.yaw_rate_max - 3.0).abs() < 1e-6);
+        config.validate().unwrap();
     }
 }

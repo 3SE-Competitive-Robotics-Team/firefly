@@ -915,14 +915,21 @@ mod tests {
         assert!((result.trajectory.eval(t).position - goal.position).norm() < 1e-6);
     }
 
-    fn wall_scenario(config: PlannerConfig) -> (Planner, State, Point3<f64>) {
+    fn wall_scenario(use_multitopology_trajs: bool) -> (Planner, State, Point3<f64>) {
         let mut map = GridMapBuilder::new(0.1, [100, 100, 100]).build().unwrap();
         for y in 0..100 {
             for z in 0..15 {
                 map.set_state([45, y, z], VoxelState::Occupied);
             }
         }
-        let planner = Planner::new(config, map);
+        let planner = Planner::new(
+            PlannerConfig {
+                planning_distance: 7.5,
+                use_multitopology_trajs,
+                ..Default::default()
+            },
+            map,
+        );
         let start = State {
             position: Point3::new(0.5, 0.5, 0.5),
             velocity: Vector3::zeros(),
@@ -934,7 +941,7 @@ mod tests {
 
     #[test]
     fn rebound_escapes_wall() {
-        let (mut planner, start, goal) = wall_scenario(PlannerConfig::default());
+        let (mut planner, start, goal) = wall_scenario(false);
         let start_endpoint = Endpoint {
             position: start.position.coords,
             velocity: start.velocity,
@@ -983,11 +990,7 @@ mod tests {
 
     #[test]
     fn rebound_with_multitopology_escapes_wall() {
-        let config = PlannerConfig {
-            use_multitopology_trajs: true,
-            ..PlannerConfig::default()
-        };
-        let (mut planner, start, goal) = wall_scenario(config);
+        let (mut planner, start, goal) = wall_scenario(true);
         let start_endpoint = Endpoint {
             position: start.position.coords,
             velocity: start.velocity,

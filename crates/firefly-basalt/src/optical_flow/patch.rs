@@ -426,11 +426,8 @@ mod tests {
     }
 
     #[test]
-    fn default_black_and_constant_patch_semantics() {
+    fn black_and_constant_patch_semantics() {
         type Patch = OpticalFlowPatch<f64, Pattern52, 52>;
-        let default = Patch::default();
-        assert!(!default.valid);
-        assert_eq!(default.mean, 0.0);
         let pos = Vector2::new(16.0, 16.0);
         let black = vec![0_u16; 32 * 32];
         let black_image = Image::new(&black, 32, 32, 32);

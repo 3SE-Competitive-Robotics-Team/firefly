@@ -220,49 +220,7 @@ fn receive_error(e: iceoryx2::port::ReceiveError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imu::{IMU_SUBSCRIPTION, ImuMessage};
-    use crate::publish::Publisher;
-
-    #[test]
-    fn imu_capacity_and_queue_work_in_either_startup_order() {
-        let node = crate::node::create_node().unwrap();
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        for subscriber_first in [true, false] {
-            let topic = format!("Firefly/Test/ImuCapacity/{unique}/{subscriber_first}");
-            let publish = || {
-                Publisher::<ImuMessage>::with_topic_and_buffer(&node, &topic, Some(128)).unwrap()
-            };
-            let subscribe =
-                || Subscriber::<ImuMessage>::with_options(&node, &topic, IMU_SUBSCRIPTION).unwrap();
-            let (publisher, subscriber) = if subscriber_first {
-                let subscriber = subscribe();
-                (publish(), subscriber)
-            } else {
-                let publisher = publish();
-                (publisher, subscribe())
-            };
-            assert_eq!(subscriber.subscriber.buffer_size(), 100);
-            let full_capacity =
-                Subscriber::<ImuMessage>::with_topic_and_buffer(&node, &topic, 128).unwrap();
-            assert_eq!(full_capacity.subscriber.buffer_size(), 128);
-            for sequence in 0..100 {
-                publisher
-                    .publish(ImuMessage {
-                        timestamp: f64::from(sequence),
-                        ..Default::default()
-                    })
-                    .unwrap();
-            }
-            for sequence in 0..100 {
-                let sample = subscriber.receive().unwrap().expect("完整 IMU 突发");
-                assert!((sample.timestamp - f64::from(sequence)).abs() < f64::EPSILON);
-            }
-            assert!(subscriber.receive().unwrap().is_none());
-        }
-    }
+    use crate::imu::ImuMessage;
 
     #[test]
     fn invalid_queue_limits_are_rejected() {

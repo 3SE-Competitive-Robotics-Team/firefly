@@ -84,28 +84,38 @@ fn snapshot(map: &GridMap) -> Vec<f64> {
     values
 }
 
+fn reference_parameters(variant: i32) -> MappingParameters {
+    MappingParameters {
+        resolution: 0.5,
+        local_update_range: [2.0, 2.0, 1.5],
+        obstacles_inflation: 0.5,
+        fx: 2.0,
+        fy: 3.0,
+        cx: 1.0,
+        cy: 1.0,
+        use_depth_filter: variant == 1,
+        depth_filter_margin: i32::from(variant == 1),
+        depth_filter_mindist: 0.2,
+        k_depth_scaling_factor: 1000.0,
+        skip_pixel: if variant == 2 { 2 } else { 1 },
+        fading_time: 0.25,
+        p_hit: 0.70,
+        p_miss: 0.35,
+        p_min: 0.12,
+        p_max: 0.97,
+        p_occ: 0.80,
+        occupied_max_age: None,
+        odom_depth_timeout: 1.0,
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned upstream C++ oracle built by tests/reference/generate.py"]
 fn cpp_local_mapping_matches_each_update() {
     let binary =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ego-map-reference");
     for variant in 0..3 {
-        let config = MappingParameters {
-            resolution: 0.5,
-            local_update_range: [2.0, 2.0, 1.5],
-            obstacles_inflation: 0.5,
-            fx: 2.0,
-            fy: 3.0,
-            cx: 1.0,
-            cy: 1.0,
-            use_depth_filter: variant == 1,
-            depth_filter_margin: i32::from(variant == 1),
-            depth_filter_mindist: 0.2,
-            k_depth_scaling_factor: 1000.0,
-            skip_pixel: if variant == 2 { 2 } else { 1 },
-            fading_time: 0.25,
-            ..MappingParameters::default()
-        };
+        let config = reference_parameters(variant);
         let output = crate::GridMapBuilder::new(config.resolution, [8; 3])
             .build()
             .unwrap();

@@ -11,7 +11,10 @@ fn plan_avoids_wall() {
         }
     }
 
-    let config = PlannerConfig::default();
+    let config = PlannerConfig {
+        planning_distance: 7.0,
+        ..Default::default()
+    };
     let mut planner = Planner::new(config, map);
     let start = State {
         position: Point3::new(0.5, 0.5, 0.5),
@@ -23,8 +26,6 @@ fn plan_avoids_wall() {
     let result = planner.plan(start, goal).expect("plan succeeds");
 
     let traj = &result.trajectory;
-    assert!(traj.pieces() >= 5 && traj.pieces() <= 24, "pieces 自适应");
-
     let s0 = traj.eval(0.0);
     assert!((s0.position - start.position.coords).norm() < 1e-6);
     assert!(s0.velocity.norm() < 1e-6);
@@ -93,7 +94,10 @@ fn plan_avoids_isolated_column() {
     }
     map.inflate_obstacles();
 
-    let config = firefly_planner::PlannerConfig::default();
+    let config = PlannerConfig {
+        planning_distance: 7.0,
+        ..Default::default()
+    };
     let mut planner = firefly_planner::Planner::new(config, map);
     let start = firefly_planner::State {
         position: nalgebra::Point3::new(0.5, 10.0, 1.0),

@@ -536,10 +536,33 @@ mod tests {
         }
     }
 
+    fn fusion_options() -> FusionOptions {
+        FusionOptions {
+            visual: GateProfile {
+                max_innovation_trans: 0.8,
+                max_innovation_rot: 0.2,
+                max_correction_trans: 0.4,
+                max_correction_rot: 0.15,
+            },
+            min_num_inliers: 20,
+            min_inlier_ratio: 0.2,
+            max_registration_error: 1.,
+            chi2_multiplier: 1.2,
+            p_init_rot: 0.004,
+            p_min_pos: 0.12,
+            p_init_pos: 0.02,
+            r_floor_rot: 1e-4,
+            r_floor_pos: 0.002,
+            process_noise_rot: 1e-6,
+            process_noise_pos: 2e-5,
+            ..FusionOptions::default()
+        }
+    }
+
     #[test]
     fn world_translation_is_corrected_independently_of_body_heading() {
         for heading in [0.0, 90.0, -90.0, 170.0] {
-            let mut f = FusionFilter::with_default();
+            let mut f = FusionFilter::new(fusion_options());
             let vio = pose(Vector3::zeros(), heading);
             f.predict(&vio);
             let mut observed = vio;
@@ -558,8 +581,8 @@ mod tests {
 
     #[test]
     fn changing_map_coordinates_preserves_filter_result() {
-        let mut a = FusionFilter::with_default();
-        let mut b = FusionFilter::with_default();
+        let mut a = FusionFilter::new(fusion_options());
+        let mut b = FusionFilter::new(fusion_options());
         let shift = RigidTransform::from_matrix(
             FrameId::MAP,
             FrameId::ODOM,
@@ -587,7 +610,7 @@ mod tests {
 
     #[test]
     fn invalid_information_does_not_change_nominal_or_covariance() {
-        let mut f = FusionFilter::with_default();
+        let mut f = FusionFilter::new(fusion_options());
         let p = *f.covariance();
         for bad in [f64::NAN, -1.0] {
             let mut h = Matrix6::identity();
@@ -603,21 +626,25 @@ mod tests {
 
     #[test]
     fn predict_enforces_p_floor() {
-        let mut f = FusionFilter::with_default();
+        let floor = 0.15;
+        let mut f = FusionFilter::new(FusionOptions {
+            p_min_pos: floor,
+            ..fusion_options()
+        });
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);
         let h_tight = Matrix6::identity() * 1000.0;
         let g = f.update(&t_vio, &obs(&Matrix4::identity(), &h_tight));
         assert!(matches!(g, RelocGate::Accepted { .. }));
-        assert!(f.covariance()[(3, 3)] < 0.25);
+        assert!(f.covariance()[(3, 3)] < floor);
         f.predict(&t_vio);
-        assert!((f.covariance()[(3, 3)] - 0.25).abs() < 1e-9);
-        assert!(f.covariance()[(0, 0)] < 0.01);
+        assert!((f.covariance()[(3, 3)] - floor).abs() < 1e-9);
+        assert!(f.covariance()[(0, 0)] < floor);
     }
 
     #[test]
     fn predict_grows_covariance() {
-        let mut f = FusionFilter::with_default();
+        let mut f = FusionFilter::new(fusion_options());
         let t0 = Matrix4::identity();
         f.predict(&t0);
         let p0 = *f.covariance();
@@ -632,13 +659,15 @@ mod tests {
         let opts = FusionOptions {
             process_noise_pos: 0.0,
             process_noise_pos_per_m: 0.04,
+            p_min_pos: 0.0,
             ..Default::default()
         };
         let mut f = FusionFilter::new(opts);
         f.predict(&Matrix4::identity());
+        let before = f.covariance()[(3, 3)];
         f.predict(&pose(Vector3::new(10.0, 0.0, 0.0), 0.0));
         let p = f.covariance()[(3, 3)];
-        assert!((p - 0.41).abs() < 1e-9);
+        assert!((p - before - 10.0 * 0.04).abs() < 1e-9);
     }
 
     #[test]
@@ -687,7 +716,10 @@ mod tests {
 
     #[test]
     fn precheck_rejects_low_inliers() {
-        let mut f = FusionFilter::with_default();
+        let mut f = FusionFilter::new(FusionOptions {
+            min_num_inliers: 10,
+            ..fusion_options()
+        });
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);
         let h = Matrix6::identity() * 100.0;
@@ -701,17 +733,6 @@ mod tests {
         assert!(matches!(g, RelocGate::RejectedPrecheck { .. }));
     }
 
-    #[test]
-    fn innovation_rejects_large_jump() {
-        let mut f = FusionFilter::with_default();
-        let t_vio = Matrix4::identity();
-        f.predict(&t_vio);
-        let t_observed = pose(Vector3::new(5.0, 0.0, 0.0), 0.0);
-        let h = Matrix6::identity() * 1000.0;
-        let g = f.update(&t_vio, &obs(&t_observed, &h));
-        assert!(matches!(g, RelocGate::RejectedInnovation { .. }));
-    }
-
     /// 低 R 下限的测试配置：`R=h⁻¹` 不被下限托住、`P` 下限关闭，`chi2`
     /// 在新息门内可达（隔离 `chi2` 机制本身；`p_min` 行为另由专测覆盖）。
     fn low_floor_opts() -> FusionOptions {
@@ -719,7 +740,7 @@ mod tests {
             r_floor_pos: 1e-4,
             r_floor_rot: 1e-5,
             p_min_pos: 0.0,
-            ..Default::default()
+            ..fusion_options()
         }
     }
 
@@ -740,7 +761,7 @@ mod tests {
 
     #[test]
     fn accepted_update_corrects_drift() {
-        let mut f = FusionFilter::with_default();
+        let mut f = FusionFilter::new(fusion_options());
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);
         let t_observed = pose(Vector3::new(0.3, 0.0, 0.0), 0.0);
@@ -779,61 +800,28 @@ mod tests {
             error: 0.1,
             converged: true,
         };
-        let mut f = FusionFilter::with_default();
+        let mut f = FusionFilter::new(fusion_options());
         f.predict(&t_vio);
         let g = f.update_with_observation(&t_vio, &obs);
         assert!(matches!(g, RelocGate::Accepted { .. }));
-        let trans = f
-            .corrected_pose(&t_vio)
-            .fixed_view::<3, 1>(0, 3)
-            .into_owned();
-        assert!(trans.x > 0.05 && trans.x < 0.3);
-    }
-
-    /// 0.5m 偏差的镜像对比（chi2≈5 < 12.6 两边都过，只差新息画像）：
-    /// 视觉松画像接受，几何紧画像拒收。
-    #[test]
-    fn visual_wide_gate_accepts_half_meter() {
-        use firefly_pubsub::vision::{OBS_SOURCE_VISUAL, PoseObservation};
-        let opts = FusionOptions {
-            visual: GateProfile::loose(),
-            ..Default::default()
-        };
-        let mut f = FusionFilter::new(opts);
-        let t_vio = Matrix4::identity();
-        f.predict(&t_vio);
-        let mut cov = [0.0f64; 36];
-        for i in 0..6 {
-            cov[i * 6 + i] = 0.04;
-        }
-        let obs = PoseObservation {
-            timestamp: 0.0,
-            source: OBS_SOURCE_VISUAL,
-            position_x: 0.5,
-            position_y: 0.0,
-            position_z: 0.0,
-            quat_x: 0.0,
-            quat_y: 0.0,
-            quat_z: 0.0,
-            quat_w: 1.0,
-            covariance: cov,
-            num_inliers: 80,
-            total_points: 100,
-            error: 0.1,
-            converged: true,
-        };
-        let g = f.update_with_observation(&t_vio, &obs);
+        let mut direct = FusionFilter::new(fusion_options());
+        direct.predict(&t_vio);
+        let observed = pose(Vector3::new(obs.position_x, 0., 0.), 0.);
+        let info = Matrix6::identity() / cov[0];
+        let g = direct.update(&t_vio, &self::obs(&observed, &info));
         assert!(matches!(g, RelocGate::Accepted { .. }));
-        let trans = f
-            .corrected_pose(&t_vio)
-            .fixed_view::<3, 1>(0, 3)
-            .into_owned();
-        assert!(trans.x > 0.0 && trans.x < 0.5);
+        assert!((direct.corrected_pose(&t_vio) - f.corrected_pose(&t_vio)).norm() < 1e-12);
+        assert!((direct.covariance() - f.covariance()).norm() < 1e-12);
     }
 
     #[test]
-    fn default_tight_gate_rejects_half_meter() {
-        let mut f = FusionFilter::with_default();
+    fn translation_over_the_innovation_limit_is_rejected() {
+        let options = fusion_options();
+        let visual = GateProfile {
+            max_innovation_trans: 0.2,
+            ..options.visual
+        };
+        let mut f = FusionFilter::new(FusionOptions { visual, ..options });
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);
         let t_observed = pose(Vector3::new(0.5, 0.0, 0.0), 0.0);
@@ -845,18 +833,27 @@ mod tests {
 
     #[test]
     fn auto_scale_on_consecutive_chi2() {
-        let mut f = FusionFilter::new(low_floor_opts());
+        let trigger = 4;
+        let factor = 1.75;
+        let mut f = FusionFilter::new(FusionOptions {
+            auto_scale_trigger: trigger,
+            auto_scale_factor: factor,
+            ..low_floor_opts()
+        });
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);
         let h_tight = Matrix6::identity() * 1000.0;
         let g0 = f.update(&t_vio, &obs(&Matrix4::identity(), &h_tight));
         assert!(matches!(g0, RelocGate::Accepted { .. }));
         let t_observed = pose(Vector3::new(0.25, 0.0, 0.0), 0.0);
-        for _ in 0..3 {
+        for i in 1..=trigger {
             f.predict(&t_vio);
-            let _ = f.update(&t_vio, &obs(&t_observed, &h_tight));
+            assert!(matches!(
+                f.update(&t_vio, &obs(&t_observed, &h_tight)),
+                RelocGate::RejectedChi2 { .. }
+            ));
+            assert_eq!(f.r_scale, if i == trigger { factor } else { 1. });
         }
-        assert!(f.r_scale > 1.0);
         let t_observed_ok = Matrix4::identity();
         let h_ok = Matrix6::identity() * 10.0;
         f.predict(&t_vio);
@@ -867,15 +864,13 @@ mod tests {
 
     #[test]
     fn correction_clamped() {
+        let options = fusion_options();
         let visual = GateProfile {
             max_correction_trans: 0.1,
             max_correction_rot: 1.0_f64.to_radians(),
-            ..GateProfile::tight()
+            ..options.visual
         };
-        let opts = FusionOptions {
-            visual,
-            ..Default::default()
-        };
+        let opts = FusionOptions { visual, ..options };
         let mut f = FusionFilter::new(opts);
         let t_vio = Matrix4::identity();
         f.predict(&t_vio);

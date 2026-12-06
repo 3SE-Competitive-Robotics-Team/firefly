@@ -421,7 +421,8 @@ mod tests {
 
     #[test]
     fn pad_feedback_recovers_height_and_offset_for_tilted_camera() {
-        let settings = Config::default().tracking();
+        let mut settings = Config::default().tracking();
+        settings.geometry.distortion = [0.; 5];
         let rotation = UnitQuaternion::from_euler_angles(0.18, -0.21, 0.7);
         let position = Vector3::new(-0.12, 0.09, 1.9);
         let camera = Isometry3::from_parts(position.into(), rotation) * settings.camera_in_body;

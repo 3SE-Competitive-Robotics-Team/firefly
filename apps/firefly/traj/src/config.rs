@@ -39,7 +39,6 @@ mod tests {
         let options: Options =
             toml::from_str(include_str!("../../../../configs/traj.toml")).unwrap();
         options.validate().unwrap();
-        assert_eq!(options.heartbeat_timeout, 0.5);
         let options: Options = toml::from_str("heartbeat_timeout = 0.8").unwrap();
         options.validate().unwrap();
         assert_eq!(options.heartbeat_timeout, 0.8);

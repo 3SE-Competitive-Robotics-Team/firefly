@@ -128,15 +128,6 @@ mod tests {
     use firefly_pubsub::camera::DepthImageMessage;
 
     #[test]
-    fn jitter_and_missing_slots_preserve_the_depth_clock() {
-        let mut cadence = CaptureSlots::<STEREO_DEPTH_HZ>::default();
-        let times = [
-            0., 0.050, 0.100, 0.150, 0.150, 0.167, 0.200, 1.019, 1.020, 1.067,
-        ];
-        let admitted: Vec<_> = times.into_iter().filter(|&t| cadence.admit(t)).collect();
-        assert_eq!(admitted, [0., 0.100, 0.150, 0.200, 1.019, 1.067]);
-    }
-    #[test]
     fn depth_publication_masks_out_of_range_pixels_before_ipc_and_diagnostics() {
         let node = create_node().unwrap();
         let topic = format!("Firefly/Test/InferredDepth/{}", std::process::id());

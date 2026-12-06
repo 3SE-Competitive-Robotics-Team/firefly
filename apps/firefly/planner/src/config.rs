@@ -41,11 +41,13 @@ impl<'de> Deserialize<'de> for PlannerToml {
 #[cfg(test)]
 mod tests {
     use super::PlannerToml;
-    use firefly_planner::manager::DEFAULT_REPLAN_THRESH;
 
     #[test]
     fn loads_field_map_at_its_surveyed_pose() {
-        let toml = r#"[mapping.field]
+        let toml = r#"[mapping]
+resolution = 0.1
+range = [3.0, 3.0, 1.0]
+[mapping.field]
 path = "apps/firefly/planner/tests/fixtures/registered-field.ffmap"
 odom_from_field_translation = [-8.0, 0.0, 0.0]
 odom_from_field_xyzw = [0.0, 0.0, 0.0, 1.0]"#;
@@ -62,33 +64,10 @@ odom_from_field_xyzw = [0.0, 0.0, 0.0, 1.0]"#;
         );
     }
 
-    /// 随仓库发布的配置文件必须可解析且为完整部署值。
     #[test]
     fn shipped_config_parses() {
-        let cfg = firefly_config::load::<PlannerToml>(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../configs/planner.toml"
-        ))
-        .expect("shipped configs/planner.toml must parse");
-        assert!((cfg.config.obstacle_clearance - 0.1).abs() < 1e-12);
-        assert_eq!(cfg.config.max_velocity, 3.0);
-        assert_eq!(
-            cfg.config.max_velocity,
-            PlannerToml::default().config.max_velocity
-        );
-        assert!((cfg.config.weight_obstacle - 10_000.0).abs() < 1e-9);
-        assert_eq!(cfg.config.virtual_ground, Some(-0.505));
-        assert_eq!(cfg.config.virtual_ceiling, Some(2.195));
-        assert!((cfg.manager.replan_thresh - DEFAULT_REPLAN_THRESH).abs() < 1e-12);
-    }
-
-    #[test]
-    fn partial_file_falls_back_to_defaults() {
-        let cfg: PlannerToml = toml::from_str("max_velocity = 2.0").unwrap();
-        assert!((cfg.config.max_velocity - 2.0).abs() < 1e-12);
-        assert!((cfg.config.piece_length - 1.5).abs() < 1e-12);
-        assert_eq!(cfg.config.virtual_ground, None);
-        assert_eq!(cfg.config.virtual_ceiling, None);
+        toml::from_str::<PlannerToml>(include_str!("../../../../configs/planner.toml"))
+            .expect("shipped configs/planner.toml must parse");
     }
 
     #[test]

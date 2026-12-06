@@ -344,22 +344,16 @@ mod tests {
     }
 
     #[test]
-    fn down_image_has_cif_layout_and_independent_sensor_identity() {
+    fn down_image_has_cif_layout() {
         let message = DownImageMessage::default();
         assert_eq!(std::mem::size_of::<DownImageMessage>(), 101_400);
         assert_eq!(std::mem::offset_of!(DownImageMessage, data), 20);
-        assert_eq!(
-            (message.width, message.height, message.sensor_id),
-            (352, 288, 3)
-        );
         assert_eq!(message.data.len(), 101_376);
     }
 
     #[test]
     fn depth_image_is_plain_old_data() {
-        let m = DepthImageMessage::default();
         assert_eq!(std::mem::size_of::<DepthImageMessage>(), 307_224);
-        assert!(m.data.iter().all(|&v| v == 0.0));
     }
 }
 

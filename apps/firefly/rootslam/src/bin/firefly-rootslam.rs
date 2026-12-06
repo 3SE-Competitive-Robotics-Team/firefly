@@ -147,8 +147,12 @@ mod tests {
 
     #[test]
     fn precision_has_one_configuration_owner() {
-        for precision in ["float32", "float64"] {
+        for (precision, expected) in [
+            ("float32", super::Precision::Float32),
+            ("float64", super::Precision::Float64),
+        ] {
             let config: Config = toml::from_str(&format!("precision = '{precision}'")).unwrap();
+            assert_eq!(config.precision, expected);
             assert!(config.validate().is_ok());
         }
         for source in [
@@ -158,6 +162,7 @@ mod tests {
             "[dataset.optimization]\nprecision = 'float32'",
             "[dataset.optimization]\nkrylov_precision = 'native'",
             "[dataset.optimization]\nunknown = 1",
+            "onlne = {}",
         ] {
             assert!(toml::from_str::<Config>(source).is_err(), "{source}");
         }
@@ -183,38 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn online_configs_preserve_vio_defaults() {
-        let shipped: Config =
-            toml::from_str(include_str!("../../../../../configs/firefly-rootslam.toml")).unwrap();
-        let empty: Config = toml::from_str("").unwrap();
-        for config in [Config::default(), empty, shipped] {
-            assert!(!config.vio.map && !config.vio.loops && !config.vio.external_localization);
-            assert_eq!(config.precision, super::Precision::Float64);
-            assert!(config.validate().is_ok());
-        }
-        let partial: Config = toml::from_str("precision = 'float32'").unwrap();
-        let hil: Config =
-            toml::from_str(include_str!("../../../../../configs/rootslam-hil.toml")).unwrap();
-        for config in [partial, hil] {
-            assert!(!config.vio.map && !config.vio.loops && !config.vio.external_localization);
-            assert_eq!(config.precision, super::Precision::Float32);
-            assert!(config.validate().is_ok());
-        }
-        assert!(toml::from_str::<Config>("onlne = {}").is_err());
-    }
-
-    #[test]
-    fn dataset_examples_enable_the_complete_mapping_pipeline() {
+    fn shipped_configs_are_valid() {
         for source in [
+            include_str!("../../../../../configs/firefly-rootslam.toml"),
+            include_str!("../../../../../configs/rootslam-hil.toml"),
             include_str!("../../../../../configs/firefly-rootslam-dataset.toml"),
             include_str!("../../../../../configs/firefly-rootslam-uzh.toml"),
             include_str!("../../../../../configs/firefly-rootslam-euroc.toml"),
             include_str!("../../../../../configs/firefly-rootslam-tumvi.toml"),
         ] {
             let config: Config = toml::from_str(source).unwrap();
-            assert!(config.vio.map && config.vio.loops);
-            assert_eq!(config.precision, super::Precision::Float64);
-            assert!(config.validate().is_ok());
+            config.validate().unwrap();
         }
     }
 }

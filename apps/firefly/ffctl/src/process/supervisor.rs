@@ -837,10 +837,13 @@ mod tests {
 
     #[test]
     fn backoff_is_bounded() {
-        assert_eq!(backoff(1), Duration::from_secs(1));
-        assert_eq!(backoff(2), Duration::from_secs(2));
-        assert_eq!(backoff(3), Duration::from_secs(4));
-        assert_eq!(backoff(6), RESTART_MAX);
+        assert_eq!(backoff(1), RESTART_BASE);
+        for attempt in 2..=10 {
+            assert_eq!(
+                backoff(attempt),
+                (backoff(attempt - 1) * 2).min(RESTART_MAX)
+            );
+        }
         assert_eq!(backoff(100), RESTART_MAX);
     }
 }

@@ -154,7 +154,11 @@ mod tests {
         let mut input = StateInput::default();
         let now = Instant::now();
         assert!(input.current(now).is_none());
-        assert!(!input.observe(&OdomMessage::default(), now));
+        let uninitialized = OdomMessage {
+            is_initialized: false,
+            ..message(1.0)
+        };
+        assert!(!input.observe(&uninitialized, now));
         let mut m = message(1.0);
         m.position_x = f64::NAN;
         assert!(!input.observe(&m, now));
@@ -218,7 +222,11 @@ mod tests {
         let mut input = StateInput::default();
         let now = Instant::now();
         input.observe(&message(1.0), now);
-        assert!(!input.observe(&OdomMessage::default(), now));
+        let reset = OdomMessage {
+            is_initialized: false,
+            ..message(2.0)
+        };
+        assert!(!input.observe(&reset, now));
         assert!(input.current(now).is_none());
         assert!(input.stopped());
     }

@@ -125,7 +125,10 @@ fn zero_residual_trials_restore_state_and_share_one_assembly() {
     let mut estimator = SqrtKeypointVioEstimator::<f64>::new(
         &Vector3::new(0., 0., -9.81),
         &Calibration::default(),
-        &VioConfig::default(),
+        &VioConfig {
+            vio_max_iterations: 4,
+            ..Default::default()
+        },
     );
     estimator.initialize_state(
         0,
@@ -195,6 +198,8 @@ fn accelerating_stereo_preserves_pose_and_bias_through_marginalization() {
     };
     let config = VioConfig {
         vio_init_yaw_weight: Some(100.),
+        vio_max_states: 3,
+        vio_max_kfs: 6,
         vio_init_bg_weight: 10_000.,
         vio_init_ba_weight: 100.,
         ..VioConfig::default()

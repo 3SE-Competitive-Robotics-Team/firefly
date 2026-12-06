@@ -554,7 +554,9 @@ mod tests {
                 use super::*;
                 use firefly_pubsub::publish::Publisher;
                 let topic = format!("Firefly/Test/MapOdometry/{}", std::process::id());
-                let mut app = App::new(toml::from_str("[origin]").unwrap(), &topic).unwrap();
+                let config =
+                    toml::from_str("[origin]\n[correction]\ncommit_translation = 0.1").unwrap();
+                let mut app = App::new(config, &topic).unwrap();
                 let node = create_node().unwrap();
                 let _raw = Publisher::<OdomMessage>::with_topic(&node, &topic).unwrap();
                 let corrected_topic = format!("{topic}/Corrected");
@@ -579,13 +581,13 @@ mod tests {
                 app.fusion.set_alignment(base).unwrap();
                 let mut sample = OdomMessage {
                     timestamp: 3.,
+                    position_x: 0.,
                     is_initialized: true,
                     ..Default::default()
                 };
                 app.latest_odom = Some((sample, Instant::now()));
                 app.publish_corrected().unwrap();
                 let initial = *navigation.receive().unwrap().unwrap();
-                assert_eq!(initial.revision, 0);
                 assert_eq!(initial.translation, [0.; 3]);
                 assert_eq!(corrected.receive().unwrap().unwrap().position_x, 0.);
                 app.fusion.set_alignment(shifted(0.09)).unwrap();
@@ -603,7 +605,7 @@ mod tests {
                 app.latest_odom = Some((sample, Instant::now()));
                 app.publish_corrected().unwrap();
                 let committed = *navigation.receive().unwrap().unwrap();
-                assert_eq!(committed.revision, 1);
+                assert_eq!(committed.revision, initial.revision + 1);
                 assert_eq!(committed.translation[0], 0.11);
                 assert_eq!(committed.odom.position_x, 0.11);
                 assert_eq!(corrected.receive().unwrap().unwrap().position_x, 0.11);
@@ -616,12 +618,14 @@ mod tests {
     #[test]
     fn optional_external_localization_preserves_odometry_freshness_and_latches_reset() {
         let topic = format!("Firefly/Test/ExternalLocalization/{}", std::process::id());
-        let mut app = App::new(toml::from_str("[origin]").unwrap(), &topic).unwrap();
+        let config = toml::from_str("[origin]\nposition = [0, 0, 0]\nyaw = 0").unwrap();
+        let mut app = App::new(config, &topic).unwrap();
         let node = create_node().unwrap();
         let raw = Publisher::<OdomMessage>::with_topic(&node, &topic).unwrap();
         let corrected = Subscriber::<OdomMessage>::with_topic(&node, CORRECTED_ODOM_TOPIC).unwrap();
         let mut sample = OdomMessage {
             timestamp: 2.0,
+            position_x: 0.,
             is_initialized: true,
             ..Default::default()
         };
@@ -657,7 +661,10 @@ mod tests {
     fn optional_localization_requires_explicit_external_origin_before_opening_ipc() {
         assert!(
             App::new(
-                LocalizationConfig::default(),
+                LocalizationConfig {
+                    origin: None,
+                    ..Default::default()
+                },
                 "Firefly/Test/NoExternalOrigin"
             )
             .is_err()

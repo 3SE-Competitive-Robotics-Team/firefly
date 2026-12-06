@@ -118,10 +118,21 @@ fn closure_map() -> MapSnapshot {
     }
     map
 }
+fn revisit_detector() -> LoopDetector {
+    LoopDetector::new(
+        calibration(),
+        LoopOptions {
+            min_separation_ns: 1_000_000_000,
+            min_inliers: 8,
+            reprojection_radius: 2.,
+            ..Default::default()
+        },
+    )
+}
 #[test]
 fn hashbow_to_generalized_p3p_verifies_real_multicamera_loop() {
     let map = closure_map();
-    let mut detector = LoopDetector::new(calibration(), LoopOptions::default());
+    let mut detector = revisit_detector();
     assert!(detector.process(&map, 0).unwrap().candidate.is_none());
     let result = detector.process(&map, 3_000_000_000).unwrap();
     let closure = result
@@ -155,7 +166,7 @@ fn hashbow_to_generalized_p3p_verifies_real_multicamera_loop() {
 #[test]
 fn stale_loop_geometry_is_revalidated_before_map_mutation() {
     let initial = closure_map();
-    let mut detector = LoopDetector::new(calibration(), LoopOptions::default());
+    let mut detector = revisit_detector();
     let _ = detector.process(&initial, 0).unwrap();
     let closure = detector
         .process(&initial, 3_000_000_000)
@@ -179,7 +190,7 @@ fn stale_loop_geometry_is_revalidated_before_map_mutation() {
 #[test]
 fn corrected_loop_replaces_existing_measurement_with_same_endpoints() {
     let initial = closure_map();
-    let mut detector = LoopDetector::new(calibration(), LoopOptions::default());
+    let mut detector = revisit_detector();
     let _ = detector.process(&initial, 0).unwrap();
     let closure = detector
         .process(&initial, 3_000_000_000)

@@ -87,10 +87,14 @@ fn official_cpp_state_increments_and_rotation_jacobians() {
 }
 
 #[test]
-fn state_defaults_and_cast_preserve_timestamp_and_bias_order() {
-    let state = PoseVelBiasState::<f64>::default();
-    assert_eq!(state.state.pose.t_w_i, Isometry3::identity());
-    assert_eq!(state.state.vel_w_i, Vector3::zeros());
+fn increment_and_cast_preserve_timestamp_and_bias_order() {
+    let state = PoseVelBiasState::<f64>::new(
+        0,
+        Isometry3::identity(),
+        Vector3::zeros(),
+        Vector3::zeros(),
+        Vector3::zeros(),
+    );
     let mut updated = state.clone();
     let increment = SVector::<f64, 15>::from_fn(|i, _| i as f64 * 0.01);
     updated.apply_inc(&increment);

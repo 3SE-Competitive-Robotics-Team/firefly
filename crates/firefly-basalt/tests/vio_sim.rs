@@ -141,7 +141,10 @@ fn simulation_attaches_real_state_channel_before_worker_start() {
     let (tx, rx) = mpsc::channel();
     let mut estimator = simulation
         .setup_vio_with_outputs(
-            &VioConfig::default(),
+            &VioConfig {
+                vio_enforce_realtime: false,
+                ..Default::default()
+            },
             true,
             true,
             VioWorkerOutputs {

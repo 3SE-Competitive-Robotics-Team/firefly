@@ -449,7 +449,6 @@ mod tests {
         let raw = include_str!("../../../../configs/camera.toml");
         let config: Config = toml::from_str(raw).expect("configs/camera.toml");
         validate(&config).expect("valid camera config");
-        assert!(matches!(config.inputs, StereoInputs::Packed { .. }));
     }
 
     #[test]
@@ -457,7 +456,7 @@ mod tests {
         let separate = "[left]\ndevice='left'\n[right]\ndevice='right'\n";
         let config: Config = toml::from_str(separate).unwrap();
         validate(&config).unwrap();
-        let packed = include_str!("../../../../configs/camera.toml");
+        let packed = "[stereo]\ndevice='packed'\n";
         assert!(toml::from_str::<Config>(&format!("{separate}{packed}")).is_err());
         assert!(toml::from_str::<Config>(&format!("unknown=1\n{packed}")).is_err());
     }

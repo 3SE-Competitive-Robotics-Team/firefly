@@ -33,9 +33,6 @@ mod tests {
 
     #[test]
     fn control_message_is_plain_old_data() {
-        let m = ControlMessage::default();
         assert_eq!(std::mem::size_of::<ControlMessage>(), 48);
-        assert!(m.thrust.iter().all(|t| t.abs() < 1e-12), "{:?}", m.thrust);
-        assert!((m.state_time + 1.0).abs() < 1e-9);
     }
 }

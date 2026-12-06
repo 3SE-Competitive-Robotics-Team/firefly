@@ -61,8 +61,10 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(edges.column("LineStrips3D:strips").to_pylist(),
                          [[[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]])
         axes = chunks["/rootslam/optimized/body_axes/0"].to_record_batch()
-        axis = axes.column("LineStrips3D:strips").to_pylist()[0][0]
-        np.testing.assert_allclose(axis, [[0, 0, 0], [0.1, 0, 0]], rtol=1e-7)
+        start, end = axes.column("LineStrips3D:strips").to_pylist()[0][0]
+        np.testing.assert_array_equal(start, [0, 0, 0])
+        assert end[0] > start[0]
+        np.testing.assert_array_equal(end[1:], start[1:])
 
     def test_full_trajectory_requires_same_keyframe_poses(self):
         _, state = EXPORT.snapshots(self.problem, self.replay)

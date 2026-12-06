@@ -488,10 +488,20 @@ fn polygon_area(points: &[Vector2<f64>]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pinhole_geometry() -> Geometry {
+        Geometry {
+            intrinsics: [215., 210., 170., 140.],
+            distortion: [0.; 5],
+            marker_size: [0.18, 0.21],
+            max_reprojection_px: 1.5,
+        }
+    }
+
     #[test]
     fn horizontal_fit_recovers_center_with_tilt_and_pixel_noise() {
         use nalgebra::{Translation3, UnitQuaternion};
-        let geometry = Geometry::default();
+        let geometry = pinhole_geometry();
         for tilt in [0., 0.12] {
             let camera = Isometry3::from_parts(
                 Translation3::new(0.07, -0.03, 0.8),
@@ -608,7 +618,7 @@ mod tests {
     }
     #[test]
     fn projective_h_recovers_translation_and_all_three_rotations_modulo_half_turn() {
-        let geometry = Geometry::default();
+        let geometry = pinhole_geometry();
         let [w, h] = geometry.marker_size;
         let pose = Isometry3::from_parts(
             Translation3::new(0.04, -0.07, 0.8),

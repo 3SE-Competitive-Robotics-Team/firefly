@@ -10,7 +10,10 @@ use std::{
 
 #[test]
 fn workers_drain_keyframes_and_global_optimization_before_returning_trajectory() {
-    let mut options = SystemOptions::default();
+    let mut options = SystemOptions {
+        global_optimization: true,
+        ..Default::default()
+    };
     options.optimization.precision =
         firefly_rootslam_mapping::global_optimization::Precision::Float64;
     let worker = MappingWorker::spawn(Calibration::default(), options).unwrap();
@@ -71,6 +74,7 @@ fn workers_drain_keyframes_and_global_optimization_before_returning_trajectory()
 fn queued_keyframes_can_be_culled_while_loop_worker_drains() {
     let mut options = SystemOptions {
         global_optimization: false,
+        loop_closures: true,
         ..Default::default()
     };
     options.map.max_keyframes = 3;
@@ -131,6 +135,7 @@ fn finalization_owns_the_global_archive_and_cancellation_joins_workers() {
         let archive = directory.join(format!("{mode}.json"));
         let mut options = SystemOptions {
             loop_closures: false,
+            global_optimization: true,
             ..SystemOptions::default()
         };
         options.optimization.problem_archive = Some(archive.clone());

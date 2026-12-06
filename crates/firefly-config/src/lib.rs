@@ -234,11 +234,5 @@ pub mod paths {
             assert!(!config.to_string_lossy().contains(".."));
             assert!(models("drone/drone.glb").ends_with("models/drone/drone.glb"));
         }
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        #[test]
-        fn board_default_root_is_the_installed_prefix() {
-            assert_eq!(PathBuf::from(DEFAULT_ROOT), PathBuf::from("/opt/firefly"));
-        }
     }
 }

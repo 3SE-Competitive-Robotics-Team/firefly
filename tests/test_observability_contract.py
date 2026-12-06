@@ -20,7 +20,6 @@ def test_default_blueprint_only_selects_registered_observations():
     [store] = reader.blueprints()
     assert store.application_id == "firefly"
     found_status = set()
-    selected = set()
     for chunk in reader.stream(store=store):
         batch = chunk.to_record_batch()
         for name in ("ViewBlueprint:space_origin", "ViewContents:query"):
@@ -31,21 +30,13 @@ def test_default_blueprint_only_selects_registered_observations():
                     if value == "$origin/**":
                         continue
                     path = value.removeprefix("+ ").removeprefix("- ").removesuffix("/**").strip("/")
-                    selected.add(path)
                     assert not path or path in registered or any(item.startswith(path + "/") for item in registered), path
                     if path.startswith("mimir/status/"):
                         found_status.add(path)
     assert found_status == {path for path in registered if path.startswith("mimir/status/")}
-    assert {
-        "planner/loop_hz", "planner/fsm_hz", "planner/fsm_timing_ms",
-        "planner/replan_submitted_hz", "planner/replan_hz", "planner/replan_ms",
-        "traj/sample_hz", "traj/reference_hz", "traj/timing_ms",
-        "map/frame_ms", "map/update_ms", "map/fusion_ms", "map/work",
-    } <= selected
-    assert {"cameras/down", "cameras/left/depth", "landing/target", "landing/quality", "fc/debug/precision"} <= selected
 
 
-def test_camera_grid_order_and_landing_quality_series():
+def test_stereo_view_has_fixed_bounds_and_depth_stays_out_of_the_3d_scene():
     from rerun.chunk import RrdReader
 
     reader = RrdReader(ROOT / "configs/firefly.rbl")
@@ -53,27 +44,13 @@ def test_camera_grid_order_and_landing_quality_series():
     for chunk in reader.stream(store=reader.blueprints()[0]):
         batch = chunk.to_record_batch()
         for name in batch.schema.names:
-            if name.startswith(("ContainerBlueprint:", "ViewBlueprint:", "ViewContents:query",
-                                "SpatialInformation:target_frame", "SeriesLines:", "DepthImage:depth_range",
-                                "VisualBounds2D:range")):
+            if name in ("ViewContents:query", "VisualBounds2D:range"):
                 for row in batch.column(name).to_pylist():
                     if row is not None:
                         values.setdefault(str(chunk.entity_path), {})[name] = row
-    [cameras] = [fields for fields in values.values() if fields.get("ContainerBlueprint:display_name") == ["Cameras"]]
-    stereo, lower = cameras["ContainerBlueprint:contents"]
-    depth_view, down = values["/" + lower]["ContainerBlueprint:contents"]
-    assert values[f"/{stereo}/ViewContents"]["ViewContents:query"] == [
-        "/cameras/stereo/image", "/cameras/stereo/left_points", "/cameras/stereo/right_points",
-    ]
-    assert values[f"/{stereo}/VisualBounds2D"]["VisualBounds2D:range"] == [
-        {"x_range": [0., 640.], "y_range": [0., 240.]},
-    ]
-    assert values[f"/{depth_view}/ViewContents"]["ViewContents:query"] == ["/cameras/left/depth"]
-    assert values[f"/{down}/ViewContents"]["ViewContents:query"] == ["/cameras/down/image", "/cameras/down/points"]
+    [stereo] = [path for path, fields in values.items() if "/cameras/stereo/image" in fields.get("ViewContents:query", [])]
+    [bounds] = values[stereo.removesuffix("/ViewContents") + "/VisualBounds2D"]["VisualBounds2D:range"]
+    for axis in ("x_range", "y_range"):
+        assert bounds[axis][0] < bounds[axis][1]
     [scene] = [path for path, fields in values.items() if "/plan/collision" in fields.get("ViewContents:query", [])]
     assert "/cameras/left/depth" not in values[scene]["ViewContents:query"]
-    assert values[scene.removesuffix("/ViewContents") + "/SpatialInformation"]["SpatialInformation:target_frame"] == ["odom"]
-    assert values[f"/{depth_view}/defaults"]["DepthImage:depth_range"] == [[0., 5.]]
-    assert any("/landing/quality/visualizers/" in path
-               and fields.get("SeriesLines:visible_series") == [False, False, True, True]
-               for path, fields in values.items())

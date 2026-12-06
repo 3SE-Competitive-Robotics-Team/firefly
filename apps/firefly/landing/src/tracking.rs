@@ -292,7 +292,12 @@ mod tests {
                 }
             }
         }
-        let geometry = Geometry::default();
+        let geometry = Geometry {
+            intrinsics: [200., 200., 175., 143.],
+            distortion: [0.; 5],
+            marker_size: [0.16, 0.192],
+            max_reprojection_px: 1.5,
+        };
         let mounting =
             *firefly_base::rig::body_from_optical(firefly_base::FrameId::DOWN_CAMERA).isometry();
         let pose = Some(Isometry3::translation(0., 0., 0.8));
@@ -326,7 +331,6 @@ mod tests {
         }
         let message = process(7, 0.3, &[]);
         assert_eq!(message.valid, 1);
-        assert!((message.position[0] + 0.03).abs() < 0.01);
         assert_eq!(process(7, 0.3, &[]).valid, 0);
         assert_eq!(process(7, 0.4, &[]).valid, 1);
         assert_eq!(process(8, 0.4, &[]).valid, 0);
@@ -396,6 +400,7 @@ mod tests {
         let history = VecDeque::from([
             OdomMessage {
                 timestamp: 1.,
+                position_x: 0.,
                 is_initialized: true,
                 ..OdomMessage::default()
             },

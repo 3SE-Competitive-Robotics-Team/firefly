@@ -14,7 +14,15 @@ fn parameters() -> MappingParameters {
         skip_pixel: 1,
         k_depth_scaling_factor: 1000.0,
         use_depth_filter: false,
-        ..MappingParameters::default()
+        odom_depth_timeout: 1.0,
+        p_min: 0.12,
+        p_hit: 0.70,
+        p_miss: 0.35,
+        p_occ: 0.80,
+        p_max: 0.97,
+        depth_filter_mindist: 0.1,
+        fading_time: 1000.,
+        occupied_max_age: None,
     }
 }
 
@@ -318,7 +326,10 @@ fn incompatible_depth_sampling_is_rejected_at_ingress() {
 
 #[test]
 fn single_ray_updates_endpoint_and_traversed_cells() {
-    let mut map = GridMap::new(parameters()).unwrap();
+    let config = parameters();
+    let minimum = logit(config.p_min);
+    let expected_hit = (minimum + 5.0 * logit(config.p_hit)).min(logit(config.p_max));
+    let mut map = GridMap::new(config).unwrap();
     for frame in 0..5 {
         map.depth_pose_callback(depth(2000), Isometry3::translation(0.25, 0.25, 0.25))
             .unwrap();
@@ -331,16 +342,15 @@ fn single_ray_updates_endpoint_and_traversed_cells() {
     let free = Vector3::new(0.25, 0.25, 1.25);
     let camera = Vector3::new(0.25, 0.25, 0.25);
     // One hit and one traversal vote at the endpoint tie in favor of a hit.
-    let expected_hit = (logit(0.12) + 5.0 * logit(0.70)).min(logit(0.97));
     assert!((map.occupancy_buffer()[map.buffer_index(hit).unwrap()] - expected_hit).abs() < 1e-12);
     assert_eq!(
         map.occupancy_buffer()[map.buffer_index(free).unwrap()],
-        logit(0.12)
+        minimum
     );
     // RayCaster excludes its end (the camera's cell).
     assert_eq!(
         map.occupancy_buffer()[map.buffer_index(camera).unwrap()],
-        logit(0.12)
+        minimum
     );
     assert_eq!(map.occupancy_at(hit), 1);
     assert_eq!(map.inflated_occupancy_at(hit), 32768);
@@ -363,13 +373,14 @@ fn single_ray_updates_endpoint_and_traversed_cells() {
 fn filtered_first_frame_is_skipped_but_counts_as_a_timer_update() {
     let mut config = parameters();
     config.use_depth_filter = true;
+    let minimum = logit(config.p_min);
     let mut map = GridMap::new(config).unwrap();
     map.depth_pose_callback(depth(2000), Isometry3::identity())
         .unwrap();
     assert!(map.update_occupancy_callback(10.0).unwrap());
     assert!(map.initialized());
     assert_eq!(map.projected_points(), &[] as &[Vector3<f64>]);
-    assert!(map.occupancy_buffer().iter().all(|&p| p == logit(0.12)));
+    assert!(map.occupancy_buffer().iter().all(|&p| p == minimum));
     map.depth_pose_callback(depth(2000), Isometry3::identity())
         .unwrap();
     assert!(map.update_occupancy_callback(10.032).unwrap());
@@ -447,13 +458,15 @@ fn upper_face_cannot_alias_opposite_voxel_and_shift_preserves_evidence() {
 
 #[test]
 fn outside_endpoint_clears_rays_without_inserting_a_boundary_obstacle() {
-    let mut map = GridMap::new(parameters()).unwrap();
+    let config = parameters();
+    let minimum = logit(config.p_min);
+    let mut map = GridMap::new(config).unwrap();
     for i in 0..8 {
         map.depth_pose_callback(depth(10000), Isometry3::translation(0.25, 0.25, 0.25))
             .unwrap();
         map.update_occupancy_callback(10.0 + f64::from(i)).unwrap();
     }
-    assert!(map.occupancy_buffer().iter().all(|&p| p == logit(0.12)));
+    assert!(map.occupancy_buffer().iter().all(|&p| p == minimum));
     assert!(map.inflation_buffer().iter().all(|&p| p == 0));
 }
 
@@ -564,15 +577,15 @@ fn depth_odom_composes_camera_extrinsics() {
 fn fading_removes_inflation_on_the_threshold_crossing() {
     let mut config = parameters();
     config.fading_time = 1.0;
+    let maximum = logit(config.p_max);
+    let step = (maximum - logit(config.p_occ)) / (2.0 * config.fading_time);
     let mut map = GridMap::new(config).unwrap();
     let point = Vector3::new(0.25, 0.25, 1.25);
     map.odom_callback(Isometry3::identity()).unwrap();
     map.cloud_callback(&[point]);
-    let step = (logit(0.97) - logit(0.80)) / 2.0;
     map.fading_callback(None);
     assert!(
-        (map.occupancy_buffer()[map.buffer_index(point).unwrap()] - (logit(0.97) - step)).abs()
-            < 1e-12
+        (map.occupancy_buffer()[map.buffer_index(point).unwrap()] - (maximum - step)).abs() < 1e-12
     );
     for _ in 0..3 {
         map.fading_callback(None);
@@ -583,7 +596,13 @@ fn fading_removes_inflation_on_the_threshold_crossing() {
 
 #[test]
 fn invalid_inputs_have_explicit_rust_errors() {
-    assert!(GridMap::new(MappingParameters::default()).is_err());
+    assert!(
+        GridMap::new(MappingParameters {
+            resolution: 0.0,
+            ..parameters()
+        })
+        .is_err()
+    );
     assert!(DepthImage::new(0, 1, vec![]).is_err());
     assert!(DepthImage::new(2, 2, vec![0; 3]).is_err());
     let mut map = GridMap::new(parameters()).unwrap();
@@ -599,6 +618,7 @@ fn occupancy_query_and_inflation_keep_the_cpp_threshold_comparisons() {
     let mut config = parameters();
     config.p_min = 0.5;
     config.p_occ = config.p_hit;
+    let threshold = logit(config.p_occ);
     let mut map = GridMap::new(config).unwrap();
     map.depth_pose_callback(depth(2000), Isometry3::translation(0.25, 0.25, 0.25))
         .unwrap();
@@ -606,7 +626,7 @@ fn occupancy_query_and_inflation_keep_the_cpp_threshold_comparisons() {
     let point = Vector3::new(0.25, 0.25, 2.25);
     assert_eq!(
         map.occupancy_buffer()[map.buffer_index(point).unwrap()],
-        logit(0.70)
+        threshold
     );
     assert_eq!(map.occupancy_at(point), 0); // getOccupancy uses >.
     assert_eq!(map.inflated_occupancy_at(point), 32768); // Inflation uses >=.

@@ -73,10 +73,22 @@ fn registered_scene(lifetime: Option<f64>) -> (firefly_map::GridMap, DepthFusion
         intrinsics: [16., 16., 8., 6.],
         translation: [0.; 3],
         rotation: [0., 0., 0., 1.],
+        use_depth_filter: true,
+        depth_filter_margin: 2,
+        depth_filter_mindist: 0.2,
+        k_depth_scaling_factor: 1000.,
+        skip_pixel: 2,
+        p_hit: 0.65,
+        p_miss: 0.35,
+        p_min: 0.12,
+        p_max: 0.90,
+        p_occ: 0.80,
+        fading_time: 1000.,
         occupied_max_age: lifetime,
         ..Default::default()
     };
     let mut map = crate::config::MappingOptions {
+        resolution: 0.1,
         range: [5., 3., 2.],
         ..Default::default()
     }

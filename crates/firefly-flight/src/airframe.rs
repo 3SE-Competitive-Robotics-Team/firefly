@@ -112,9 +112,27 @@ impl Airframe {
 mod tests {
     use super::*;
 
+    fn symmetric_airframe() -> Airframe {
+        let rotors = [
+            (0.1, -0.08, 1.),
+            (-0.1, 0.08, 1.),
+            (0.1, 0.08, -1.),
+            (-0.1, -0.08, -1.),
+        ]
+        .map(|(x, y, spin)| Rotor {
+            position: [x, y, 0.],
+            spin,
+        });
+        Airframe {
+            rotors,
+            torque_coefficient: 0.02,
+            ..Airframe::default()
+        }
+    }
+
     #[test]
     fn realize_geometry_signs() {
-        let air = Airframe::default();
+        let air = symmetric_airframe();
         let w = air.realize(UnitQuaternion::identity(), &[0.1, 0.0, 0.0, 0.0]);
         assert!(w.torque.x < 0.0, "前右加推力应产生负滚转：{:?}", w.torque);
         assert!(w.torque.y < 0.0, "前右加推力应产生负俯仰：{:?}", w.torque);
@@ -125,7 +143,7 @@ mod tests {
     /// 悬停：4 电机均分 `mg`，合力竖直、无力矩。
     #[test]
     fn realize_hover_is_symmetric() {
-        let air = Airframe::default();
+        let air = symmetric_airframe();
         let per_motor = 0.219 * crate::G / 4.0;
         let w = air.realize(UnitQuaternion::identity(), &[per_motor; 4]);
         assert!((w.force.z - 0.219 * crate::G).abs() < 1e-5);

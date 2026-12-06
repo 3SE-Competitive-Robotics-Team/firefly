@@ -483,7 +483,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn joint_callback_matches_pinned_cpp_and_constraint_points() {
-        use firefly_cost::{FeasibilityPenalty, ObstaclePenalty, Peer, SwarmPenalty};
+        use firefly_cost::{FeasibilityPenalty, ObstaclePenalty};
         let mut fixture = include_str!("../../firefly-cost/tests/reference/ego_callback.txt")
             .lines()
             .filter(|line| !line.starts_with('#'))
@@ -505,21 +505,6 @@ mod tests {
             velocity: Vector3::new(0.2, 0.1, -0.1),
             acceleration: Vector3::new(0.0, -0.1, 0.0),
         };
-        let peer_start = Endpoint {
-            position: Vector3::new(1.8, 0.9, 0.4),
-            velocity: Vector3::new(0.2, -0.1, 0.05),
-            acceleration: Vector3::zeros(),
-        };
-        let peer_end = Endpoint {
-            position: Vector3::new(2.1, 1.1, 0.5),
-            velocity: Vector3::new(0.3, 0.1, -0.05),
-            ..peer_start
-        };
-        let peer_trajectory = MincoBuilder::new(SolverOrder::MinimumJerk, peer_start, peer_end)
-            .build(&[], &[1.4])
-            .unwrap()
-            .solve()
-            .unwrap();
         let x = DVector::from_vec(vec![
             1.5,
             0.8,
@@ -563,16 +548,6 @@ mod tests {
                         0.7,
                         5,
                         planes,
-                    )
-                    .with_two_thirds(cutoff),
-                )),
-                swarm: Some((
-                    1.7,
-                    SwarmPenalty::new(
-                        0.5,
-                        2.0,
-                        1.0,
-                        vec![Peer::new(1, 0.15, peer_trajectory.clone(), 0.45)],
                     )
                     .with_two_thirds(cutoff),
                 )),

@@ -652,9 +652,9 @@ mod tests {
             relative_cost_tolerance: 0.,
             ..OptimizationOptions::default()
         };
-        assert_eq!(optimization.max_iterations, 50);
-        for (configuration, expected) in [("{}", 20), (r#"{"pose_graph_max_iterations":1}"#, 1)] {
+        for configuration in ["{}", r#"{"pose_graph_max_iterations":1}"#] {
             let loops: LoopOptions = serde_json::from_str(configuration).unwrap();
+            let expected = loops.pose_graph_max_iterations;
             let latest = Arc::new(RwLock::new(Arc::new(map.clone())));
             let worker = LoopWorker::spawn(
                 Calibration::default(),

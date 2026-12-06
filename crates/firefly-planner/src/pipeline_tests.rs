@@ -9,7 +9,6 @@ use crate::{
 };
 use firefly_error::Result;
 use firefly_map::{GridMapBuilder, VoxelState};
-use firefly_trajectory::{Endpoint, MincoBuilder, SolverOrder, Trajectory};
 use nalgebra::{Point3, Vector3};
 
 struct PlannerManager {
@@ -157,10 +156,22 @@ fn open_manager_with_wall(virtual_wall: Option<(f64, f64)>) -> PlannerManager {
     if let Some((ground, ceil)) = virtual_wall {
         builder = builder.with_virtual_wall(ground, ceil);
     }
-    let planner = Planner::new(PlannerConfig::default(), builder.build().unwrap());
+    let planner = Planner::new(
+        PlannerConfig {
+            max_velocity: 3.0,
+            drone_id: 0,
+            ..Default::default()
+        },
+        builder.build().unwrap(),
+    );
     PlannerManager::with_planner(
         planner,
-        ManagerOptions::default(),
+        ManagerOptions {
+            planning_horizon: 6.0,
+            replan_thresh: 1.0,
+            emergency_recover_speed: 0.1,
+            emergency_time: 1.0,
+        },
         Vector3::new(1.0, 1.0, 1.0),
         Vector3::new(10.0, 1.0, 1.0),
     )
@@ -257,7 +268,10 @@ fn single_waypoint_matches_analytic_quintic_and_valid_22m_horizon() {
         .unwrap();
     let mut manager = PlannerManager::with_planner(
         Planner::new(PlannerConfig::default(), map),
-        ManagerOptions::default(),
+        ManagerOptions {
+            planning_horizon: 5.0,
+            ..Default::default()
+        },
         start,
         goal,
     )
@@ -382,17 +396,6 @@ fn initial_local_goal_preserves_global_velocity() {
 }
 
 #[test]
-fn registered_peers_are_rebased_to_planning_epoch() {
-    let mut manager = open_manager();
-    manager.register_swarm_traj(1, hover_traj(Vector3::new(4., 3., 2.), 10.), 98., 0.37);
-    let peers = manager.peers_at(100.);
-    assert_eq!(peers.len(), 1);
-    assert!((peers[0].start_time + 2.).abs() < 1e-12);
-    assert!((peers[0].clearance - 0.37).abs() < 1e-12);
-    assert!((peers[0].sample_at(0.5).position - Vector3::new(4., 3., 2.)).norm() < 1e-12);
-}
-
-#[test]
 fn global_traj_time_parameterization() {
     let m = open_manager();
     let start = m.global_path()[0];
@@ -412,7 +415,7 @@ fn global_traj_time_parameterization() {
         g.traj.eval(g.traj.duration()).velocity.norm() < 1e-6,
         "终点零速"
     );
-    let max_vel = PlannerConfig::default().max_velocity;
+    let max_vel = m.planner.config().max_velocity;
     assert!(
         crate::planner::Planner::trajectory_max_vel(&g.traj) <= max_vel + 1e-6,
         "全局轨迹最大速度 {} 超限 {max_vel}",
@@ -430,8 +433,10 @@ fn global_traj_time_parameterization() {
 
 #[test]
 fn global_guidance_preserves_measured_velocity_on_rebuild() {
-    for speed in [0.6, 2.0] {
+    for speed_ratio in [0.2, 1.2] {
         let mut m = open_manager();
+        let limit = m.planner.config().max_velocity;
+        let speed = limit * speed_ratio;
         let measured = State {
             position: Point3::new(2., 2., 1.),
             velocity: Vector3::new(0., speed, 0.),
@@ -443,8 +448,9 @@ fn global_guidance_preserves_measured_velocity_on_rebuild() {
         assert!((head.position - measured.position.coords).norm() < 1e-9);
         assert!((head.velocity - measured.velocity).norm() < 1e-9);
         assert!(head.acceleration.norm() < 1e-9);
-        if speed > PlannerConfig::default().max_velocity {
-            assert!((m.global.traj.duration() - 10.).abs() < 1e-9);
+        if speed > limit {
+            let duration = path_length(m.global_path()) / (limit / 1.5);
+            assert!((m.global.traj.duration() - duration).abs() < 1e-9);
         }
         let corrected = State {
             position: Point3::new(3., 2., 1.),
@@ -535,11 +541,11 @@ fn horizon_time_stepping_local_target() {
     );
     let d = (h.target - start).norm();
     assert!(
-        d >= self::DEFAULT_PLANNING_HORIZON - 1e-6,
+        d >= m.options.planning_horizon - 1e-6,
         "目标距起点 ≥ 视界:实际 {d:.3}"
     );
     assert!(
-        d < 6.5,
+        d < m.options.planning_horizon + 0.5,
         "目标应为首次越过视界的步进点(不应超远):实际 {d:.3}"
     );
     let tv = m.global.traj.eval(glb - m.global.start_time).velocity;
@@ -556,7 +562,10 @@ fn horizon_touch_goal_zeroes_velocity() {
     let planner = Planner::new(PlannerConfig::default(), map);
     let mut m = PlannerManager::with_planner(
         planner,
-        ManagerOptions::default(),
+        ManagerOptions {
+            planning_horizon: 6.0,
+            ..Default::default()
+        },
         Vector3::new(1.0, 1.0, 1.0),
         Vector3::new(3.0, 1.0, 1.0),
     )
@@ -581,20 +590,25 @@ fn horizon_zero_vel_within_braking_distance() {
     let planner = Planner::new(
         PlannerConfig {
             max_acceleration: 0.05,
+            max_velocity: 1.5,
             ..PlannerConfig::default()
         },
         map,
     );
     let mut m = PlannerManager::with_planner(
         planner,
-        ManagerOptions::default(),
+        ManagerOptions {
+            planning_horizon: 6.0,
+            ..Default::default()
+        },
         Vector3::new(1.0, 1.0, 1.0),
         Vector3::new(10.0, 1.0, 1.0),
     )
     .unwrap();
     let start = m.global_path()[0];
     let h = m.horizon(start);
-    let braking = 1.5 * 1.5 / (2.0 * 0.05); // 22.5m
+    let limits = m.planner.config();
+    let braking = limits.max_velocity.powi(2) / (2.0 * limits.max_acceleration);
     assert!(!h.touch_goal, "9m 路径、6m 视界:非 touch");
     assert!(
         (m.goal().coords - h.target).norm() < braking,
@@ -674,7 +688,10 @@ fn successful_replan_clears_previous_failures() {
 fn task_finishes_at_final_trajectory_end() {
     let mut m = PlannerManager::with_planner(
         Planner::new(
-            PlannerConfig::default(),
+            PlannerConfig {
+                drone_id: 0,
+                ..Default::default()
+            },
             GridMapBuilder::new(0.5, [40, 24, 16]).build().unwrap(),
         ),
         ManagerOptions {
@@ -688,7 +705,7 @@ fn task_finishes_at_final_trajectory_end() {
     let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
     let end = m.local().unwrap().start_time + m.local().unwrap().traj.duration();
     assert!(m.touch_goal);
-    let early = m.fsm.exec_tick(0.1, Some(state_at(m.goal().coords)));
+    let early = m.fsm.exec_tick(0., Some(state_at(m.goal().coords)));
     assert!(!early.finished, "实测位置不能跳过 EXEC_TRAJ 的轨迹结束条件");
     let report = m.fsm.exec_tick(end, Some(state_at(m.goal().coords)));
     assert!(report.finished);
@@ -798,23 +815,15 @@ fn collision_monitor_triggers_immediate_replan() {
 
 #[test]
 fn collision_monitor_ignores_already_flown_part() {
-    let map = GridMapBuilder::new(0.5, [40, 24, 16]).build().unwrap();
-    let planner = Planner::new(PlannerConfig::default(), map);
-    let mut m = PlannerManager::with_planner(
-        planner,
-        ManagerOptions::default(),
-        Vector3::new(1.0, 1.0, 1.0),
-        Vector3::new(10.0, 1.0, 1.0),
-    )
-    .unwrap();
+    let mut m = open_manager();
     let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
 
-    let past = m.local().unwrap().traj.eval(0.5).position;
-    let now_pos = m.local().unwrap().traj.eval(2.0).position;
-    assert!(
-        past.x < now_pos.x - 0.5,
-        "场景前提:t=2.0 应已飞过 t=0.5 位置"
-    );
+    let local = m.local().unwrap();
+    let elapsed = local.traj.duration() * 0.6;
+    let now = local.start_time + elapsed;
+    let past = local.traj.eval(0.).position;
+    let now_pos = local.traj.eval(elapsed).position;
+    assert!(past.x < now_pos.x - m.map().resolution());
     let idx = m.map().index_of(past).expect("身后点在地图内");
     m.map_mut().set_state(idx, VoxelState::Occupied);
     m.map_mut().inflate_obstacles();
@@ -823,7 +832,7 @@ fn collision_monitor_ignores_already_flown_part() {
         "场景前提:身后障碍真实存在(防空洞断言)"
     );
 
-    let r = m.fsm.safety_tick(2.0, None);
+    let r = m.fsm.safety_tick(now, None);
     assert!(!r.collision, "已飞过部分的障碍不得误报");
     assert!(!r.replanned, "无误报则不应重规划");
     assert_eq!(m.replans(), 0);
@@ -993,7 +1002,7 @@ fn in_collision_goal_modified_to_nearest_free_point() {
         "修正后的目标必须无碰"
     );
     // 单段零速零加速 MINCO 的解析位置，不调用被测轨迹采样实现。
-    let step = m.map().resolution() / PlannerConfig::default().max_velocity;
+    let step = m.map().resolution() / m.planner.config().max_velocity;
     let mut expected = None;
     let mut t = duration;
     while t > 0.0 {
@@ -1046,7 +1055,7 @@ fn in_collision_goal_follows_curved_global_trajectory() {
     }
     m.map_mut().inflate_obstacles();
     let delta = goal - measured.position.coords;
-    let step = m.map().resolution() / PlannerConfig::default().max_velocity;
+    let step = m.map().resolution() / m.planner.config().max_velocity;
     let mut t = duration;
     let expected = loop {
         assert!(t > 0.);
@@ -1110,62 +1119,6 @@ fn emergency_without_failsafe_never_recovers() {
     assert!(!r.replanned);
 }
 
-fn hover_traj(pos: Vector3<f64>, duration: f64) -> Trajectory {
-    let endpoint = Endpoint {
-        position: pos,
-        velocity: Vector3::zeros(),
-        acceleration: Vector3::zeros(),
-    };
-    MincoBuilder::new(SolverOrder::MinimumJerk, endpoint, endpoint)
-        .build(&[], &[duration])
-        .unwrap()
-        .solve()
-        .unwrap()
-}
-
-fn manager_with_drone_id(drone_id: i32) -> PlannerManager {
-    let map = GridMapBuilder::new(0.5, [40, 24, 16]).build().unwrap();
-    let planner = Planner::new(
-        PlannerConfig {
-            drone_id,
-            ..PlannerConfig::default()
-        },
-        map,
-    );
-    PlannerManager::with_planner(
-        planner,
-        ManagerOptions::default(),
-        Vector3::new(1.0, 1.0, 1.0),
-        Vector3::new(10.0, 1.0, 1.0),
-    )
-    .unwrap()
-}
-
-#[test]
-fn sequential_start_waits_for_predecessors() {
-    let mut m = manager_with_drone_id(2);
-    let r = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    assert!(!m.sequential_start_ready());
-    assert!(m.local().is_none(), "未收齐前序 agent 轨迹不得初始规划");
-    assert!(r.reference.is_none());
-    m.register_swarm_traj(0, hover_traj(Vector3::new(15.0, 10.0, 1.0), 30.0), 0.0, 0.5);
-    let _ = m.cycle(0.1, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    assert!(!m.sequential_start_ready());
-    assert!(m.local().is_none());
-    m.register_swarm_traj(1, hover_traj(Vector3::new(18.0, 10.0, 1.0), 30.0), 0.0, 0.5);
-    let _ = m.cycle(0.2, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    assert!(m.sequential_start_ready());
-    assert!(m.local().is_some(), "收齐前序后应立即规划");
-}
-
-#[test]
-fn single_drone_needs_no_predecessors() {
-    let mut m = manager_with_drone_id(0);
-    let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    assert!(m.sequential_start_ready());
-    assert!(m.local().is_some(), "drone_id=0 无需等待前序即可规划");
-}
-
 #[test]
 fn mandatory_stop_disables_failsafe_recovery() {
     let mut m = open_manager();
@@ -1193,46 +1146,6 @@ fn mandatory_stop_latch_rejects_retarget() {
 }
 
 #[test]
-fn swarm_conflict_triggers_immediate_replan() {
-    let mut m = open_manager();
-    let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    assert!(m.local().is_some());
-    let local = m.local().unwrap();
-    let position =
-        local.traj.eval(local.traj.duration() * 0.45).position + Vector3::new(0., 0.2, 0.);
-    m.register_swarm_traj(1, hover_traj(position, 30.), 0., 0.);
-    assert!(
-        m.next_swarm_conflict(0.5).is_some(),
-        "测试对端必须位于监控覆盖范围内"
-    );
-    let r = m.cycle(0.5, None);
-    assert!(r.replanned, "预测距离过近应立即重规划");
-    assert_eq!(m.replans(), 1);
-    assert!(r.collision, "安全回调统一处理障碍与对端轨迹危险");
-}
-
-#[test]
-fn far_swarm_peer_does_not_disturb() {
-    let mut m = open_manager();
-    let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    m.register_swarm_traj(1, hover_traj(Vector3::new(4.0, 5.0, 1.0), 30.0), 0.0, 0.0);
-    let r = m.cycle(0.5, None);
-    assert!(!r.replanned);
-    assert_eq!(m.replans(), 0);
-    assert!(!r.collision);
-}
-
-#[test]
-fn own_swarm_slot_is_rejected() {
-    let mut m = open_manager(); // drone_id = 0
-    let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    m.register_swarm_traj(0, hover_traj(Vector3::new(4.0, 1.0, 1.0), 30.0), 0.0, 0.0);
-    let r = m.cycle(0.5, None);
-    assert!(!r.replanned, "自身槽位不得参与 swarm 检查");
-    assert_eq!(m.replans(), 0);
-}
-
-#[test]
 fn traj_id_increments_on_each_adopted_plan() {
     let mut m = open_manager();
     assert_eq!(
@@ -1252,15 +1165,10 @@ fn traj_id_increments_on_each_adopted_plan() {
 }
 
 #[test]
-fn monitors_short_circuit_without_issued_traj() {
+fn collision_monitor_short_circuits_without_issued_traj() {
     let mut m = open_manager();
     assert_eq!(m.traj_id(), 0);
     m.map_mut().set_state([8, 2, 2], VoxelState::Occupied);
     m.map_mut().inflate_obstacles();
     assert!(m.next_collision(0.5).is_none(), "无轨迹时碰撞监控必须短路");
-    m.register_swarm_traj(1, hover_traj(Vector3::new(4.0, 1.0, 1.0), 30.0), 0.0, 0.0);
-    assert!(
-        m.next_swarm_conflict(0.5).is_none(),
-        "无轨迹时 swarm 检查必须短路"
-    );
 }

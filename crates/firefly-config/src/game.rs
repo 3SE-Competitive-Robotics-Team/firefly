@@ -39,7 +39,10 @@ mod tests {
             toml::from_str::<Game>("team='blue'").unwrap().team,
             Team::Blue
         );
-        assert_eq!(toml::from_str::<Game>("").unwrap().team, Team::Red);
+        assert_eq!(
+            toml::from_str::<Game>("team='red'").unwrap().team,
+            Team::Red
+        );
         assert!(toml::from_str::<Game>("team='green'").is_err());
         assert!(toml::from_str::<Game>("teams='red'").is_err());
     }

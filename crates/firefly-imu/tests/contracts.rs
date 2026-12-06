@@ -13,17 +13,41 @@ fn state() -> AttitudeState {
     }
 }
 
-fn sample(t: f64) -> Sample {
+fn accel_options() -> Options {
+    Options {
+        gravity: 9.8,
+        accel_model_std: 0.08,
+        accel_density: 0.001,
+        accel_nis_limit: 8.,
+        ..Options::default()
+    }
+}
+
+fn stationary_options() -> Options {
+    Options {
+        stationary_seconds: 2.,
+        max_dt: 0.05,
+        stationary_gyro_std: 0.003,
+        stationary_accel_std: 0.07,
+        stationary_gyro_max: 0.06,
+        stationary_accel_error: 0.2,
+        gyro_density: 1.5e-4,
+        ..accel_options()
+    }
+}
+
+fn sample(t: f64, options: Options) -> Sample {
     Sample {
         timestamp: t,
         gyro: Vector3::zeros(),
-        accel: Vector3::z() * 9.81,
+        accel: Vector3::z() * options.gravity,
     }
 }
-fn initialized() -> Estimator {
-    let mut e = Estimator::new(Options::default()).unwrap();
+fn initialized(options: Options) -> Estimator {
+    let mut e = Estimator::new(options).unwrap();
     for i in 0..=210 {
-        e.observe(sample(f64::from(i) * 0.01), true).unwrap();
+        e.observe(sample(f64::from(i) * 0.01, options), true)
+            .unwrap();
     }
     assert!(e.state().is_some());
     e
@@ -144,18 +168,18 @@ fn zero_innovation_still_reduces_tilt_covariance_without_observing_yaw() {
 }
 #[test]
 fn tilted_estimate_corrects_toward_gravity_and_dynamic_acceleration_cannot_level_it() {
-    let o = Options::default();
+    let o = accel_options();
     let mut s = state();
     s.rotation = UnitQuaternion::from_scaled_axis(Vector3::y() * 0.02);
     assert!(
-        s.correct_accel(Vector3::z() * 9.81, 0.01, true, &o)
+        s.correct_accel(Vector3::z() * o.gravity, 0.01, true, &o)
             .unwrap()
             .accepted
     );
     assert!(s.rotation.angle() < 0.002);
     s.rotation = UnitQuaternion::from_scaled_axis(Vector3::y() * 0.35);
     let before = s.clone();
-    let acceleration = Vector3::z() * (9.81 / 0.35_f64.cos());
+    let acceleration = Vector3::z() * (o.gravity / 0.35_f64.cos());
     assert!(
         !s.correct_accel(acceleration, 0.01, false, &o)
             .unwrap()
@@ -166,16 +190,16 @@ fn tilted_estimate_corrects_toward_gravity_and_dynamic_acceleration_cannot_level
 }
 #[test]
 fn nis_matches_scalar_analytic_value_and_rejects_outliers_without_forced_recovery() {
-    let o = Options::default();
+    let o = accel_options();
     let mut s = state();
     let original = s.clone();
-    let a = Vector3::new(1., 0., 9.81);
+    let a = Vector3::new(1., 0., o.gravity);
     let expected = 1.
-        / (9.81_f64.powi(2) * 0.001 + o.accel_density.powi(2) / 0.01 + o.accel_model_std.powi(2));
+        / (o.gravity.powi(2) * 0.001 + o.accel_density.powi(2) / 0.01 + o.accel_model_std.powi(2));
     assert!((s.correct_accel(a, 0.01, false, &o).unwrap().nis - expected).abs() < 1e-12);
     for _ in 0..100 {
         let gate = s
-            .correct_accel(Vector3::new(5., 0., 9.81), 0.01, true, &o)
+            .correct_accel(Vector3::new(5., 0., o.gravity), 0.01, true, &o)
             .unwrap();
         assert!(gate.nis > o.accel_nis_limit);
         assert!(!gate.accepted);
@@ -184,7 +208,7 @@ fn nis_matches_scalar_analytic_value_and_rejects_outliers_without_forced_recover
     // 巨大 P 可以让错误方向通过 NIS；空中禁用条件仍必须拒绝。
     s.covariance = Matrix6::identity() * 100.;
     let gate = s
-        .correct_accel(Vector3::new(1., 0., 9.81), 0.01, false, &o)
+        .correct_accel(Vector3::new(1., 0., o.gravity), 0.01, false, &o)
         .unwrap();
     assert!(gate.nis < o.accel_nis_limit);
     assert!(!gate.accepted);
@@ -192,10 +216,10 @@ fn nis_matches_scalar_analytic_value_and_rejects_outliers_without_forced_recover
 
 #[test]
 fn stationary_initialization_estimates_tilt_bias_and_rejects_motion() {
-    let o = Options::default();
+    let o = stationary_options();
     let mut e = Estimator::new(o).unwrap();
     for i in 0..300 {
-        let mut s = sample(f64::from(i) * 0.01);
+        let mut s = sample(f64::from(i) * 0.01, o);
         s.accel.x = if i % 2 == 0 { 1. } else { -1. };
         e.observe(s, true).unwrap();
     }
@@ -203,9 +227,9 @@ fn stationary_initialization_estimates_tilt_bias_and_rejects_motion() {
     let rotation = UnitQuaternion::from_euler_angles(0.2, -0.1, 0.);
     let bias = Vector3::new(0.01, -0.02, 0.005);
     for i in 300..550 {
-        let mut s = sample(f64::from(i) * 0.01);
+        let mut s = sample(f64::from(i) * 0.01, o);
         s.gyro = bias;
-        s.accel = rotation.inverse() * Vector3::z() * 9.81;
+        s.accel = rotation.inverse() * Vector3::z() * o.gravity;
         e.observe(s, true).unwrap();
     }
     let state = e.state().unwrap();
@@ -231,12 +255,13 @@ fn constant_gyro_follows_analytic_rotation_at_multiple_sample_rates() {
 }
 #[test]
 fn timestamps_and_gaps_cannot_silently_reset_estimator() {
-    let mut e = initialized();
+    let o = stationary_options();
+    let mut e = initialized(o);
     let before = e.state().unwrap().clone();
-    assert!(!e.observe(sample(2.1), true).unwrap());
-    assert!(!e.observe(sample(1.), true).unwrap());
+    assert!(!e.observe(sample(2.1, o), true).unwrap());
+    assert!(!e.observe(sample(1., o), true).unwrap());
     assert_eq!(e.state().unwrap().covariance, before.covariance);
-    assert!(e.observe(sample(3.), false).is_err());
+    assert!(e.observe(sample(3., o), false).is_err());
     assert!(e.state().is_none());
 }
 
@@ -249,8 +274,9 @@ fn invalid_configuration_measurements_and_covariances_are_rejected() {
         })
         .is_err()
     );
-    let mut e = initialized();
-    let mut bad = sample(2.11);
+    let o = stationary_options();
+    let mut e = initialized(o);
+    let mut bad = sample(2.11, o);
     bad.gyro.x = f64::NAN;
     assert!(e.observe(bad, false).is_err());
     let mut s = state();
@@ -274,12 +300,12 @@ fn initialization_bias_covariance_follows_density_rate_and_window() {
         let options = Options {
             gyro_density: density,
             stationary_seconds: seconds,
-            ..Options::default()
+            ..stationary_options()
         };
         let mut e = Estimator::new(options).unwrap();
         let count = (seconds * f64::from(hz)) as usize;
         for i in 0..=count {
-            let mut s = sample(i as f64 / f64::from(hz));
+            let mut s = sample(i as f64 / f64::from(hz), options);
             s.gyro = Vector3::new(0.001, -0.002, 0.003);
             e.observe(s, true).unwrap();
         }
@@ -300,7 +326,7 @@ fn initialization_bias_covariance_follows_density_rate_and_window() {
 fn stationary_detection_accounts_for_sample_noise_without_accepting_motion() {
     for hz in [100, 1000] {
         for moving in [false, true] {
-            let options = Options::default();
+            let options = stationary_options();
             let mut e = Estimator::new(options).unwrap();
             let gyro_std = if moving {
                 0.02
@@ -308,13 +334,14 @@ fn stationary_detection_accounts_for_sample_noise_without_accepting_motion() {
                 options.gyro_density * f64::from(hz).sqrt()
             };
             let accel_std = options.accel_density * f64::from(hz).sqrt();
-            for i in 0..=2 * hz {
+            let intervals = (options.stationary_seconds * f64::from(hz)).round() as u32;
+            for i in 0..=intervals {
                 let sign = if i % 2 == 0 { 1. } else { -1. };
-                let mut s = sample(f64::from(i) / f64::from(hz));
+                let mut s = sample(f64::from(i) / f64::from(hz), options);
                 s.gyro = Vector3::repeat(sign * gyro_std);
                 s.accel += Vector3::repeat(sign * accel_std);
                 e.observe(s, true).unwrap();
-                if i < 2 * hz {
+                if i < intervals {
                     assert!(e.state().is_none());
                 }
             }
@@ -326,7 +353,7 @@ fn stationary_detection_accounts_for_sample_noise_without_accepting_motion() {
 #[test]
 fn stationary_noise_preserves_the_chosen_yaw_gauge() {
     for mut seed in [0x1234_5678_u32, 0x0064_5019, 0x0a59_cb75, 13] {
-        let options = Options::default();
+        let options = stationary_options();
         let mut estimator = Estimator::new(options).unwrap();
         let mut noise = || {
             seed ^= seed << 13;
@@ -335,7 +362,7 @@ fn stationary_noise_preserves_the_chosen_yaw_gauge() {
             (f64::from(seed) / f64::from(u32::MAX) * 2. - 1.) * 3_f64.sqrt()
         };
         for i in 0..=4000 {
-            let mut measured = sample(f64::from(i) * 0.001);
+            let mut measured = sample(f64::from(i) * 0.001, options);
             measured.gyro =
                 Vector3::from_fn(|_, _| noise()) * (options.gyro_density / 0.001_f64.sqrt());
             measured.accel +=

@@ -210,32 +210,21 @@ mod tests {
         ] {
             assert!(prior.at_start(&bad).is_err());
         }
-        assert!(LocalizationConfig::default().origin.is_none());
     }
 
     #[test]
-    fn partial_fusion_config_applies_overrides_and_keeps_omitted_visual_limits() {
+    fn partial_fusion_config_applies_overrides() {
         let cfg: LocalizationConfig = toml::from_str(
             "fusion.min_inlier_ratio = 0.4\n[fusion.visual]\nmax_innovation_trans = 20.0",
         )
         .unwrap();
         assert!((cfg.fusion.min_inlier_ratio - 0.4).abs() < 1e-12);
         assert!((cfg.fusion.visual.max_innovation_trans - 20.0).abs() < 1e-12);
-        assert!((cfg.fusion.visual.max_innovation_rot - 5.0_f64.to_radians()).abs() < 1e-12);
-        assert!((cfg.fusion.visual.max_correction_trans - 0.5).abs() < 1e-12);
     }
 
     #[test]
     fn shipped_config_parses() {
-        let cfg = firefly_config::load::<LocalizationConfig>(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../configs/localization.toml"
-        ))
-        .expect("configs/localization.toml must parse");
-        assert!((cfg.fusion.min_inlier_ratio - 0.3).abs() < 1e-12);
-        assert!((cfg.fusion.visual.max_innovation_trans - 20.0).abs() < 1e-12);
-        assert!((cfg.fusion.process_noise_pos_per_m - 0.04).abs() < 1e-12);
-        assert!((cfg.fusion.visual.max_correction_trans - 20.0).abs() < 1e-12);
-        assert!((cfg.fusion.p_min_pos - 0.25).abs() < 1e-12);
+        toml::from_str::<LocalizationConfig>(include_str!("../../../configs/localization.toml"))
+            .expect("configs/localization.toml must parse");
     }
 }

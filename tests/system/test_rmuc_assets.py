@@ -20,16 +20,17 @@ def test_asset_provenance():
 
 @pytest.mark.parametrize("team", ["red", "blue"])
 def test_spawn_contact_and_passive_rest(team):
-    from firefly_mujoco.scene import build_scene, drone_pad, load_scene_name
+    from firefly_mujoco.scene import build_scene, load_scene_name, resolve
     scene_name = load_scene_name()
     model = mujoco.MjModel.from_xml_string(build_scene(name=scene_name, team=team))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     assert all(data.contact[i].dist >= -0.002 for i in range(data.ncon)), "spawn penetrates field"
-    start = np.array(drone_pad(scene_name, team=team))
-    for _ in range(400):
+    x, y, surface = resolve(scene_name).hangar(team)
+    while data.time < 0.4:
         mujoco.mj_step(model, data)
     assert np.isfinite(data.qpos).all()
-    assert np.linalg.norm(data.qpos[:2] - start[:2]) < 0.02
-    assert abs(data.qpos[2] - start[2]) < 0.05, "pad surface inconsistent with collision asset"
+    assert np.linalg.norm(data.qpos[:2] - [x, y]) < 0.02
+    assert data.ncon > 0
+    np.testing.assert_allclose([contact.pos[2] for contact in data.contact], surface, atol=.002)
     assert np.linalg.norm(data.qvel) < 0.02

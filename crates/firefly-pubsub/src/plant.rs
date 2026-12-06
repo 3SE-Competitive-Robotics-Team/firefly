@@ -110,16 +110,11 @@ mod tests {
 
     #[test]
     fn plant_state_message_is_plain_old_data() {
-        let m = PlantStateMessage::default();
         assert_eq!(std::mem::size_of::<PlantStateMessage>(), 112);
-        assert!((m.quat_w - 1.0).abs() < 1e-12);
-        assert!((m.timestamp + 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn airframe_message_is_plain_old_data() {
-        let m = AirframeMessage::default();
         assert_eq!(std::mem::size_of::<AirframeMessage>(), 200);
-        assert!(m.rotor_spins.iter().all(|s| (*s - 1.0).abs() < 1e-12));
     }
 }

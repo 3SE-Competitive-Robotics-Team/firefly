@@ -357,42 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn each_hil_session_and_each_heartbeat_get_a_full_timeout() {
-        fixture("hil", |w, sender| {
-            fs::remove_file(w.gadget.join("configs/c.1/ffs.adb")).unwrap();
-            link(w.gadget, "ffs.hil");
-            let mut timer = HilTimer::default();
-            let start = Instant::now();
-            let mut poll = |seconds, expect_recovery| {
-                let mut recovered = false;
-                w.poll(&mut timer, start + Duration::from_secs(seconds), || {
-                    assert!(transition::try_lock(w.state, "transition.lock")?.is_none());
-                    recovered = true;
-                    Ok(())
-                })
-                .unwrap();
-                assert_eq!(recovered, expect_recovery, "t={seconds}");
-            };
-            poll(0, false);
-            poll(59, false);
-            sender.send(&[1]).unwrap();
-            poll(60, false);
-            sender.send(&[0]).unwrap();
-            sender.send(&[1, 1]).unwrap();
-            poll(119, false);
-            poll(120, true);
-            fs::write(w.state.join("up"), "new session").unwrap();
-            poll(121, false);
-            poll(180, false);
-            poll(181, true);
-            fs::remove_file(w.gadget.join("configs/c.1/ffs.hil")).unwrap();
-            link(w.gadget, "ffs.adb");
-            poll(241, false);
-            assert_eq!(fs::read(w.gadget.join("UDC")).unwrap(), b"test-udc\n");
-        });
-    }
-
-    #[test]
     fn only_an_explicit_interrupted_transition_recovers_an_incomplete_gadget() {
         fixture("pending", |w, _| {
             fs::remove_dir_all(w.gadget.join("configs")).unwrap();

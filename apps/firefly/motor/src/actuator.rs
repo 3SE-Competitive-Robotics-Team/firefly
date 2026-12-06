@@ -449,7 +449,10 @@ mod tests {
     fn duplicate_channels_are_rejected() {
         let raw = include_str!("../../../../configs/motor.toml");
         let mut config: Config = toml::from_str(raw).expect("configs/motor.toml");
-        config.channel[1] = ChannelSpec { chip: 0, pwm: 0 };
+        config.channel[1] = ChannelSpec {
+            chip: config.channel[0].chip,
+            pwm: config.channel[0].pwm,
+        };
         assert!(validate(&config).is_err());
     }
 

@@ -212,14 +212,27 @@ impl PrecisionLanding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn landing_params() -> PrecisionParams {
+        PrecisionParams {
+            align_radius: 0.03,
+            align_hold: 0.5,
+            final_height: 0.2,
+            target_timeout: 0.5,
+            reacquire_timeout: 1.5,
+            final_timeout: 6.0,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn descent_requires_alignment_and_final_loss_is_bounded() {
         let mut state = QuadState {
             position: Vector3::new(0.1, 0., 1.),
             ..QuadState::default()
         };
-        let mut landing =
-            PrecisionLanding::new(PrecisionParams::default(), Vector3::zeros(), &state);
+        let params = landing_params();
+        let mut landing = PrecisionLanding::new(params, Vector3::zeros(), &state);
         for _ in 0..100 {
             landing.observe(Vector3::zeros());
             assert!(landing.advance(0.01, &state, false));
@@ -235,7 +248,7 @@ mod tests {
         landing.advance(0.01, &state, false);
         assert_eq!(landing.stage(), PrecisionStage::Final);
         assert!(landing.advance(0.5, &state, false));
-        assert!(!landing.advance(8., &state, false));
+        assert!(!landing.advance(params.final_timeout, &state, false));
     }
     #[test]
     fn contact_candidate_allows_local_frame_drift_but_keeps_final_deadline() {
@@ -243,11 +256,11 @@ mod tests {
             position: Vector3::new(0., 0., 0.03),
             ..QuadState::default()
         };
-        let mut landing =
-            PrecisionLanding::new(PrecisionParams::default(), Vector3::zeros(), &state);
+        let params = landing_params();
+        let mut landing = PrecisionLanding::new(params, Vector3::zeros(), &state);
         for _ in 0..2 {
             landing.observe(Vector3::zeros());
-            assert!(landing.advance(0.25, &state, false));
+            assert!(landing.advance(params.align_hold / 2., &state, false));
         }
         assert_eq!(landing.stage(), PrecisionStage::Final);
         let mut drifting = state;
@@ -255,18 +268,20 @@ mod tests {
         assert!(!landing.advance(0.01, &drifting, false));
         assert!(landing.advance(0.01, &state, true));
         assert!(landing.advance(0.01, &drifting, true));
-        assert!(!landing.advance(9., &state, true));
+        assert!(!landing.advance(params.final_timeout, &state, true));
     }
 
     #[test]
     fn target_jumps_do_not_refresh_missing_observation() {
-        let mut landing = PrecisionLanding::new(
-            PrecisionParams::default(),
-            Vector3::new(0., 0., -1.),
-            &QuadState::default(),
-        );
+        let params = landing_params();
+        let mut landing =
+            PrecisionLanding::new(params, Vector3::new(0., 0., -1.), &QuadState::default());
         landing.observe(Vector3::new(1., 0., -1.));
         assert_eq!(landing.target.x, 0.);
-        assert!(!landing.advance(3., &QuadState::default(), false));
+        assert!(!landing.advance(
+            params.target_timeout + params.reacquire_timeout + 0.01,
+            &QuadState::default(),
+            false
+        ));
     }
 }

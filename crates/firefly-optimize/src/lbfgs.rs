@@ -844,6 +844,20 @@ mod tests {
                 self.mode == 3 || self.mode == 4 || self.calls >= 2
             }
         }
+        let optimizer = Lbfgs::new(LbfgsConfig {
+            memory: 16,
+            max_iterations: 200,
+            gradient_epsilon: 1e-5,
+            delta: 1e-2,
+            past: 3,
+            f_dec_coeff: 1e-4,
+            s_curv_coeff: 0.9,
+            abs_curv_cond: true,
+            max_line_search: 40,
+            min_step: 1e-32,
+            max_step: 1e20,
+            xtol: 1e-16,
+        });
         for row in include_str!("../tests/reference/ego_stop.txt")
             .lines()
             .filter(|line| !line.starts_with('#'))
@@ -857,8 +871,7 @@ mod tests {
                 polls: Cell::new(0),
             };
             let initial = if mode == 1 { 2.0 } else { 1.0 };
-            let result = Lbfgs::new(LbfgsConfig::default())
-                .minimize(&mut objective, DVector::from_vec(vec![initial]));
+            let result = optimizer.minimize(&mut objective, DVector::from_vec(vec![initial]));
             assert_eq!(
                 objective.calls,
                 fields[2].parse::<usize>().unwrap(),

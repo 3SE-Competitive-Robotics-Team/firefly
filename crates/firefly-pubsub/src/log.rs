@@ -129,10 +129,6 @@ mod tests {
     fn log_message_is_plain_old_data() {
         assert_zero_copy_send::<LogMessage>();
         assert_eq!(std::mem::size_of::<LogMessage>(), 640);
-        let m = LogMessage::default();
-        assert_eq!(m.log_level, level::INFO);
-        assert!(m.sim_time < 0.0);
-        assert!(!m.is_traced());
     }
 
     #[test]

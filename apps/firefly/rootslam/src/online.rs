@@ -576,7 +576,6 @@ mod config_tests {
     fn detection_override_preserves_all_other_online_parameters() {
         let options: Options = toml::from_str("optical_flow_detection_grid_size = 20").unwrap();
         let mut expected = live_vio_config(&Options::default()).unwrap();
-        assert_eq!(expected.optical_flow_detection_grid_size, 50);
         expected.optical_flow_detection_grid_size = 20;
         assert_eq!(live_vio_config(&options).unwrap(), expected);
     }
@@ -619,30 +618,5 @@ mod config_tests {
                 relative.translation.vector.norm_squared()
             );
         }
-    }
-
-    #[test]
-    fn the_board_hil_configuration_preserves_live_vio_settings() {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Document {
-            precision: Precision,
-            vio: Options,
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../configs/rootslam-hil.toml");
-        let document = std::fs::read_to_string(&path).expect("板端 HIL 配置随仓库发布");
-        let parsed: Document = toml::from_str(&document).expect("板端 HIL 配置可解析");
-        assert_eq!(parsed.precision, Precision::Float32);
-        assert!(!parsed.vio.map && !parsed.vio.loops);
-        let mut expected = crate::config::initial_vio_config(&Options::default()).unwrap();
-        expected.vio_init_yaw_weight = None;
-        expected.vio_init_tilt_weight = 1e4;
-        expected.vio_init_velocity_weight = 1e4;
-        expected.optical_flow_rematch_stereo = true;
-        expected.optical_flow_levels = 1;
-        expected.optical_flow_pattern = 50;
-        expected.optical_flow_detection_grid_size = 16;
-        assert_eq!(live_vio_config(&parsed.vio).unwrap(), expected);
     }
 }

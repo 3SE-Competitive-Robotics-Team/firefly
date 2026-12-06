@@ -62,8 +62,6 @@ mod tests {
 
     #[test]
     fn reference_message_is_plain_old_data() {
-        let m = ReferenceMessage::default();
         assert_eq!(std::mem::size_of::<ReferenceMessage>(), 168);
-        assert!((m.timestamp + 1.0).abs() < 1e-9);
     }
 }

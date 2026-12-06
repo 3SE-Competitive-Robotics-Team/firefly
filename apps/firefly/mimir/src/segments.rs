@@ -17,7 +17,7 @@ use crate::failure;
 const MAX_CHUNKS: usize = 4096;
 const INITIAL_FOOTER_BYTES: u64 = 256 * 1024;
 const FOOTER_BYTES_PER_MESSAGE: u64 = 1024;
-const RETRY_PERIOD: Duration = Duration::from_secs(1);
+pub(super) const RETRY_PERIOD: Duration = Duration::from_secs(1);
 
 /// The encoder submits each data message in a single write. Keep its projected
 /// footer credit available until `finish()` starts submitting the footer itself.

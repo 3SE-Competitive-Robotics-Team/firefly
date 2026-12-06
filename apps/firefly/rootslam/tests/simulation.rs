@@ -26,10 +26,13 @@ fn simulation() -> Simulation {
 #[test]
 fn simulated_vision_and_imu_complete_the_application_queues() {
     let simulation = simulation();
+    let config = VioConfig {
+        vio_enforce_realtime: false,
+        ..Default::default()
+    };
     for use_double in [false, true] {
         let states =
-            firefly_rootslam::simulation::run(&simulation, &VioConfig::default(), true, use_double)
-                .unwrap();
+            firefly_rootslam::simulation::run(&simulation, &config, true, use_double).unwrap();
         assert_eq!(states.len(), simulation.frame_timestamps.len());
         for (state, time) in states.iter().zip(&simulation.frame_timestamps) {
             assert_eq!(state.state.pose.t_ns, *time);

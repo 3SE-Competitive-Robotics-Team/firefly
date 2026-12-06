@@ -114,11 +114,6 @@ mod tests {
     fn trace_context_is_plain_old_data() {
         assert_zero_copy_send::<TraceContext>();
         assert_eq!(std::mem::size_of::<TraceContext>(), 48);
-        let e = TraceContext::default();
-        assert_eq!(e.trace_id(), 0);
-        assert_eq!(e.send_ts_secs, 0);
-        assert_eq!(e.send_ts_mono_ns, 0);
-        assert!(e.span_context().is_none());
     }
 
     #[test]

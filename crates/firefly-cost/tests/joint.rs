@@ -3,10 +3,7 @@
 
 #![allow(clippy::similar_names)]
 
-use firefly_cost::{
-    Accumulator, FeasibilityPenalty, FormationPenalty, MincoCost, ObstaclePenalty, Peer,
-    SwarmPenalty,
-};
+use firefly_cost::{Accumulator, FeasibilityPenalty, MincoCost, ObstaclePenalty};
 use firefly_map::Plane;
 use firefly_trajectory::{Endpoint, Minco, MincoBuilder, SolverOrder};
 use nalgebra::{Point3, Vector3};
@@ -34,25 +31,6 @@ fn minco() -> Minco {
             &[0.8, 1.0, 1.2],
         )
         .unwrap()
-}
-
-fn peer() -> Peer {
-    let start = Endpoint {
-        position: Vector3::new(1.8, 0.9, 0.4),
-        velocity: Vector3::new(0.2, -0.1, 0.05),
-        acceleration: Vector3::zeros(),
-    };
-    let end = Endpoint {
-        position: Vector3::new(2.1, 1.1, 0.5),
-        velocity: Vector3::new(0.3, 0.1, -0.05),
-        ..start
-    };
-    let trajectory = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-        .build(&[], &[1.4])
-        .unwrap()
-        .solve()
-        .unwrap();
-    Peer::new(1, 0.15, trajectory, 0.45)
 }
 
 fn costs(variant: usize) -> Vec<MincoCost> {
@@ -86,13 +64,6 @@ fn costs(variant: usize) -> Vec<MincoCost> {
                 1.0,
                 ObstaclePenalty::new(clearance, soft_clearance, 2.3, 0.7, 5, planes)
                     .with_two_thirds(cutoff),
-            )),
-            ..MincoCost::default()
-        },
-        MincoCost {
-            swarm: Some((
-                1.7,
-                SwarmPenalty::new(0.5, 2.0, 1.0, vec![peer()]).with_two_thirds(cutoff),
             )),
             ..MincoCost::default()
         },
@@ -177,7 +148,7 @@ fn joint_matches_pinned_cpp_per_term_and_all_gradient_spaces() {
 }
 
 #[test]
-fn joint_preserves_formation_and_accumulator_reset() {
+fn joint_gradients_match_finite_differences_and_reset_between_calls() {
     let minco = minco();
     let trajectory = minco.solve().unwrap();
     let cost = MincoCost {
@@ -185,22 +156,7 @@ fn joint_preserves_formation_and_accumulator_reset() {
         weight_smoothness: 1.2,
         weight_time: 0.4,
         feasibility: Some((0.3, FeasibilityPenalty::new(1.2, 2.0, 4.0).with_samples(7))),
-        swarm: Some((
-            0.5,
-            SwarmPenalty::new(0.5, 2.0, 1.0, vec![peer()]).with_samples(7),
-        )),
         weight_sqrvariance: 0.8,
-        formation: Some((
-            0.6,
-            FormationPenalty::new(
-                Vector3::zeros(),
-                Vector3::new(4.0, 2.0, 0.0),
-                vec![Vector3::zeros(), Vector3::new(0.3, 0.2, 0.1)],
-                0,
-                vec![peer()],
-            )
-            .with_samples(7),
-        )),
         ..MincoCost::default()
     };
     let mut acc = Accumulator::new(1);
@@ -252,58 +208,4 @@ fn joint_preserves_formation_and_accumulator_reset() {
     assert_eq!(joint(&inactive, &trajectory, &mut acc), 0.0);
     assert_eq!(acc.d_f_d_c.amax(), 0.0);
     assert_eq!(acc.d_f_d_t.amax(), 0.0);
-}
-
-#[test]
-fn joint_records_swarm_minimum_on_the_same_cutoff_and_resets_each_callback() {
-    let endpoint = firefly_trajectory::Endpoint {
-        position: Vector3::zeros(),
-        velocity: Vector3::x(),
-        acceleration: Vector3::zeros(),
-    };
-    let trajectory = firefly_trajectory::MincoBuilder::new(
-        firefly_trajectory::SolverOrder::MinimumJerk,
-        endpoint,
-        firefly_trajectory::Endpoint {
-            position: Vector3::x(),
-            ..endpoint
-        },
-    )
-    .build(&[], &[1.])
-    .unwrap()
-    .solve()
-    .unwrap();
-    let hover = firefly_trajectory::Endpoint {
-        position: Vector3::zeros(),
-        velocity: Vector3::zeros(),
-        acceleration: Vector3::zeros(),
-    };
-    let peer_trajectory = firefly_trajectory::MincoBuilder::new(
-        firefly_trajectory::SolverOrder::MinimumJerk,
-        hover,
-        hover,
-    )
-    .build(&[], &[2.])
-    .unwrap()
-    .solve()
-    .unwrap();
-    let mut cost = MincoCost {
-        samples_per_piece: 5,
-        swarm: Some((
-            0.,
-            SwarmPenalty::new(0.5, 2., 1., vec![Peer::new(1, 0., peer_trajectory, 0.5)])
-                .with_two_thirds(3),
-        )),
-        ..MincoCost::default()
-    };
-    let mut minimum = vec![0.];
-    let mut acc = Accumulator::new(1);
-    cost.add_pvaj_grad_cost(&trajectory, &mut acc, &mut Vec::new(), &mut minimum);
-    // p(t)=t，主积分排除 t=0；首个有效采样 t=0.2。
-    close(minimum[0], 0.04);
-    cost.swarm.as_mut().unwrap().1.peers[0].clearance = 0.;
-    let mut shifted = trajectory.clone();
-    shifted.coefficients_mut()[(0, 0)] = 2.;
-    cost.add_pvaj_grad_cost(&shifted, &mut acc, &mut Vec::new(), &mut minimum);
-    close(minimum[0], 2.2_f64.powi(2));
 }

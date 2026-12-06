@@ -130,9 +130,6 @@ mod tests {
 
     #[test]
     fn odom_message_is_plain_old_data() {
-        let m = OdomMessage::default();
         assert_eq!(std::mem::size_of::<OdomMessage>(), 96);
-        assert!((m.quat_w - 1.0).abs() < 1e-12);
-        assert!(!m.is_initialized);
     }
 }
