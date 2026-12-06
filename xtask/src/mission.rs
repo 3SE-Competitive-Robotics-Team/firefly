@@ -360,6 +360,7 @@ fn install_daemon(root: &Path, prefix: &Path, plans: &[Plan]) -> io::Result<Path
     fs::create_dir(prefix.join("bin"))?;
     fs::create_dir(prefix.join("configs"))?;
     std::os::unix::fs::symlink(root.join("logs"), prefix.join("logs"))?;
+    std::os::unix::fs::symlink(root.join("models"), prefix.join("models"))?;
     let high = plans
         .iter()
         .flat_map(|p| &p.waypoints)
