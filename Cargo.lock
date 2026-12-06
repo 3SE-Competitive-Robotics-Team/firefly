@@ -3537,6 +3537,7 @@ version = "0.1.0"
 dependencies = [
  "firefly-error",
  "nalgebra",
+ "proptest",
 ]
 
 [[package]]

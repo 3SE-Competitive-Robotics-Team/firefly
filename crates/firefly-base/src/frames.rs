@@ -97,8 +97,25 @@ impl RigidTransform {
         self.source
     }
     /// 由已合成的 `Isometry` 构造，并使用与 [`RigidTransform::from_parts`] 相同的
-    /// 校验（有限值、单位四元数、同系恒等）。
-    fn from_isometry(target: FrameId, source: FrameId, pose: Isometry3<f64>) -> Result<Self> {
+    /// 数值校验。闭合链的恒等容差由调用方按操作数尺度给出。
+    fn from_isometry(
+        target: FrameId,
+        source: FrameId,
+        pose: Isometry3<f64>,
+        identity_tolerance: f64,
+    ) -> Result<Self> {
+        if target == source {
+            if pose.translation.vector.norm() > identity_tolerance
+                || pose.rotation.angle() > identity_tolerance
+            {
+                return Err(invalid("same-frame transform must be identity"));
+            }
+            return Ok(Self {
+                target,
+                source,
+                pose: Isometry3::identity(),
+            });
+        }
         let q = pose.rotation.quaternion();
         Self::from_parts(
             target,
@@ -130,7 +147,16 @@ impl RigidTransform {
         if self.source != rhs.target {
             return Err(invalid("transform composition frame mismatch"));
         }
-        Self::from_isometry(self.target, rhs.source, self.pose * rhs.pose)
+        let pose = self.pose * rhs.pose;
+        let scale = self
+            .pose
+            .translation
+            .vector
+            .norm()
+            .max(rhs.pose.translation.vector.norm());
+        // A closed chain carries absolute error proportional to the translation
+        // magnitude, so its identity tolerance scales with the operands.
+        Self::from_isometry(self.target, rhs.source, pose, 1e-12 * (1.0 + scale))
     }
     #[must_use]
     pub fn point(&self, p: Point3<f64>) -> Point3<f64> {

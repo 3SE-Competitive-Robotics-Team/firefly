@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9e6f6cfdc30b019ec2f9dff291d7edcb1704c9c643ea1801910c17c00f801cd6 # shrinks to map_odom = RigidTransform { target: FrameId(0), source: FrameId(1), pose: Isometry { rotation: [-0.24035397002067233, 0.5650897435310421, 0.5980054598102114, 0.5150660354639013], translation: [-880.5746851970935, 0.0, -565.9822770036287] } }

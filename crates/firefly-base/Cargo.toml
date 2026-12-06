@@ -14,5 +14,8 @@ readme.workspace = true
 nalgebra.workspace = true
 firefly-error.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true
