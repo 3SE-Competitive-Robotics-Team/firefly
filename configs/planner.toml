@@ -6,7 +6,7 @@
 # 三维轨迹速度上限（m/s）。
 max_velocity = 3.0
 # 障碍净距（米）：地图膨胀、A*、轨迹细检和障碍代价硬阈值共用。
-obstacle_clearance = 0.4
+obstacle_clearance = 0.1
 # 作业高度边界（米，地图 z）；默认会话地图以静止启动位置为零。
 # 这是任务范围约束，不提供场地定位或地形。目标和范围均使用局部 odom 坐标。
 virtual_ground = -0.505

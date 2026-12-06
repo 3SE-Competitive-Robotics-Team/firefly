@@ -70,7 +70,7 @@ odom_from_field_xyzw = [0.0, 0.0, 0.0, 1.0]"#;
             "/../../../configs/planner.toml"
         ))
         .expect("shipped configs/planner.toml must parse");
-        assert!((cfg.config.obstacle_clearance - 0.4).abs() < 1e-12);
+        assert!((cfg.config.obstacle_clearance - 0.1).abs() < 1e-12);
         assert_eq!(cfg.config.max_velocity, 3.0);
         assert_eq!(
             cfg.config.max_velocity,
