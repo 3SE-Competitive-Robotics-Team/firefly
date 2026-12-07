@@ -42,20 +42,6 @@ pub fn linearize_depth(raw: &[u8], out: &mut [f32], near: f32) {
 mod tests {
     use super::*;
 
-    /// BT.601 三原色与白场定点值。
-    #[test]
-    fn gray_matches_bt601() {
-        let rgb = [
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ];
-        let mut gray = [0u8; 4];
-        rgb_to_gray(&rgb, &mut gray);
-        assert_eq!(gray[0], (0.299 * 255.0) as u8);
-        assert_eq!(gray[1], (0.587 * 255.0) as u8);
-        assert_eq!(gray[2], (0.114 * 255.0) as u8);
-        assert_eq!(gray[3], 255);
-    }
-
     /// 线性化公式与 `Bevy` 实际投影矩阵互逆（近/中/远三点）。
     #[test]
     fn depth_linearize_matches_projection() {

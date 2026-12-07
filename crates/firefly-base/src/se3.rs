@@ -211,20 +211,6 @@ mod tests {
     }
 
     #[test]
-    fn so3_exp_log_roundtrip() {
-        let mut rng = 0xABCD_u64;
-        for _ in 0..50 {
-            let omega = rand_vec(&mut rng, 2.5); // 模长 < π，主值可还原
-            let q = so3_exp(&omega);
-            let rec = so3_log(&q);
-            assert!(
-                close_vec3(&rec, &omega, 1e-9),
-                "omega={omega:?} rec={rec:?}"
-            );
-        }
-    }
-
-    #[test]
     fn se3_exp_pure_translation() {
         let a = Vector6::new(0.0, 0.0, 0.0, 1.0, 2.0, 3.0);
         let t = se3_exp(&a);

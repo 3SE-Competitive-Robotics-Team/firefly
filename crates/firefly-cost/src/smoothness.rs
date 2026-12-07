@@ -114,26 +114,4 @@ mod tests {
         let cost = SmoothnessPenalty.evaluate(&minco2);
         assert!((cost - 720.0).abs() < 1e-6, "cost={cost}");
     }
-    #[test]
-    fn zero_velocity_trajectory_has_positive_energy() {
-        use firefly_trajectory::{Endpoint, MincoBuilder, SolverOrder};
-        use nalgebra::Vector3;
-        let start = Endpoint {
-            position: Vector3::zeros(),
-            velocity: Vector3::zeros(),
-            acceleration: Vector3::zeros(),
-        };
-        let end = Endpoint {
-            position: Vector3::new(1.0, 0.0, 0.0),
-            velocity: Vector3::zeros(),
-            acceleration: Vector3::zeros(),
-        };
-        let minco = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-            .build(&[], &[1.0])
-            .unwrap();
-        let traj = minco.solve().unwrap();
-        // 单段静止到静止最小 jerk：jerk = 60t−30 → ∫jerk² = 720
-        let cost = SmoothnessPenalty.evaluate(&traj);
-        assert!((cost - 720.0).abs() < 1e-6, "cost={cost}");
-    }
 }

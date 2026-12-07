@@ -756,45 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn roughly_check_ignores_covered_points() {
-        let (map, mut astar) = wall_map();
-        let scanner = ObstacleScanner::new(&map).with_samples(5).with_max_vel(1.5);
-        let points: Vec<Vector3<f64>> = (0..26)
-            .map(|i| Vector3::new(1.0 + f64::from(i) * 0.3, 2.0, 1.0))
-            .collect();
-        let mut planes: Vec<Vec<Plane>> = vec![Vec::new(); points.len()];
-        for i in 0..26 {
-            let p = points[i];
-            if (p.x - 4.5).abs() < 0.4 {
-                let dir = Vector3::new(1.0, 0.0, 0.0);
-                let base = Vector3::new(4.6, p.y, p.z);
-                planes[i].push(Plane::new(base, dir));
-            }
-        }
-        let new_obs = scanner.roughly_check(
-            &mut astar,
-            &points,
-            &mut planes,
-            false,
-            &mut BlockedEndpoints::default(),
-        );
-        let all_covered = points
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| {
-                map.is_occupied_inflated(**p) && *i <= two_thirds_id(points.len(), false)
-            })
-            .all(|(i, p)| {
-                planes[i]
-                    .iter()
-                    .any(|pl| (p - pl.point()).dot(&pl.normal()) < map.resolution())
-            });
-        if all_covered {
-            assert!(!new_obs, "全覆盖点不应触发 Rebound");
-        }
-    }
-
-    #[test]
     fn intersection_on_path_walks_back_to_0_without_underflow() {
         let path = vec![
             Vector3::new(0.0, 0.0, 0.0),

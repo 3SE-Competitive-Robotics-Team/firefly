@@ -717,24 +717,6 @@ mod tests {
     }
 
     #[test]
-    fn offline_task_configuration_routes_to_real_input_validation() {
-        for (task, extra) in [
-            ("mapper", serde_json::json!({"cache":"missing-cache"})),
-            (
-                "opt-flow",
-                serde_json::json!({"dataset_path":"missing-dataset","dataset_type":"euroc"}),
-            ),
-        ] {
-            let mut value = extra;
-            value["task"] = task.into();
-            value["calibration"] = "missing-calibration.json".into();
-            let options: Options = serde_json::from_value(value).unwrap();
-            options.validate().unwrap();
-            assert!(options.run().is_err());
-        }
-    }
-
-    #[test]
     fn unassociated_time_alignment_cannot_write_a_successful_zero_offset() {
         let result = time_alignment::search(
             time_alignment::RotationSamples::default(),

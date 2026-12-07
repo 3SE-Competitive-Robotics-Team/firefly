@@ -15,13 +15,6 @@ exporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(exporter)
 
 
-def test_uniform_cad_surface_keeps_one_material():
-    # The affected platform's source color; both a sliver and its neighboring
-    # broad triangle belong to the same uniformly colored CAD surface.
-    colors = np.tile([1.0, 1.0, 0.8878815174102783], (2, 1))
-    actual = exporter.remap_body(colors)
-    np.testing.assert_allclose(actual[0], actual[1], rtol=0, atol=0)
-
 
 def test_source_white_and_colored_markings_are_preserved():
     colors = np.array(

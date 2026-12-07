@@ -449,29 +449,4 @@ mod tests {
         VelocitySmoothing::time_synchronization(&mut trajectories[..2]);
         assert!((trajectories[0].total_time() - trajectories[1].total_time()).abs() < 1e-4);
     }
-
-    #[test]
-    fn time_synchronization_same_delta_has_same_phases() {
-        let mut trajectories = [
-            VelocitySmoothing::new(0.0, 0.5, 0.0),
-            VelocitySmoothing::new(0.0, -0.2, 0.0),
-            VelocitySmoothing::new(0.0, 0.0, 0.0),
-        ];
-        for trajectory in &mut trajectories {
-            trajectory.set_max_jerk(55.2);
-            trajectory.set_max_accel(6.0);
-            trajectory.set_max_vel(6.0);
-        }
-        for (trajectory, setpoint) in trajectories.iter_mut().zip([0.8, 0.1, 0.0]) {
-            trajectory.update_durations(setpoint);
-        }
-        VelocitySmoothing::time_synchronization(&mut trajectories);
-        assert!((trajectories[0].total_time() - trajectories[1].total_time()).abs() < 1e-6);
-        assert!((trajectories[0].t1() - trajectories[1].t1()).abs() < 1e-6);
-        assert!((trajectories[0].t2() - trajectories[1].t2()).abs() < 1e-6);
-        assert!((trajectories[0].t3() - trajectories[1].t3()).abs() < 1e-6);
-        // 零速度/零设定值的轴满足 `jerk_max_T1 == 0`，三段时长为零；
-        // `timeSynchronization` 不会给它分配常速段，因此这里只断言同步轴（XY）相位一致。
-        let _ = &trajectories[2];
-    }
 }

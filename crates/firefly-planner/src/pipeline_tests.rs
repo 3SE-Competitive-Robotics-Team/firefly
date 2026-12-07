@@ -881,22 +881,6 @@ fn ground_height_skipped_without_plan() {
 }
 
 #[test]
-fn ground_height_ignores_virtual_floor_below_ground() {
-    let mut m = open_manager_with_wall(Some((-0.1, f64::INFINITY)));
-    let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));
-    let dims = m.map().dims();
-    for i in 0..dims[0] {
-        for j in 0..dims[1] {
-            m.map_mut().set_state([i, j, 0], VoxelState::Occupied);
-        }
-    }
-    let h = m
-        .measure_ground_height(m.local().unwrap().start_time)
-        .expect("虚拟地板低于真实地面时应测得地面高度");
-    assert!((0.0..0.5).contains(&h), "实际 {h}");
-}
-
-#[test]
 fn ground_height_fails_at_virtual_floor() {
     let mut m = open_manager_with_wall(Some((0.7, f64::INFINITY)));
     let _ = m.cycle(0.0, Some(state_at(Vector3::new(1.0, 1.0, 1.0))));

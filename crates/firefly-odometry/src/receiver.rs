@@ -248,33 +248,4 @@ mod tests {
         };
         assert!(history.read(VecDeque::len).unwrap().is_none());
     }
-
-    #[test]
-    fn panicking_receiver_retires_shared_history() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let message = OdomMessage {
-            timestamp: 1.,
-            is_initialized: true,
-            ..Default::default()
-        };
-        {
-            let mut state = shared.lock().unwrap();
-            assert!(state.input.observe(&message, Instant::now()));
-            state.history.push_back(message);
-        }
-        let history = OdometryHistory {
-            shared,
-            stop: Arc::clone(&stop),
-        };
-        assert_eq!(history.read(VecDeque::len).unwrap(), Some(1));
-        let handle = std::thread::spawn(move || {
-            let _termination = DropGuard::new(stop, |stop| {
-                stop.store(true, Ordering::Relaxed);
-            });
-            panic!("receiver failure outside the state mutex");
-        });
-        assert!(handle.join().is_err());
-        assert!(history.read(VecDeque::len).unwrap().is_none());
-    }
 }

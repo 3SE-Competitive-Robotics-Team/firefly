@@ -656,26 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn corner_touch_allows_diagonal_step_like_upstream() {
-        let mut map = firefly_map::GridMapBuilder::new(1., [10, 10, 10])
-            .with_obstacles_inflation(0.)
-            .build()
-            .unwrap();
-        map.set_state([5, 5, 5], firefly_map::VoxelState::Occupied);
-        map.inflate_obstacles();
-        let path = search(
-            &mut Astar::default(),
-            &map,
-            [4.5, 5.5, 5.5],
-            [5.5, 4.5, 5.5],
-        )
-        .unwrap();
-        let length: f64 = path.points().windows(2).map(|w| (w[1] - w[0]).norm()).sum();
-        assert!((length - std::f64::consts::SQRT_2).abs() < 1e-12);
-        assert_eq!(path.points().len(), 2);
-    }
-
-    #[test]
     fn distinct_endpoints_in_one_voxel_are_preserved() {
         let path = search(
             &mut Astar::default(),

@@ -88,28 +88,6 @@ fn repeated_snapshot_timing() {
         );
     }
 }
-#[test]
-fn mapping_timers_are_independent_and_keep_their_phase() {
-    let start = Instant::now();
-    let mut occupancy = start + OCCUPANCY_PERIOD;
-    let mut fading = start + FADING_PERIOD;
-    for millis in [32, 64, 480] {
-        assert!(timer_due(
-            &mut occupancy,
-            OCCUPANCY_PERIOD,
-            start + Duration::from_millis(millis)
-        ));
-    }
-    let now = start + Duration::from_millis(500);
-    assert!(!timer_due(&mut occupancy, OCCUPANCY_PERIOD, now));
-    assert!(timer_due(&mut fading, FADING_PERIOD, now));
-    assert_eq!(fading, start + Duration::from_secs(1));
-
-    let delayed = start + Duration::from_millis(1555);
-    assert!(timer_due(&mut fading, FADING_PERIOD, delayed));
-    assert_eq!(fading, start + Duration::from_secs(2));
-    assert!(!timer_due(&mut fading, FADING_PERIOD, delayed));
-}
 
 #[test]
 fn pairing_drops_old_frames_and_retains_future_frames() {

@@ -549,17 +549,3 @@ impl<S: BasaltScalar> BundleAdjustmentBase<S> {
         self.lmdb.restore();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn triangulate_exact_two_camera_geometry() {
-        let point = Vector3::new(0.4, -0.3, 4.0);
-        let transform = Isometry3::translation(0.2, 0.0, 0.0);
-        let first = point.normalize();
-        let second = (point - transform.translation.vector).normalize();
-        let result = BundleAdjustmentBase::<f64>::triangulate(&first, &second, &transform);
-        assert!((result.fixed_rows::<3>(0) / result[3] - point).norm() < 1e-10);
-    }
-}

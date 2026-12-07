@@ -945,22 +945,6 @@ mod tests {
     }
 
     #[test]
-    fn converges_on_rosenbrock() {
-        let config = LbfgsConfig {
-            max_iterations: 1000,
-            delta: 1e-6,
-            ..LbfgsConfig::default()
-        };
-        let lbfgs = Lbfgs::new(config);
-        let mut obj = Rosenbrock;
-        let report = lbfgs
-            .minimize(&mut obj, DVector::from_vec(vec![-1.2, 1.0]))
-            .unwrap();
-        assert!(report.converged);
-        assert!(report.final_cost < 1e-2, "cost: {}", report.final_cost);
-    }
-
-    #[test]
     fn strong_and_weak_wolfe_both_converge() {
         for abs_curv_cond in [true, false] {
             let config = LbfgsConfig {

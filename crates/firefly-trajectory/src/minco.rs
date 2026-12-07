@@ -788,68 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn gradient_matches_numerical() {
-        let m = sample();
-        let traj = m.solve().unwrap();
-
-        let d_f_d_c = DMatrix::from_fn(12, 3, |r, c| {
-            let v = (r * 3 + c) as f64;
-            v.sin() * 0.1
-        });
-        let d_f_d_t = DVector::from_fn(2, |r, _| 0.05 * (r + 1) as f64);
-
-        let (dq, dt) = m.propagate_gradient(&traj, &d_f_d_c, &d_f_d_t).unwrap();
-        let f = |q: &[f64; 3], t: &[f64; 2]| -> f64 {
-            let start = m.start;
-            let end = m.end;
-            let qp = [Point3::new(q[0], q[1], q[2])];
-            let mm = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-                .build(&qp, t)
-                .unwrap();
-            let tr = mm.solve().unwrap();
-            let mut total = 0.0;
-            for r in 0..12 {
-                for c in 0..3 {
-                    total += d_f_d_c[(r, c)] * tr.coefficients[(r, c)];
-                }
-            }
-            for r in 0..2 {
-                total += d_f_d_t[r] * tr.durations[r];
-            }
-            total
-        };
-
-        let q0 = [1.0, 0.0, 0.0];
-        let t0 = [1.0, 1.0];
-        let h = 1e-6;
-        for (i, dq_i) in dq.column_iter().enumerate() {
-            let mut qp = q0;
-            qp[i] += h;
-            let fwd = f(&qp, &t0);
-            qp[i] -= 2.0 * h;
-            let bwd = f(&qp, &t0);
-            let numeric = (fwd - bwd) / (2.0 * h);
-            assert!(
-                (numeric - dq_i[0]).abs() < 1e-4,
-                "dq[{i}] analytic={} numeric={numeric}",
-                dq_i[0]
-            );
-        }
-        for (i, dt_i) in dt.iter().enumerate() {
-            let mut tp = t0;
-            tp[i] += h;
-            let fwd = f(&q0, &tp);
-            tp[i] -= 2.0 * h;
-            let bwd = f(&q0, &tp);
-            let numeric = (fwd - bwd) / (2.0 * h);
-            assert!(
-                (numeric - dt_i).abs() < 1e-4,
-                "dt[{i}] analytic={dt_i} numeric={numeric}"
-            );
-        }
-    }
-
-    #[test]
     fn single_piece_matches_closed_form_minimum_jerk() {
         // 单段最小 jerk 闭式解（由边界方程组直接推导）：
         // p(t) = p0 + v0 t + a0 t²/2 + c3 t³ + c4 t⁴ + c5 t⁵

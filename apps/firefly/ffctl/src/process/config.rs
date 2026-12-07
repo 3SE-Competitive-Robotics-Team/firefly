@@ -146,12 +146,6 @@ fn sync_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// 读取指定名字的 `autostart`；名字不存在时返回 `None`。
-#[cfg(test)]
-pub(crate) fn autostart_of<'a>(config: &'a Config, name: &str) -> Option<&'a Process> {
-    config.processes.iter().find(|process| process.name == name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,12 +238,5 @@ extra = 1
         assert!(config.set_autostart(&["nope".to_owned()], true).is_err());
         assert!(!config.processes[1].autostart);
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn autostart_lookup() {
-        let config: Config = toml::from_str(SAMPLE).unwrap();
-        assert!(autostart_of(&config, "firefly-rootslam").is_some());
-        assert!(autostart_of(&config, "nope").is_none());
     }
 }

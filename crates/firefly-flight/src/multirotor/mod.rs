@@ -2,7 +2,7 @@
 
 pub mod allocation;
 pub mod attitude_control;
-pub mod attitude_control_math;
+mod attitude_control_math;
 pub mod control_math;
 pub mod controller;
 pub mod frames;

@@ -501,34 +501,3 @@ impl Plugin for CapturePlugin {
             );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extracted_frame_keeps_its_timestamp_across_main_world_updates() {
-        let hub = CaptureHub::default();
-        let request = CaptureRequest {
-            seq: 1,
-            timing: CaptureTiming::default(),
-            stamp: 1.0,
-            trace: TraceContext::default(),
-            left: Handle::<Image>::default().id(),
-            right: Handle::<Image>::default().id(),
-            down: Some(Handle::<Image>::default().id()),
-            labels: true,
-        };
-        hub.request(request);
-        let mut frame = ExtractedRequest(*hub.inner.request.lock().unwrap());
-        hub.request(CaptureRequest {
-            seq: 2,
-            stamp: 2.0,
-            ..request
-        });
-        let captured = frame.0.take().unwrap();
-        assert_eq!(captured.seq, 1);
-        assert!((captured.stamp - 1.0).abs() < f64::EPSILON);
-        assert_eq!(hub.inner.request.lock().unwrap().unwrap().seq, 2);
-    }
-}

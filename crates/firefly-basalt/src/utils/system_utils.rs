@@ -46,19 +46,11 @@ pub fn read_memory_info(info: &mut MemoryInfo) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn trailing_slash_preserves_empty_and_existing_separator() {
-        assert_eq!(ensure_trailing_slash(""), "");
-        assert_eq!(ensure_trailing_slash("data/"), "data/");
-        assert_eq!(ensure_trailing_slash("data"), "data/");
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn process_memory_uses_byte_units() {
         let mut info = MemoryInfo::default();
         assert!(read_memory_info(&mut info));

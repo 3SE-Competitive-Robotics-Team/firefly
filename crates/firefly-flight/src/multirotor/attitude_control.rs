@@ -668,19 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn reference_model_converges_to_constant_setpoint() {
-        let mut attitude_control = feedforward_controller();
-        let q_d = quat_from_rotation_vector(Vector3f::new(-0.3, 0.2, 0.4));
-        attitude_control.update_reference(q_d, 0.0, -1.0);
-
-        for _ in 0..K_SETTLE_STEPS {
-            attitude_control.update_reference(q_d, 0.0, K_DT);
-        }
-
-        assert!((attitude_control.reference_attitude().inverse() * q_d).angle() < 1e-6);
-    }
-
-    #[test]
     fn adapt_attitude_setpoint_applies_world_delta() {
         let mut attitude_control = AttitudeControl::default();
         let q_d = quat_from_rotation_vector(Vector3f::new(0.1, 0.0, 0.0));

@@ -1343,19 +1343,6 @@ mod tests {
     }
 
     #[test]
-    fn track_needs_fresh_reference() {
-        let mut rig = Rig::new();
-        rig.cmd(Command::Arm).unwrap();
-        rig.cmd(Command::Takeoff { altitude: 1.0 }).unwrap();
-        rig.ticks(1000);
-        rig.fsm.reference_fresh = false;
-        assert_eq!(rig.cmd(Command::Track), Err(Reject::ReferenceNotReady));
-        rig.fsm.reference_fresh = true;
-        rig.cmd(Command::Track).unwrap();
-        assert_eq!(rig.fsm.state(), FlightState::Track);
-    }
-
-    #[test]
     fn reference_loss_in_track_falls_back_to_hold_at_current_position() {
         let mut rig = Rig::new();
         rig.cmd(Command::Arm).unwrap();

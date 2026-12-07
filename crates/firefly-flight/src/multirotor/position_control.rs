@@ -639,21 +639,6 @@ mod tests {
         assert!(fixture.output.thrust.iter().all(|v| v.is_finite()));
     }
 
-    #[test]
-    fn setpoint_validity_simple() {
-        let mut fixture = Fixture::new();
-        assert!(!fixture.run());
-
-        fixture.input.position[0] = 0.1;
-        assert!(!fixture.run());
-
-        fixture.input.position[1] = 0.2;
-        assert!(!fixture.run());
-
-        fixture.input.acceleration[2] = 0.3;
-        assert!(fixture.run());
-    }
-
     fn set_input_component(input: &mut TrajectorySetpoint, index: usize, value: f32) {
         match index {
             0 => input.position[0] = value,

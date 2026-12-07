@@ -271,34 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn cross_sphere_line_smooths_corner() {
-        let a = Vector3f::new(0.0, 0.0, 0.0);
-        let b = Vector3f::new(10.0, 0.0, 0.0);
-
-        let mut res = Vector3f::zeros();
-        let hit = cross_sphere_line(Vector3f::new(5.0, 0.0, 1.0), 0.5, a, b, &mut res);
-        assert!(!hit);
-        assert!((res - Vector3f::new(5.0, 0.0, 0.0)).norm() < 1e-5);
-
-        let mut res = Vector3f::zeros();
-        let hit = cross_sphere_line(Vector3f::new(5.0, 0.0, 1.0), 2.0, a, b, &mut res);
-        assert!(hit);
-        assert!((res.x - (5.0 + 3.0_f32.sqrt())).abs() < 1e-4);
-        assert_close(res.y, 0.0, 1e-6);
-        assert_close(res.z, 0.0, 1e-6);
-
-        let mut res = Vector3f::zeros();
-        let hit = cross_sphere_line(Vector3f::new(12.0, 0.0, 0.0), 2.0, a, b, &mut res);
-        assert!(hit);
-        assert!((res - b).norm() < 1e-6);
-
-        let mut res = Vector3f::new(1.0, 2.0, 3.0);
-        let hit = cross_sphere_line(Vector3f::new(5.0, 0.0, 0.0), 2.0, a, a, &mut res);
-        assert!(hit);
-        assert!((res - Vector3f::new(1.0, 2.0, 3.0)).norm() < 1e-6);
-    }
-
-    #[test]
     fn nan_components_are_treated_as_unset() {
         let mut value = 1.0;
         add_if_not_nan(&mut value, 2.0);

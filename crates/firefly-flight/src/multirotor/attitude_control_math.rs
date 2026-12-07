@@ -1,30 +1,4 @@
-//! NED 世界系、FRD 机体系；`q_sp_tilt` 是不含偏航的纯倾斜四元数。
-//! 世界系中的推力轴重定向保持倾角大小，反向平行时取正交轴 180° 旋转。
-
-#![allow(clippy::wildcard_imports)]
-
-use super::types::*;
-
-/// 把纯倾斜设定点按“当前偏航 + 期望偏航”的差异重新对齐。
-///
-/// 使 `q_sp_yaw * 修正后的倾斜` 与按当前偏航旋转原倾斜设定点得到的世界系推力方向一致。
-///
-/// - `q_sp_tilt`：纯倾斜设定点（偏航 = 0），原地修正
-/// - `q_att`：当前姿态
-/// - `q_sp_yaw`：期望偏航的纯偏航四元数
-pub fn correct_tilt_setpoint_for_yaw_error(q_sp_tilt: &mut Quatf, q_att: Quatf, q_sp_yaw: Quatf) {
-    let z_unit = Vector3f::z();
-
-    let att_z = quat_dcm_z(q_att);
-    let q_tilt = shortest_arc_quat(z_unit, att_z);
-    let q_yaw = q_tilt.inverse() * q_att; // 不是欧拉偏航角
-
-    // 求使 q_yaw * q_tilt_new = q_sp_yaw * q_sp_rp_compensated 的倾斜方向
-    let q_sp_rp_compensated = q_sp_yaw.inverse() * q_yaw * *q_sp_tilt;
-
-    let att_sp_z = quat_dcm_z(q_sp_rp_compensated);
-    *q_sp_tilt = shortest_arc_quat(z_unit, att_sp_z);
-}
+use super::types::{Quatf, Vector3f};
 
 /// 从 `src` 转到 `dst` 的最短旋转。反向平行时，取与源向量最不平行的坐标轴叉乘得到旋转轴。
 pub(super) fn shortest_arc_quat(src: Vector3f, dst: Vector3f) -> Quatf {
@@ -54,59 +28,4 @@ pub(super) fn shortest_arc_quat(src: Vector3f, dst: Vector3f) -> Quatf {
     };
 
     Quatf::from_quaternion(nalgebra::Quaternion::new(w, cr[0], cr[1], cr[2]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_z_axis_near(q: Quatf, expected: Vector3f, tol: f32) {
-        let actual = quat_dcm_z(q);
-        assert!(
-            (actual - expected).norm() <= tol,
-            "actual {actual:?} expected {expected:?}"
-        );
-    }
-
-    #[test]
-    fn zero_yaw_error_leaves_tilt_unchanged() {
-        let q_sp_tilt = quat_from_rotation_vector(Vector3f::new(0.0, 0.3, 0.0));
-        let mut corrected = q_sp_tilt;
-
-        correct_tilt_setpoint_for_yaw_error(&mut corrected, Quatf::identity(), Quatf::identity());
-
-        assert_z_axis_near(corrected, quat_dcm_z(q_sp_tilt), 1e-6);
-    }
-
-    #[test]
-    fn yaw_error_compensation_matches_definition() {
-        let q_att = quat_from_rotation_vector(Vector3f::new(0.1, -0.2, 0.5));
-        let q_sp_yaw = quat_from_rotation_vector(Vector3f::new(0.0, 0.0, 0.8));
-        let q_sp_tilt = quat_from_rotation_vector(Vector3f::new(0.2, 0.15, 0.0));
-
-        let q_yaw_att = {
-            let att_z = quat_dcm_z(q_att);
-            let q_tilt = shortest_arc_quat(Vector3f::z(), att_z);
-            q_tilt.inverse() * q_att
-        };
-        let expected = q_sp_yaw.inverse() * q_yaw_att * q_sp_tilt;
-
-        let mut corrected = q_sp_tilt;
-        correct_tilt_setpoint_for_yaw_error(&mut corrected, q_att, q_sp_yaw);
-
-        assert_z_axis_near(corrected, quat_dcm_z(expected), 1e-6);
-    }
-
-    #[test]
-    fn correction_is_finite_for_upside_down_attitude() {
-        let upside_down = quat_from_rotation_vector(Vector3f::new(core::f32::consts::PI, 0.0, 0.0));
-        let mut corrected = Quatf::identity();
-
-        correct_tilt_setpoint_for_yaw_error(&mut corrected, upside_down, Quatf::identity());
-
-        assert!(corrected.scalar().is_finite());
-        assert!(corrected.vector().iter().all(|v| v.is_finite()));
-        // 180° 姿态下选取绕 +x 的 180° 倾斜，补偿后回到竖直推力方向
-        assert_z_axis_near(corrected, Vector3f::z(), 1e-6);
-    }
 }

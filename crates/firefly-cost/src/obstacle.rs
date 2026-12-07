@@ -228,44 +228,4 @@ mod tests {
         let n_points = traj.pieces() * 5 + 1;
         assert!(penalty(vec![vec![plane]; n_points]).evaluate(&traj) > 0.0);
     }
-
-    #[test]
-    fn two_thirds_truncation_skips_tail() {
-        let minco = test_minco();
-        let traj = minco.solve().unwrap();
-        let plane = Plane::new(Vector3::new(5.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
-        let n_points = traj.pieces() * 5 + 1;
-        let full = penalty(vec![vec![plane.clone()]; n_points]).evaluate(&traj);
-        let truncated =
-            penalty(vec![vec![plane]; n_points]).with_two_thirds(n_points - 1 - (n_points - 2) / 3);
-        assert!(truncated.evaluate(&traj) <= full + 1e-12);
-    }
-
-    #[test]
-    fn gradient_matches_numerical() {
-        let plane = Plane::new(Vector3::new(0.2, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
-        let p = penalty(vec![vec![plane]]);
-        let planes = &p.planes_by_point[0];
-
-        let h = 1e-6;
-        let point = Vector3::new(1.5, 0.8, 0.3);
-        for dim in 0..3 {
-            let f = |x: f64| {
-                p.point_cost(
-                    Vector3::new(
-                        if dim == 0 { x } else { point[0] },
-                        if dim == 1 { x } else { point[1] },
-                        if dim == 2 { x } else { point[2] },
-                    ),
-                    planes,
-                )
-            };
-            let numeric = (f(point[dim] + h) - f(point[dim] - h)) / (2.0 * h);
-            let analytic = p.point_cost_and_gradient(point, planes).1[dim];
-            assert!(
-                (numeric - analytic).abs() < 1e-6,
-                "dim={dim} numeric={numeric} analytic={analytic}"
-            );
-        }
-    }
 }

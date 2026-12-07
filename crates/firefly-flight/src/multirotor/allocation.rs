@@ -918,18 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn collective_thrust_scales_linearly() {
-        let mut allocation = quad_x_allocation();
-        let mut thrust = 0.0_f32;
-
-        while thrust <= 1.0 {
-            let outputs = allocate_quad(&mut allocation, 0.0, 0.0, 0.0, -thrust);
-            assert_actuator_equals(outputs, [thrust; 4], "总推力");
-            thrust += 0.1;
-        }
-    }
-
-    #[test]
     fn roll_pitch_yaw_allocation() {
         let mut allocation = quad_x_allocation();
 

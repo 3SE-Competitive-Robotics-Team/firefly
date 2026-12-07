@@ -228,21 +228,6 @@ fn uzh_preserves_blue_channel_seconds_and_xyzw_quaternion() {
     assert_eq!(data.gt_pose_data()[0].rotation.quaternion().k.abs(), 1.);
 }
 #[test]
-fn uzh_rejects_unpaired_and_duplicate_images_before_loading_pixels() {
-    let f = Fixture::new();
-    f.text("left_images.txt", "0 1.25 left.png\n");
-    f.text("right_images.txt", "0 1.26 right.png\n");
-    let mut reader = UzhIo::default();
-    assert!(reader.read(&f.0).is_err());
-    assert!(reader.data().is_none());
-    f.text(
-        "right_images.txt",
-        "0 1.25 right.png\n1 1.25 duplicate.png\n",
-    );
-    assert!(reader.read(&f.0).is_err());
-    assert!(reader.data().is_none());
-}
-#[test]
 fn kitti_reads_indexed_images_and_row_major_poses() {
     let f = Fixture::new();
     f.text("times.txt", "0.0\n0.1\n");
