@@ -2,7 +2,7 @@ use super::*;
 use crate::{io::dataset_io::ImageData, optical_flow::OpticalFlowFactory};
 use firefly_camera_models::camera::generic_camera::GenericCamera;
 use firefly_camera_models::image::image::ManagedImage;
-use nalgebra::{Isometry3, Translation3, UnitQuaternion};
+use nalgebra::{Isometry3, SVector, Translation3, UnitQuaternion};
 
 #[test]
 fn fixed_patch_arithmetic_matches_official_sse() {

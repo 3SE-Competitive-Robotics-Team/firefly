@@ -56,6 +56,13 @@ pub fn build(root: &Path, apps: &[&str], with_unpacker: bool) -> Result<()> {
         "XDG_CACHE_HOME=/work/target/container/cache",
         "--env",
         "TMPDIR=/work/target/container/tmp",
+        "--env",
+        // Allwinner A733（6×Cortex-A55 + 2×Cortex-A76）公共 ARMv8.2-A 子集，
+        // 启用 LSE 原子指令与 NEON dotprod/rdm，且在大小核上均可安全运行。
+        "RUSTFLAGS=-C target-cpu=cortex-a55",
+        "--env",
+        // 仅在板端构建启用 Thin LTO，避免宿主机 Bevy/render 的 release 测试构建耗时过长。
+        "CARGO_PROFILE_RELEASE_LTO=thin",
         &image,
         "cargo",
         "build",

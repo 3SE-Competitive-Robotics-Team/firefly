@@ -11,6 +11,7 @@ keywords = ["vision", "robotics", "slam"]
 categories = ["algorithms", "science"]
 
 [dependencies]
+faer.workspace = true
 image.workspace = true
 firefly-error.workspace = true
 firefly-opengv.workspace = true

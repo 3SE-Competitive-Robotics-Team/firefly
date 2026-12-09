@@ -374,8 +374,118 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
         let mut terminated = false;
         let mut termination_code = 3.;
         let mut last_step = 0.;
+        let mut cached_h: Option<DMatrix<S>> = None;
+        let mut cached_ldlt: Option<(S, Ldlt<S>)> = None;
+        let mut chord_steps = 0_u32;
         while iteration <= self.config.vio_max_iterations && !terminated {
             let mut stage = Timer::default();
+            if let Some(ref h_saved) = cached_h
+                && chord_steps < 3
+                && let Some((before_chord, b_chord, chord_valid)) =
+                    linearization.update_chord_rhs(&self.ba)
+            {
+                if chord_valid {
+                    stats.add("linearizeProblem", stage.reset()).format("ms");
+                    let iteration_timer = Timer::default();
+                    let lambda = self.lambda;
+                    let ldlt = match &cached_ldlt {
+                        Some((cached_lambda, factor)) if *cached_lambda == lambda => factor,
+                        _ => {
+                            let mut damped = h_saved.clone();
+                            for i in 0..h_saved.nrows() {
+                                damped[(i, i)] += (h_saved[(i, i)] * lambda).max(self.min_lambda);
+                            }
+                            &cached_ldlt.insert((lambda, Ldlt::new(damped))).1
+                        }
+                    };
+                    let mut inc = ldlt.solve_vector(&b_chord);
+                    stats.add("solve", stage.reset()).format("ms");
+                    if inc.iter().all(nalgebra::ComplexField::is_finite) {
+                        self.ba.backup();
+                        inc = -inc;
+                        let model_decrease = linearization.back_substitute_with_normal_equations(
+                            &mut self.ba,
+                            &inc,
+                            h_saved,
+                            &b_chord,
+                        );
+                        stats.add("backSubstitute", stage.reset()).format("ms");
+                        for (&time, state) in &mut self.ba.frame_poses {
+                            state.apply_inc(
+                                &inc.fixed_rows::<6>(order.abs_order_map[&time].0 as usize)
+                                    .into_owned(),
+                            );
+                        }
+                        for (&time, state) in &mut self.ba.frame_states {
+                            state.apply_inc(
+                                &inc.fixed_rows::<15>(order.abs_order_map[&time].0 as usize)
+                                    .into_owned(),
+                            );
+                        }
+                        let step = inc.iter().fold(S::zero(), |m, v| m.max(v.abs()));
+                        let (inertial, gyro, accel) = super::sc_ba_base::compute_imu_error(
+                            &order,
+                            &self.ba.frame_states,
+                            &self.imu_meas,
+                            &self
+                                .gyro_bias_sqrt_weight
+                                .component_mul(&self.gyro_bias_sqrt_weight),
+                            &self
+                                .accel_bias_sqrt_weight
+                                .component_mul(&self.accel_bias_sqrt_weight),
+                            &self.g,
+                        );
+                        let after = self.ba.compute_error(None, S::zero())
+                            + self.ba.compute_marg_prior_error(&self.marg_data)
+                            + inertial
+                            + gyro
+                            + accel;
+                        stats.add("computerError2", stage.reset()).format("ms");
+                        let decrease = before_chord - after;
+                        let quality = decrease / model_decrease;
+                        if model_decrease > S::zero()
+                            && (quality > S::from_f64_lossy(0.1)
+                                || (quality > S::zero() && step < S::from_f64_lossy(1e-3)))
+                        {
+                            last_step = step.as_f64();
+                            stats
+                                .add("iteration", iteration_timer.elapsed())
+                                .format("ms");
+                            iteration += 1;
+                            chord_steps += 1;
+                            self.lambda *= (S::one() / S::from_f64_lossy(3.0)).max(
+                                S::one() - (S::from_f64_lossy(2.0) * quality - S::one()).powi(3),
+                            );
+                            self.lambda = self.lambda.max(self.min_lambda);
+                            self.lambda_vee = S::from_f64_lossy(2.0);
+                            let small_decrease = decrease > S::zero()
+                                && (decrease < S::from_f64_lossy(1e-6)
+                                    || (std::mem::size_of::<S>() == 4
+                                        && decrease < before_chord * S::from_f64_lossy(2e-4)));
+                            terminated = small_decrease
+                                || step < S::from_f64_lossy(1e-4)
+                                || (std::mem::size_of::<S>() == 4
+                                    && iteration >= 2
+                                    && step < S::from_f64_lossy(1e-3)
+                                    && decrease < before_chord * S::from_f64_lossy(1e-3));
+                            if terminated {
+                                termination_code = if step < S::from_f64_lossy(1e-4) {
+                                    2.
+                                } else {
+                                    1.
+                                };
+                            }
+                            continue;
+                        }
+                        self.ba.restore();
+                    }
+                }
+                cached_ldlt = None;
+                stage.reset();
+            } else {
+                cached_ldlt = None;
+            }
+
             let (before, valid) = linearization.linearize_problem(&self.ba);
             if !valid {
                 return Err(Error::new(
@@ -390,16 +500,20 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
             // A rejected trial restores the linearization point. Only its diagonal damping changes.
             let (h, b) = linearization.assemble_normal_equations(&self.ba);
             stats.add("get_dense_H_b", stage.reset()).format("ms");
+            let mut accepted_step = S::zero();
             while iteration <= self.config.vio_max_iterations && !terminated {
                 let mut inc = DVector::zeros(order.total_size);
                 for _ in 0..3 {
+                    let lambda = self.lambda;
                     let mut damped = h.clone();
                     for i in 0..h.nrows() {
-                        damped[(i, i)] += (h[(i, i)] * self.lambda).max(self.min_lambda);
+                        damped[(i, i)] += (h[(i, i)] * lambda).max(self.min_lambda);
                     }
-                    inc = Ldlt::new(damped).solve_vector(&b);
+                    let factor = Ldlt::new(damped);
+                    inc = factor.solve_vector(&b);
                     stats.add("solve", stage.reset()).format("ms");
                     if inc.iter().all(nalgebra::ComplexField::is_finite) {
+                        cached_ldlt = Some((lambda, factor));
                         break;
                     }
                     self.lambda *= self.lambda_vee;
@@ -407,7 +521,8 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
                 }
                 self.ba.backup();
                 inc = -inc;
-                let model_decrease = linearization.back_substitute(&mut self.ba, &inc);
+                let model_decrease =
+                    linearization.back_substitute_with_normal_equations(&mut self.ba, &inc, &h, &b);
                 stats.add("backSubstitute", stage.reset()).format("ms");
                 for (&time, state) in &mut self.ba.frame_poses {
                     state.apply_inc(
@@ -448,12 +563,21 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
                     .format("ms");
                 iteration += 1;
                 if model_decrease > S::zero() && quality > S::zero() {
+                    accepted_step = step;
                     self.lambda *= (S::one() / S::from_f64_lossy(3.0))
                         .max(S::one() - (S::from_f64_lossy(2.0) * quality - S::one()).powi(3));
                     self.lambda = self.lambda.max(self.min_lambda);
                     self.lambda_vee = S::from_f64_lossy(2.0);
-                    terminated = (decrease > S::zero() && decrease < S::from_f64_lossy(1e-6))
-                        || step < S::from_f64_lossy(1e-4);
+                    let small_decrease = decrease > S::zero()
+                        && (decrease < S::from_f64_lossy(1e-6)
+                            || (std::mem::size_of::<S>() == 4
+                                && decrease < before * S::from_f64_lossy(2e-4)));
+                    terminated = small_decrease
+                        || step < S::from_f64_lossy(1e-4)
+                        || (std::mem::size_of::<S>() == 4
+                            && iteration >= 2
+                            && step < S::from_f64_lossy(1e-3)
+                            && decrease < before * S::from_f64_lossy(1e-3));
                     if terminated {
                         termination_code = if step < S::from_f64_lossy(1e-4) {
                             2.
@@ -473,6 +597,14 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
                 }
                 iteration_timer = Timer::default();
                 stage.reset();
+            }
+            if !terminated && accepted_step < S::from_f64_lossy(0.05) {
+                cached_h = Some(h);
+                chord_steps = 0;
+            } else {
+                cached_h = None;
+                cached_ldlt = None;
+                chord_steps = 0;
             }
         }
         stats.add("optimize", timer.elapsed()).format("ms");

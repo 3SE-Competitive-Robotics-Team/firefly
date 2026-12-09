@@ -36,6 +36,17 @@ pub trait Linearization<S: BasaltScalar, const POSE_SIZE: usize>: Send + Sync {
         estimator: &mut BundleAdjustmentBase<S>,
         increment: &DVector<S>,
     ) -> S;
+    /// Fast back-substitution using pre-assembled undamped normal equations `(H, b)`
+    /// to evaluate the exact quadratic model decrease in `O(n²)` instead of scanning `Q₂`.
+    fn back_substitute_with_normal_equations(
+        &mut self,
+        estimator: &mut BundleAdjustmentBase<S>,
+        increment: &DVector<S>,
+        _h: &DMatrix<S>,
+        _b: &DVector<S>,
+    ) -> S {
+        self.back_substitute(estimator, increment)
+    }
     /// Assemble dense `(H, b)` normal equations, including damping and prior terms.
     #[must_use]
     fn assemble_normal_equations(
@@ -60,6 +71,14 @@ pub trait Linearization<S: BasaltScalar, const POSE_SIZE: usize>: Send + Sync {
     /// Only the absolute QR backend implements column scaling; Schur backends abort this query.
     #[must_use]
     fn jacobian_column_squared_norms(&self) -> DVector<S>;
+    /// Re-evaluate only the residual vector and assemble the updated RHS `b` reusing the
+    /// existing linearized Jacobians and orthogonal QR factors (Chord Gauss-Newton step).
+    fn update_chord_rhs(
+        &mut self,
+        _estimator: &BundleAdjustmentBase<S>,
+    ) -> Option<(S, DVector<S>, bool)> {
+        None
+    }
 }
 
 /// 按配置选出的线性化后端。

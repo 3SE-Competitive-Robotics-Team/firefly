@@ -169,6 +169,18 @@ impl<'a, S: BasaltScalar> ImuBlock<'a, S> {
         }
     }
 
+    /// Adds only the RHS `J_pᵀ r` for Chord Gauss-Newton iterations.
+    pub(crate) fn add_dense_b(&self, rhs: &mut DVector<S>) {
+        let b = self.jp.transpose() * &self.r;
+        let offsets = self.offsets();
+        for row_block in 0..2 {
+            let offset = offsets[row_block];
+            for row in 0..15 {
+                rhs[offset + row] += b[row_block * 15 + row];
+            }
+        }
+    }
+
     /// # Panics
     /// Requires valid state offsets and a scaling entry for each state coordinate.
     pub fn scale_jp_cols(&mut self, scaling: &DVector<S>) {
