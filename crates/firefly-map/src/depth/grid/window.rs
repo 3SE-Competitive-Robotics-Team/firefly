@@ -1,5 +1,6 @@
 use super::{GridMap, Index, OBSTACLE_FLAG};
 use crate::VoxelBox;
+use crate::observed::brick_address;
 use nalgebra::Vector3;
 
 impl GridMap {
@@ -11,6 +12,15 @@ impl GridMap {
         (size.x * size.y * local.z + size.x * local.y + local.x) as usize
     }
     pub(super) fn address(&self, id: Index) -> usize {
+        let local = id.zip_map(&self.size, i32::rem_euclid);
+        brick_address(
+            [local.x as usize, local.y as usize, local.z as usize],
+            self.brick_dims[0],
+            self.brick_dims[1],
+        )
+    }
+    #[cfg(test)]
+    pub(super) fn linear_address(&self, id: Index) -> usize {
         Self::buffer_address(id, self.size)
     }
     pub(super) fn inf_address(&self, id: Index) -> usize {
@@ -21,12 +31,16 @@ impl GridMap {
             .window
             .expect("fading occupied cells requires an initialized window")
             .low();
-        let a = address as i32;
-        let local = Index::new(
-            a % self.size.x,
-            (a / self.size.x) % self.size.y,
-            a / (self.size.x * self.size.y),
-        );
+        let bnx = self.brick_dims[0];
+        let bny = self.brick_dims[1];
+        let brick = address >> 9;
+        let bx = brick % bnx;
+        let by = (brick / bnx) % bny;
+        let bz = brick / (bnx * bny);
+        let lx = ((bx << 3) | (((address >> 6) & 1) << 2) | (address & 3)) as i32;
+        let ly = ((by << 3) | (((address >> 7) & 1) << 2) | ((address >> 2) & 3)) as i32;
+        let lz = ((bz << 3) | (((address >> 8) & 1) << 2) | ((address >> 4) & 3)) as i32;
+        let local = Index::new(lx, ly, lz);
         Index::from_fn(|i, _| {
             let low = i32::try_from(low[i]).expect("mapper bounds fit i32");
             low + (local[i] - low).rem_euclid(self.size[i])
@@ -79,17 +93,150 @@ impl GridMap {
                 .dimensions()
                 .map(|v| i32::try_from(v).expect("region fits window")),
         );
-        for z in low.z..low.z + dims.z {
-            for y in low.y..low.y + dims.y {
-                let id = Index::new(low.x, y, z);
-                for (_, at, len) in ring_row(id, self.size, dims.x) {
-                    self.occupancy[at..at + len].fill(self.clamp_min_log);
-                    self.evidence.clear_range(at, at + len);
+        self.clear_bricks(low, dims);
+        self.clear_inflated_slab(low, dims);
+        dims.product() as usize
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn clear_bricks(&mut self, low: Index, dims: Index) {
+        // Clear occupancy & evidence brick-by-brick over the 1..=2 wrapped ring intervals per axis.
+        let axis_ranges = |start: i32, len: i32, size: i32| -> [(usize, usize); 2] {
+            let s = start.rem_euclid(size) as usize;
+            let l = len as usize;
+            let sz = size as usize;
+            let first = l.min(sz - s);
+            [(s, s + first), (0, l - first)]
+        };
+        let x_ranges = axis_ranges(low.x, dims.x, self.size.x);
+        let y_ranges = axis_ranges(low.y, dims.y, self.size.y);
+        let z_ranges = axis_ranges(low.z, dims.z, self.size.z);
+        let bnx = self.brick_dims[0];
+        let bny = self.brick_dims[1];
+        let saturate_free = self.rays.misses_saturate_at_free();
+        let clamp_min = self.clamp_min_log;
+        for (zlo, zhi) in z_ranges {
+            if zlo >= zhi {
+                continue;
+            }
+            for bz in (zlo >> 3)..=((zhi - 1) >> 3) {
+                let z0 = zlo.max(bz << 3) & 7;
+                let z1 = zhi.min((bz + 1) << 3) - (bz << 3);
+                let z_bits = ((1_u16 << z1) - (1_u16 << z0)) as u8;
+                let zm = [z_bits & 0x0F, (z_bits >> 4) & 0x0F];
+                for (ylo, yhi) in y_ranges {
+                    if ylo >= yhi {
+                        continue;
+                    }
+                    for by in (ylo >> 3)..=((yhi - 1) >> 3) {
+                        let y0 = ylo.max(by << 3) & 7;
+                        let y1 = yhi.min((by + 1) << 3) - (by << 3);
+                        let y_bits = ((1_u16 << y1) - (1_u16 << y0)) as u8;
+                        let ym = [y_bits & 0x0F, (y_bits >> 4) & 0x0F];
+                        let brick_row = (bz * bny + by) * bnx;
+                        for (xlo, xhi) in x_ranges {
+                            if xlo >= xhi {
+                                continue;
+                            }
+                            for bx in (xlo >> 3)..=((xhi - 1) >> 3) {
+                                let x0 = xlo.max(bx << 3) & 7;
+                                let x1 = xhi.min((bx + 1) << 3) - (bx << 3);
+                                let brick_id = brick_row + bx;
+                                let full_brick =
+                                    x0 == 0 && x1 == 8 && y0 == 0 && y1 == 8 && z0 == 0 && z1 == 8;
+                                if full_brick {
+                                    self.evidence.clear_brick(brick_id);
+                                    if self.rays.prob_brick_is_non_zero(brick_id) {
+                                        let base_word = brick_id << 3;
+                                        if saturate_free {
+                                            for sub in 0..8 {
+                                                let word_idx = base_word + sub;
+                                                let mut active =
+                                                    self.rays.probability_word(word_idx);
+                                                if active != 0 {
+                                                    let base = word_idx << 6;
+                                                    while active != 0 {
+                                                        let idx =
+                                                            base + active.trailing_zeros() as usize;
+                                                        active &= active - 1;
+                                                        self.occupancy[idx] = clamp_min;
+                                                        self.rays.saturated_free(idx);
+                                                    }
+                                                }
+                                            }
+                                            self.rays.clear_prob_brick_flag(brick_id);
+                                        } else {
+                                            let start = brick_id << 9;
+                                            self.occupancy[start..start + 512].fill(clamp_min);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let ev_non_zero = self.evidence.brick_is_non_zero(brick_id);
+                                let prob_non_zero =
+                                    !saturate_free || self.rays.prob_brick_is_non_zero(brick_id);
+                                if !ev_non_zero && !prob_non_zero {
+                                    continue;
+                                }
+                                let x_bits = ((1_u16 << x1) - (1_u16 << x0)) as u8;
+                                let xm = [x_bits & 0x0F, (x_bits >> 4) & 0x0F];
+                                let mut mask = [0_u64; 8];
+                                for (sz_i, &zb) in zm.iter().enumerate() {
+                                    if zb == 0 {
+                                        continue;
+                                    }
+                                    for (sy_i, &yb) in ym.iter().enumerate() {
+                                        if yb == 0 {
+                                            continue;
+                                        }
+                                        for (sx_i, &xb) in xm.iter().enumerate() {
+                                            if xb == 0 {
+                                                continue;
+                                            }
+                                            mask[(sz_i << 2) | (sy_i << 1) | sx_i] =
+                                                sub_brick_mask(xb, yb, zb);
+                                        }
+                                    }
+                                }
+                                if ev_non_zero {
+                                    self.evidence.clear_brick_masked(brick_id, &mask);
+                                }
+                                if !prob_non_zero {
+                                    continue;
+                                }
+                                let base_word = brick_id << 3;
+                                for (sub, &m) in mask.iter().enumerate() {
+                                    if m == 0 {
+                                        continue;
+                                    }
+                                    let word_idx = base_word + sub;
+                                    if saturate_free {
+                                        let mut active = self.rays.probability_word(word_idx) & m;
+                                        if active != 0 {
+                                            let base = word_idx << 6;
+                                            while active != 0 {
+                                                let idx = base + active.trailing_zeros() as usize;
+                                                active &= active - 1;
+                                                self.occupancy[idx] = clamp_min;
+                                                self.rays.saturated_free(idx);
+                                            }
+                                        }
+                                    } else {
+                                        let base = word_idx << 6;
+                                        let mut bits = m;
+                                        while bits != 0 {
+                                            let idx = base + bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            self.occupancy[idx] = clamp_min;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        self.clear_inflated_slab(low, dims);
-        dims.product() as usize
     }
 
     fn clear_inflated_slab(&mut self, low: Index, dims: Index) {
@@ -176,13 +323,16 @@ impl GridMap {
     }
 }
 
-/// Physical spans of an x-fastest ring row and their offsets from the world-space start.
-fn ring_row(id: Index, size: Index, width: i32) -> [(i32, usize, usize); 2] {
-    let p = id.zip_map(&size, i32::rem_euclid);
-    let row = (p.z * size.y + p.y) * size.x;
-    let first = width.min(size.x - p.x);
-    [
-        (0, (row + p.x) as usize, first as usize),
-        (first, row as usize, (width - first) as usize),
-    ]
+/// Build the 64-bit mask for a `4×4×4` sub-brick from 4-bit `(x, y, z)` axis masks.
+#[inline]
+const fn sub_brick_mask(xm: u8, ym: u8, zm: u8) -> u64 {
+    let x = xm as u64;
+    let xy = (((ym & 1) as u64) * x)
+        | ((((ym >> 1) & 1) as u64) * (x << 4))
+        | ((((ym >> 2) & 1) as u64) * (x << 8))
+        | ((((ym >> 3) & 1) as u64) * (x << 12));
+    (((zm & 1) as u64) * xy)
+        | ((((zm >> 1) & 1) as u64) * (xy << 16))
+        | ((((zm >> 2) & 1) as u64) * (xy << 32))
+        | ((((zm >> 3) & 1) as u64) * (xy << 48))
 }

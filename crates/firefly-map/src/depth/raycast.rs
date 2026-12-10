@@ -225,6 +225,11 @@ impl FrameRays {
     }
 
     #[inline]
+    pub(super) fn prob_brick_is_non_zero(&self, brick_id: usize) -> bool {
+        self.prob_brick_mask[brick_id >> 6] & (1_u64 << (brick_id & 63)) != 0
+    }
+
+    #[inline]
     pub(super) fn clear_prob_brick_flag(&mut self, brick_id: usize) {
         if self.misses_saturate_at_free {
             self.prob_brick_mask[brick_id >> 6] &= !(1_u64 << (brick_id & 63));
@@ -236,6 +241,11 @@ impl FrameRays {
         if self.misses_saturate_at_free {
             self.prob[address >> 6] &= !(1_u64 << (address & 63));
         }
+    }
+
+    #[inline]
+    pub(super) fn visited_page_mask(&self) -> &[u64] {
+        &self.visited_page_mask
     }
 
     #[inline]
