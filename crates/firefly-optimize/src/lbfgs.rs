@@ -1,5 +1,5 @@
 use firefly_error::{Error, ErrorKind, Result};
-use nalgebra::DVector;
+use nalgebra::{DVector, DVectorView};
 
 const CONVERGENCE: i32 = 0;
 const STOP: i32 = 1;
@@ -97,11 +97,10 @@ pub struct LbfgsReport {
     pub final_x: DVector<f64>,
 }
 
-/// 单次修正对（s, y）及其内积缓存（官方 `iteration_data_t`）。
-struct IterationData {
+/// 单次修正对的标量缓存；向量平铺存在连续 `s_buf` / `y_buf` 中避免 m×2 次堆分配。
+#[derive(Clone, Copy)]
+struct IterationMeta {
     alpha: f64,
-    s: DVector<f64>,
-    y: DVector<f64>,
     ys: f64,
 }
 
@@ -133,12 +132,15 @@ impl Lbfgs {
         let mut evaluations = 1;
 
         let m = cfg.memory;
-        let mut lm: Vec<IterationData> = Vec::from_fn(m, |_| IterationData {
-            alpha: 0.0,
-            s: DVector::zeros(n),
-            y: DVector::zeros(n),
-            ys: 0.0,
-        });
+        let mut lm = vec![
+            IterationMeta {
+                alpha: 0.0,
+                ys: 0.0,
+            };
+            m
+        ];
+        let mut s_buf = vec![0.0; m * n];
+        let mut y_buf = vec![0.0; m * n];
         let mut pf: Vec<f64> = vec![0.0; cfg.past];
         if cfg.past > 0 {
             pf[0] = fx;
@@ -214,14 +216,22 @@ impl Lbfgs {
                 break ERR_MAXIMUMITERATION;
             }
 
-            let slot = &mut lm[end];
-            slot.s.copy_from(&x);
-            slot.s -= &xp;
-            slot.y.copy_from(&g);
-            slot.y -= &gp;
-            let ys = slot.y.dot(&slot.s);
-            let yy = slot.y.dot(&slot.y);
-            slot.ys = ys;
+            let base = end * n;
+            let s_slot = &mut s_buf[base..base + n];
+            let y_slot = &mut y_buf[base..base + n];
+            let xs = x.as_slice();
+            let xps = xp.as_slice();
+            let gs = g.as_slice();
+            let gps = gp.as_slice();
+            for i in 0..n {
+                s_slot[i] = xs[i] - xps[i];
+                y_slot[i] = gs[i] - gps[i];
+            }
+            let s_view = DVectorView::from_slice(s_slot, n);
+            let y_view = DVectorView::from_slice(y_slot, n);
+            let ys = y_view.dot(&s_view);
+            let yy = y_view.dot(&y_view);
+            lm[end].ys = ys;
 
             d.copy_from(&g);
             d *= -1.0;
@@ -231,7 +241,7 @@ impl Lbfgs {
                 let bound = m.min(k);
                 k += 1;
                 end = (end + 1) % m;
-                two_loop_recursion(&mut lm, end, bound, &mut d, ys, yy);
+                two_loop_recursion(&mut lm, &s_buf, &y_buf, n, end, bound, &mut d, ys, yy);
             }
 
             step = 1.0;
@@ -370,29 +380,38 @@ fn report(
 
 /// 两循环递归计算 d ← −H·g（Nocedal 1980，p.779）；
 /// `j_start` 为最新修正对槽位，逆序遍历至最老修正对。
+#[allow(clippy::too_many_arguments)]
 fn two_loop_recursion(
-    lm: &mut [IterationData],
+    lm: &mut [IterationMeta],
+    s_buf: &[f64],
+    y_buf: &[f64],
+    dim: usize,
     j_start: usize,
     bound: usize,
     d: &mut DVector<f64>,
     ys: f64,
     yy: f64,
 ) {
-    let m = lm.len();
-    let mut j = j_start;
+    let mem = lm.len();
+    let mut slot = j_start;
     for _ in 0..bound {
-        j = (j + m - 1) % m;
-        let it = &mut lm[j];
-        it.alpha = d.dot(&it.s) / it.ys;
-        d.axpy(-it.alpha, &it.y, 1.0);
+        slot = (slot + mem - 1) % mem;
+        let base = slot * dim;
+        let s_vec = DVectorView::from_slice(&s_buf[base..base + dim], dim);
+        let y_vec = DVectorView::from_slice(&y_buf[base..base + dim], dim);
+        let alpha = d.dot(&s_vec) / lm[slot].ys;
+        lm[slot].alpha = alpha;
+        d.axpy(-alpha, &y_vec, 1.0);
     }
     // H₀ 缩放：γ = ys/yy
     *d *= ys / yy;
     for _ in 0..bound {
-        let it = &lm[j];
-        let beta = it.y.dot(&*d) / it.ys;
-        d.axpy(it.alpha - beta, &it.s, 1.0);
-        j = (j + 1) % m;
+        let base = slot * dim;
+        let s_vec = DVectorView::from_slice(&s_buf[base..base + dim], dim);
+        let y_vec = DVectorView::from_slice(&y_buf[base..base + dim], dim);
+        let beta = y_vec.dot(&*d) / lm[slot].ys;
+        d.axpy(lm[slot].alpha - beta, &s_vec, 1.0);
+        slot = (slot + 1) % mem;
     }
 }
 
