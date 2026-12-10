@@ -8,6 +8,7 @@ use firefly_camera_models::camera::stereographic_param::StereographicParam;
 use firefly_camera_models::observation::TimeCamId;
 use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{DMatrix, DVector, SMatrix, Vector2, Vector3};
+use std::any::Any;
 use std::collections::HashMap;
 
 const STACK_COLS: usize = 64;
@@ -24,6 +25,41 @@ impl<S> Default for GramScratch<S> {
         Self {
             h: Vec::new(),
             b: Vec::new(),
+        }
+    }
+}
+
+fn faer_syrk_and_gemv<
+    T: faer::traits::RealField + Copy + core::ops::AddAssign + core::ops::Mul<Output = T>,
+>(
+    storage: &[T],
+    rows: usize,
+    ncols: usize,
+    p: usize,
+    res_col: usize,
+    h_buf: &mut [T],
+    b_buf: &mut [T],
+) {
+    use faer::{Accum, MatMut, MatRef, Par};
+
+    let full = MatRef::from_row_major_slice(storage, rows, ncols);
+    let a = full.subcols(0, p);
+    let local_h = MatMut::from_column_major_slice_mut(h_buf, p, p);
+    faer::linalg::matmul::matmul(
+        local_h,
+        Accum::Replace,
+        a.transpose(),
+        a,
+        T::one_impl(),
+        Par::Seq,
+    );
+    b_buf.fill(T::zero_impl());
+    for row in 0..rows {
+        let base = row * ncols;
+        let r_val = storage[base + res_col];
+        let j_row = &storage[base..base + p];
+        for (dst, &jv) in b_buf.iter_mut().zip(j_row) {
+            *dst += jv * r_val;
         }
     }
 }
@@ -685,6 +721,10 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
     }
 
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Fuses faer SYRK dispatch, fallback, and 6x6 block scatter"
+    )]
     fn accumulate_normal_equations<const BOTH_TRIANGLES: bool>(
         &self,
         hessian: &mut DMatrix<S>,
@@ -700,6 +740,7 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
         if end_row <= 3 {
             return;
         }
+        let m = end_row - 3;
         let ncols = self.ncols;
         let p = self.landmark_col;
         let res_col = self.residual_col;
@@ -714,22 +755,58 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
             scratch.b.resize(p, S::zero());
         }
 
-        let local_h = &mut scratch.h[..p * p];
-        let local_b = &mut scratch.b[..p];
-        local_h.fill(S::zero());
-        local_b.fill(S::zero());
-        for row in 3..end_row {
-            let base = row * ncols;
-            let j_row = &self.storage[base..base + p];
-            let r_val = self.storage[base + res_col];
-            for (b, &jv) in local_b.iter_mut().zip(j_row) {
-                *b += jv * r_val;
-            }
-            for c in 0..p {
-                let jc = j_row[c];
-                let dst = &mut local_h[c * p + c..(c + 1) * p];
-                for (d, &s) in dst.iter_mut().zip(&j_row[c..p]) {
-                    *d += jc * s;
+        let used_faer = if let (Some(src), Some(h_buf), Some(b_buf)) = (
+            (&self.storage as &dyn Any).downcast_ref::<Vec<f32>>(),
+            (&mut scratch.h as &mut dyn Any).downcast_mut::<Vec<f32>>(),
+            (&mut scratch.b as &mut dyn Any).downcast_mut::<Vec<f32>>(),
+        ) {
+            faer_syrk_and_gemv(
+                &src[3 * ncols..end_row * ncols],
+                m,
+                ncols,
+                p,
+                res_col,
+                &mut h_buf[..p * p],
+                &mut b_buf[..p],
+            );
+            true
+        } else if let (Some(src), Some(h_buf), Some(b_buf)) = (
+            (&self.storage as &dyn Any).downcast_ref::<Vec<f64>>(),
+            (&mut scratch.h as &mut dyn Any).downcast_mut::<Vec<f64>>(),
+            (&mut scratch.b as &mut dyn Any).downcast_mut::<Vec<f64>>(),
+        ) {
+            faer_syrk_and_gemv(
+                &src[3 * ncols..end_row * ncols],
+                m,
+                ncols,
+                p,
+                res_col,
+                &mut h_buf[..p * p],
+                &mut b_buf[..p],
+            );
+            true
+        } else {
+            false
+        };
+
+        if !used_faer {
+            let local_h = &mut scratch.h[..p * p];
+            let local_b = &mut scratch.b[..p];
+            local_h.fill(S::zero());
+            local_b.fill(S::zero());
+            for row in 3..end_row {
+                let base = row * ncols;
+                let j_row = &self.storage[base..base + p];
+                let r_val = self.storage[base + res_col];
+                for (b, &jv) in local_b.iter_mut().zip(j_row) {
+                    *b += jv * r_val;
+                }
+                for c in 0..p {
+                    let jc = j_row[c];
+                    let dst = &mut local_h[c * p + c..(c + 1) * p];
+                    for (d, &s) in dst.iter_mut().zip(&j_row[c..p]) {
+                        *d += jc * s;
+                    }
                 }
             }
         }
