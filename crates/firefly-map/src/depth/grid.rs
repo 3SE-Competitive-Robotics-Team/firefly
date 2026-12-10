@@ -390,6 +390,10 @@ impl GridMap {
         self.rays
             .trace(self.camera_position / self.parameters.resolution, address);
         self.inflation_candidates.clear();
+        let check_expiry = self
+            .parameters
+            .occupied_max_age
+            .is_some_and(|age| self.evidence.may_have_expired(measured_at, age));
         for i in 0..self.rays.updates.len() {
             let address = self.rays.updates[i];
             let (hit, misses) = self.rays.votes(address);
@@ -398,7 +402,9 @@ impl GridMap {
             } else {
                 self.prob_miss_log
             };
-            self.reset_expired_obstacle(address, measured_at);
+            if check_expiry {
+                self.reset_expired_obstacle(address, measured_at);
+            }
             let was_occupied = self.occupancy[address] >= self.min_occupancy_log;
             self.occupancy[address] =
                 (self.occupancy[address] + update).clamp(self.clamp_min_log, self.clamp_max_log);
@@ -498,6 +504,14 @@ impl GridMap {
         } else {
             0.
         };
+        let expiry_time = measured_at.filter(|&now| {
+            self.parameters
+                .occupied_max_age
+                .is_some_and(|age| self.evidence.may_have_expired(now, age))
+        });
+        if reduce == 0. && expiry_time.is_none() {
+            return;
+        }
         let low_threshold = self.clamp_min_log + reduce;
         for word in 0..self.occupancy.len().div_ceil(64) {
             let mut cells = self.rays.probability_word(word);
@@ -511,7 +525,7 @@ impl GridMap {
                     self.rays.saturated_free(address);
                     continue;
                 }
-                if measured_at.is_some_and(|now| self.reset_expired_obstacle(address, now)) {
+                if expiry_time.is_some_and(|now| self.reset_expired_obstacle(address, now)) {
                     self.rays.saturated_free(address);
                     continue;
                 }

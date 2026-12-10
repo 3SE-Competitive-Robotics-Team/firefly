@@ -1,7 +1,9 @@
 //! Time-stamped ray evidence, shared by the fusion writer and immutable map readers.
 use crate::{VoxelBox, grid::buffer::Buffer};
 use nalgebra::Vector3;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The last measurement supporting the cell's current classification (seconds).
@@ -30,9 +32,318 @@ pub struct CellSample {
     pub collision: bool,
 }
 
+/// Compact 2-level copy-on-write evidence storage.
+///
+/// Each leaf page holds 512 `u16` cell codes (1 KB, covering 8 `u64` bitmask words),
+/// grouped into 64-page chunks so snapshots are O(1) and per-frame copy-on-write
+/// detaches only touched 1 KB pages. If a map ever holds more than 32,767 distinct
+/// live timestamps simultaneously, storage promotes seamlessly to 64-bit cells.
+#[cfg(feature = "depth")]
+pub(crate) const EVIDENCE_PAGE_WORDS: usize = 8;
+const EVIDENCE_PAGE_LEN: usize = 512;
+const EVIDENCE_CHUNK_PAGES: usize = 64;
+const OCCUPIED_BIT_16: u16 = 1 << 15;
+const STAMP_MASK_16: u16 = !OCCUPIED_BIT_16;
+const MAX_COMPACT_STAMPS: usize = STAMP_MASK_16 as usize;
+
+#[derive(Clone, Debug)]
+struct Page16 {
+    data: [u16; EVIDENCE_PAGE_LEN],
+    uniform: Option<u16>,
+}
+
+#[derive(Clone, Debug)]
+struct Chunk16 {
+    pages: Vec<Arc<Page16>>,
+    non_zero_pages: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CompactEvidence {
+    chunks: Arc<Vec<Arc<Chunk16>>>,
+    #[cfg(feature = "depth")]
+    zero_page: Arc<Page16>,
+    stamps: Arc<Vec<f64>>,
+    last_stamp: Option<(u64, u16)>,
+    min_stamp: Option<f64>,
+    len: usize,
+}
+
+impl CompactEvidence {
+    fn new(len: usize) -> Self {
+        let total_pages = len.div_ceil(EVIDENCE_PAGE_LEN);
+        let zero_page = Arc::new(Page16 {
+            data: [0; EVIDENCE_PAGE_LEN],
+            uniform: Some(0),
+        });
+        let full_chunk = Arc::new(Chunk16 {
+            pages: vec![Arc::clone(&zero_page); EVIDENCE_CHUNK_PAGES],
+            non_zero_pages: 0,
+        });
+        let full_chunks = total_pages / EVIDENCE_CHUNK_PAGES;
+        let rem_pages = total_pages % EVIDENCE_CHUNK_PAGES;
+        let mut chunks = vec![full_chunk; full_chunks];
+        if rem_pages > 0 {
+            chunks.push(Arc::new(Chunk16 {
+                pages: vec![Arc::clone(&zero_page); rem_pages],
+                non_zero_pages: 0,
+            }));
+        }
+        Self {
+            chunks: Arc::new(chunks),
+            #[cfg(feature = "depth")]
+            zero_page,
+            stamps: Arc::new(Vec::new()),
+            last_stamp: None,
+            min_stamp: None,
+            len,
+        }
+    }
+
+    #[inline]
+    fn get_code(&self, address: usize) -> u16 {
+        debug_assert!(address < self.len);
+        let page_idx = address / EVIDENCE_PAGE_LEN;
+        let chunk = &self.chunks[page_idx / EVIDENCE_CHUNK_PAGES];
+        let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
+        if chunk.non_zero_pages & (1_u64 << local_p) == 0 {
+            return 0;
+        }
+        chunk.pages[local_p].data[address % EVIDENCE_PAGE_LEN]
+    }
+
+    #[inline]
+    fn decode(&self, code: u16) -> Evidence {
+        let id = code & STAMP_MASK_16;
+        if id == 0 {
+            return Evidence::Unknown;
+        }
+        let stamp = self.stamps[(id - 1) as usize];
+        if code & OCCUPIED_BIT_16 == 0 {
+            Evidence::Free(stamp)
+        } else {
+            Evidence::Occupied(stamp)
+        }
+    }
+
+    fn intern(&mut self, stamp: f64) -> Option<u16> {
+        let bits = stamp.to_bits();
+        if let Some((cached_bits, id)) = self.last_stamp
+            && cached_bits == bits
+        {
+            return Some(id);
+        }
+        if self.stamps.len() == MAX_COMPACT_STAMPS {
+            self.compact_stamps();
+            if self.stamps.len() >= MAX_COMPACT_STAMPS {
+                return None;
+            }
+        }
+        let stamps = Arc::make_mut(&mut self.stamps);
+        stamps.push(stamp);
+        let id = stamps.len() as u16;
+        self.last_stamp = Some((bits, id));
+        self.min_stamp = Some(self.min_stamp.map_or(stamp, |oldest| oldest.min(stamp)));
+        Some(id)
+    }
+
+    fn compact_stamps(&mut self) {
+        let old_stamps = Arc::clone(&self.stamps);
+        let mut remap = vec![0_u16; old_stamps.len() + 1];
+        let mut by_bits: HashMap<u64, u16> = HashMap::new();
+        let mut new_stamps = Vec::new();
+        let chunks = Arc::make_mut(&mut self.chunks);
+        for chunk in chunks.iter_mut() {
+            let mut non_zero = chunk.non_zero_pages;
+            if non_zero == 0 {
+                continue;
+            }
+            let chunk_mut = Arc::make_mut(chunk);
+            while non_zero != 0 {
+                let local_p = non_zero.trailing_zeros() as usize;
+                non_zero &= non_zero - 1;
+                let page = Arc::make_mut(&mut chunk_mut.pages[local_p]);
+                let mut any_nonzero = false;
+                for cell in &mut page.data {
+                    let old_code = *cell;
+                    let old_id = (old_code & STAMP_MASK_16) as usize;
+                    if old_id == 0 {
+                        continue;
+                    }
+                    any_nonzero = true;
+                    let mut new_id = remap[old_id];
+                    if new_id == 0 {
+                        let stamp = old_stamps[old_id - 1];
+                        let bits = stamp.to_bits();
+                        new_id = *by_bits.entry(bits).or_insert_with(|| {
+                            new_stamps.push(stamp);
+                            new_stamps.len() as u16
+                        });
+                        remap[old_id] = new_id;
+                    }
+                    *cell = (old_code & OCCUPIED_BIT_16) | new_id;
+                }
+                if !any_nonzero {
+                    page.uniform = Some(0);
+                    chunk_mut.non_zero_pages &= !(1_u64 << local_p);
+                } else if let Some(u) = page.uniform {
+                    let old_id = (u & STAMP_MASK_16) as usize;
+                    page.uniform = Some((u & OCCUPIED_BIT_16) | remap[old_id]);
+                }
+            }
+        }
+        self.min_stamp = new_stamps.iter().copied().reduce(f64::min);
+        self.stamps = Arc::new(new_stamps);
+        self.last_stamp = None;
+    }
+
+    fn set_code(&mut self, address: usize, code: u16) {
+        let page_idx = address / EVIDENCE_PAGE_LEN;
+        let chunk_idx = page_idx / EVIDENCE_CHUNK_PAGES;
+        let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
+        let offset = address % EVIDENCE_PAGE_LEN;
+        let chunk_ref = &self.chunks[chunk_idx];
+        let is_zero_page = chunk_ref.non_zero_pages & (1_u64 << local_p) == 0;
+        if is_zero_page && code == 0 {
+            return;
+        }
+        if !is_zero_page && chunk_ref.pages[local_p].data[offset] == code {
+            return;
+        }
+        let chunks = Arc::make_mut(&mut self.chunks);
+        let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
+        let page = Arc::make_mut(&mut chunk.pages[local_p]);
+        page.data[offset] = code;
+        page.uniform = None;
+        if code != 0 {
+            chunk.non_zero_pages |= 1_u64 << local_p;
+        }
+    }
+
+    #[cfg(feature = "depth")]
+    fn fill_masked(&mut self, mask: &[u64], code: u16) {
+        let total_pages = self.len.div_ceil(EVIDENCE_PAGE_LEN);
+        let mut full_page: Option<Arc<Page16>> = None;
+        let mut dir_mut: Option<&mut Vec<Arc<Chunk16>>> = None;
+        for page_idx in 0..total_pages {
+            let base_word = page_idx * EVIDENCE_PAGE_WORDS;
+            let end_word = (base_word + EVIDENCE_PAGE_WORDS).min(mask.len());
+            let words = &mask[base_word..end_word];
+            let any = words.iter().fold(0_u64, |acc, &w| acc | w);
+            if any == 0 {
+                continue;
+            }
+            let chunk_idx = page_idx / EVIDENCE_CHUNK_PAGES;
+            let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
+            let dir = if let Some(ref mut d) = dir_mut {
+                &mut **d
+            } else {
+                let d = Arc::make_mut(&mut self.chunks);
+                dir_mut = Some(d);
+                dir_mut.as_deref_mut().expect("just set")
+            };
+            let chunk = Arc::make_mut(&mut dir[chunk_idx]);
+            chunk.non_zero_pages |= 1_u64 << local_p;
+            if words.len() == EVIDENCE_PAGE_WORDS
+                && words.iter().all(|&w| w == u64::MAX)
+                && (page_idx + 1) * EVIDENCE_PAGE_LEN <= self.len
+            {
+                let shared = full_page.get_or_insert_with(|| {
+                    Arc::new(Page16 {
+                        data: [code; EVIDENCE_PAGE_LEN],
+                        uniform: Some(code),
+                    })
+                });
+                chunk.pages[local_p] = Arc::clone(shared);
+                continue;
+            }
+            let page = Arc::make_mut(&mut chunk.pages[local_p]);
+            page.uniform = None;
+            let (groups, _) = page.data.as_chunks_mut::<64>();
+            for (cells, &w) in groups.iter_mut().zip(words) {
+                if w == 0 {
+                    continue;
+                }
+                if w == u64::MAX {
+                    cells.fill(code);
+                } else {
+                    let mut selected = w;
+                    while selected != 0 {
+                        cells[selected.trailing_zeros() as usize] = code;
+                        selected &= selected - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "depth")]
+    fn clear_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first_page = start / EVIDENCE_PAGE_LEN;
+        let last_page = (end - 1) / EVIDENCE_PAGE_LEN;
+        for page_idx in first_page..=last_page {
+            let chunk_idx = page_idx / EVIDENCE_CHUNK_PAGES;
+            let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
+            let bit = 1_u64 << local_p;
+            if self.chunks[chunk_idx].non_zero_pages & bit == 0 {
+                continue;
+            }
+            let page_start = page_idx * EVIDENCE_PAGE_LEN;
+            let lo = start.saturating_sub(page_start);
+            let hi = (end - page_start).min(EVIDENCE_PAGE_LEN);
+            if lo == 0 && hi == EVIDENCE_PAGE_LEN {
+                let chunks = Arc::make_mut(&mut self.chunks);
+                let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
+                if let Some(page) = Arc::get_mut(&mut chunk.pages[local_p]) {
+                    page.data.fill(0);
+                    page.uniform = Some(0);
+                } else {
+                    chunk.pages[local_p] = Arc::clone(&self.zero_page);
+                }
+                chunk.non_zero_pages &= !bit;
+            } else {
+                let page_ref = &self.chunks[chunk_idx].pages[local_p];
+                if page_ref.data[lo..hi].iter().all(|&c| c == 0) {
+                    continue;
+                }
+                let chunks = Arc::make_mut(&mut self.chunks);
+                let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
+                let page = Arc::make_mut(&mut chunk.pages[local_p]);
+                page.data[lo..hi].fill(0);
+                page.uniform = None;
+            }
+        }
+    }
+
+    fn to_wide(&self) -> Buffer<Option<NonZeroU64>> {
+        let mut wide = Buffer::new(None, self.len);
+        for address in 0..self.len {
+            let code = self.get_code(address);
+            if code != 0 {
+                let packed = match self.decode(code) {
+                    Evidence::Unknown => None,
+                    Evidence::Free(t) => Some(pack(t, 0)),
+                    Evidence::Occupied(t) => Some(pack(t, OCCUPIED_BIT)),
+                };
+                wide[address] = packed;
+            }
+        }
+        wide
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EvidenceStorage {
+    Compact(CompactEvidence),
+    Wide(Buffer<Option<NonZeroU64>>),
+}
+
 /// A writer owns the ring slots. Published views detach touched pages on subsequent writes.
 #[derive(Clone, Debug)]
-pub(crate) struct EvidenceBuffer(Buffer<Option<NonZeroU64>>);
+pub(crate) struct EvidenceBuffer(EvidenceStorage);
 
 // Known timestamps are finite and nonnegative. One high bit stores the class;
 // the low codes preserve both signed zeros and leave None available for unknown.
@@ -51,47 +362,116 @@ fn pack(stamp: f64, class: u64) -> NonZeroU64 {
 impl EvidenceBuffer {
     #[must_use]
     pub(crate) fn new(cells: usize) -> Self {
-        Self(Buffer::new(None, cells))
+        Self(EvidenceStorage::Compact(CompactEvidence::new(cells)))
     }
-    pub(crate) fn set(&mut self, address: usize, evidence: Evidence) {
-        let packed = match evidence {
-            Evidence::Unknown => None,
-            Evidence::Free(t) => Some(pack(t, 0)),
-            Evidence::Occupied(t) => Some(pack(t, OCCUPIED_BIT)),
-        };
-        if self.0[address] != packed {
-            self.0[address] = packed;
+
+    fn len(&self) -> usize {
+        match &self.0 {
+            EvidenceStorage::Compact(c) => c.len,
+            EvidenceStorage::Wide(w) => w.len(),
         }
     }
+
+    pub(crate) fn set(&mut self, address: usize, evidence: Evidence) {
+        match &mut self.0 {
+            EvidenceStorage::Compact(compact) => match evidence {
+                Evidence::Unknown => compact.set_code(address, 0),
+                Evidence::Free(t) => {
+                    if let Some(id) = compact.intern(t) {
+                        compact.set_code(address, id);
+                    } else {
+                        let mut wide = compact.to_wide();
+                        wide[address] = Some(pack(t, 0));
+                        self.0 = EvidenceStorage::Wide(wide);
+                    }
+                }
+                Evidence::Occupied(t) => {
+                    if let Some(id) = compact.intern(t) {
+                        compact.set_code(address, id | OCCUPIED_BIT_16);
+                    } else {
+                        let mut wide = compact.to_wide();
+                        wide[address] = Some(pack(t, OCCUPIED_BIT));
+                        self.0 = EvidenceStorage::Wide(wide);
+                    }
+                }
+            },
+            EvidenceStorage::Wide(wide) => {
+                let packed = match evidence {
+                    Evidence::Unknown => None,
+                    Evidence::Free(t) => Some(pack(t, 0)),
+                    Evidence::Occupied(t) => Some(pack(t, OCCUPIED_BIT)),
+                };
+                if wide[address] != packed {
+                    wide[address] = packed;
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "depth")]
     pub(crate) fn mark_free(&mut self, mask: &[u64], measured_at: f64) {
-        self.0.fill_masked(mask, Some(pack(measured_at, 0)));
-    }
-    #[must_use]
-    pub(crate) fn get(&self, address: usize) -> Evidence {
-        let Some(value) = self.0[address] else {
-            return Evidence::Unknown;
-        };
-        let code = value.get() & !OCCUPIED_BIT;
-        let stamp = if code == 1 {
-            -0.
-        } else {
-            f64::from_bits(code - 2)
-        };
-        if value.get() & OCCUPIED_BIT == 0 {
-            Evidence::Free(stamp)
-        } else {
-            Evidence::Occupied(stamp)
+        match &mut self.0 {
+            EvidenceStorage::Compact(compact) => {
+                if let Some(id) = compact.intern(measured_at) {
+                    compact.fill_masked(mask, id);
+                } else {
+                    let mut wide = compact.to_wide();
+                    wide.fill_masked(mask, Some(pack(measured_at, 0)));
+                    self.0 = EvidenceStorage::Wide(wide);
+                }
+            }
+            EvidenceStorage::Wide(wide) => {
+                wide.fill_masked(mask, Some(pack(measured_at, 0)));
+            }
         }
     }
+
+    #[must_use]
+    pub(crate) fn get(&self, address: usize) -> Evidence {
+        match &self.0 {
+            EvidenceStorage::Compact(compact) => compact.decode(compact.get_code(address)),
+            EvidenceStorage::Wide(wide) => {
+                let Some(value) = wide[address] else {
+                    return Evidence::Unknown;
+                };
+                let code = value.get() & !OCCUPIED_BIT;
+                let stamp = if code == 1 {
+                    -0.
+                } else {
+                    f64::from_bits(code - 2)
+                };
+                if value.get() & OCCUPIED_BIT == 0 {
+                    Evidence::Free(stamp)
+                } else {
+                    Evidence::Occupied(stamp)
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "depth")]
     pub(crate) fn clear(&mut self) {
-        self.0.fill(None);
+        let len = self.len();
+        self.0 = EvidenceStorage::Compact(CompactEvidence::new(len));
+    }
+
+    #[cfg(feature = "depth")]
+    #[inline]
+    pub(crate) fn may_have_expired(&self, measured_at: f64, max_age: f64) -> bool {
+        match &self.0 {
+            EvidenceStorage::Compact(compact) => compact
+                .min_stamp
+                .is_some_and(|oldest| measured_at - oldest > max_age),
+            EvidenceStorage::Wide(_) => true,
+        }
     }
 
     #[cfg(feature = "depth")]
     pub(crate) fn clear_range(&mut self, start: usize, end: usize) {
-        self.0.fill_range(start, end, None);
+        match &mut self.0 {
+            EvidenceStorage::Compact(compact) => compact.clear_range(start, end),
+            EvidenceStorage::Wide(wide) => wide.fill_range(start, end, None),
+        }
     }
 
     /// Capture x-fastest ring data anchored on global multiples of the dimensions.
@@ -104,7 +484,7 @@ impl EvidenceBuffer {
         assert_eq!(
             dims.into_iter()
                 .try_fold(1usize, |len, n| len.checked_mul(usize::try_from(n).ok()?)),
-            Some(self.0.len())
+            Some(self.len())
         );
         ObservedSpace {
             resolution,
@@ -257,6 +637,33 @@ mod tests {
         assert_eq!(
             map.sample(Vector3::repeat(2.), 2., age),
             OnlineState::OutsideCoverage
+        );
+    }
+
+    #[test]
+    fn stamp_compaction_reclaims_dead_stamps_and_preserves_live_values() {
+        let mut cells = EvidenceBuffer::new(8 * 8 * 8);
+        let a = ring_address([1, 2, 3], [8; 3]);
+        let b = ring_address([6, 5, 4], [8; 3]);
+        for i in 0..=MAX_COMPACT_STAMPS + 16 {
+            cells.set(a, Evidence::Free(i as f64));
+        }
+        cells.set(b, Evidence::Occupied(42.5));
+        let snap = cells.snapshot(1., VoxelBox::centered([4; 3], [8; 3]).unwrap());
+        assert_eq!(
+            cells.get(a),
+            Evidence::Free((MAX_COMPACT_STAMPS + 16) as f64)
+        );
+        assert_eq!(cells.get(b), Evidence::Occupied(42.5));
+        assert!(matches!(cells.0, EvidenceStorage::Compact(_)));
+        cells.set(a, Evidence::Unknown);
+        assert_eq!(
+            snap.sample(
+                Vector3::new(1.5, 2.5, 3.5),
+                (MAX_COMPACT_STAMPS + 16) as f64,
+                Duration::ZERO,
+            ),
+            OnlineState::Free((MAX_COMPACT_STAMPS + 16) as f64)
         );
     }
 }
