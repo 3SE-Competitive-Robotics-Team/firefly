@@ -427,8 +427,8 @@ impl GridMap {
             .occupied_max_age
             .is_some_and(|age| self.evidence.may_have_expired(measured_at, age));
         for i in 0..self.rays.updates.len() {
-            let address = self.rays.updates[i];
-            let (hit, misses) = self.rays.votes(address);
+            let (address, slot) = self.rays.updates[i];
+            let (hit, misses) = self.rays.votes_for_slot(slot);
             let update = if hit >= misses {
                 self.prob_hit_log
             } else {
@@ -450,7 +450,7 @@ impl GridMap {
                 self.inflation_candidates.push(address);
             }
             if occupied || hit > 0 {
-                self.rays.visited[address / 64] &= !(1 << (address % 64));
+                self.rays.clear_visited(address);
             }
             if occupied {
                 if hit > 0 && update > 0. {
@@ -465,10 +465,12 @@ impl GridMap {
         if !self.projected.is_empty() {
             let address = self.address(self.position_to_index(self.camera_position));
             if self.occupancy[address] < self.min_occupancy_log {
-                self.rays.visited[address / 64] |= 1 << (address % 64);
+                self.rays.mark_visited(address);
             }
         }
-        self.evidence.mark_free(&self.rays.visited, measured_at);
+        let active_words = self.occupancy.len().div_ceil(64);
+        self.evidence
+            .mark_free(&self.rays.visited[..active_words], measured_at);
     }
 
     #[fastrace::trace]
@@ -545,29 +547,62 @@ impl GridMap {
             return;
         }
         let low_threshold = self.clamp_min_log + reduce;
-        for word in 0..self.occupancy.len().div_ceil(64) {
-            let mut cells = self.rays.probability_word(word);
-            while cells != 0 {
-                let address = word * 64 + cells.trailing_zeros() as usize;
-                cells &= cells - 1;
-                // Eviction can return a ring slot to its free clamp between maintenance ticks.
-                if self.occupancy[address] == self.clamp_min_log
-                    && self.clamp_min_log < self.min_occupancy_log
-                {
-                    self.rays.saturated_free(address);
-                    continue;
-                }
-                if expiry_time.is_some_and(|now| self.reset_expired_obstacle(address, now)) {
-                    self.rays.saturated_free(address);
-                    continue;
-                }
-                if reduce > 0. && self.occupancy[address] > low_threshold {
-                    let was_occupied = self.occupancy[address] >= self.min_occupancy_log;
-                    self.occupancy[address] -= reduce;
-                    if was_occupied && self.occupancy[address] < self.min_occupancy_log {
-                        self.evidence.set(address, Evidence::Unknown);
-                        self.change_inf_buf(false, self.address_to_index(address));
+        let clamp_min = self.clamp_min_log;
+        let min_occ = self.min_occupancy_log;
+        let saturate_free = self.rays.misses_saturate_at_free();
+        let can_clear_free = saturate_free && clamp_min < min_occ;
+        let n_brick_words = self.rays.prob_brick_mask_len();
+        for bw in 0..n_brick_words {
+            let mut bricks = self.rays.prob_brick_mask_word(bw);
+            while bricks != 0 {
+                let local_b = bricks.trailing_zeros() as usize;
+                bricks &= bricks - 1;
+                let brick_id = (bw << 6) | local_b;
+                let base_word = brick_id << 3;
+                let mut brick_any = 0_u64;
+                for sub in 0..8 {
+                    let word = base_word + sub;
+                    let orig_bits = self.rays.probability_word(word);
+                    if orig_bits == 0 {
+                        continue;
                     }
+                    let mut remaining = orig_bits;
+                    let mut cells = orig_bits;
+                    let base_addr = word << 6;
+                    while cells != 0 {
+                        let bit_pos = cells.trailing_zeros() as usize;
+                        cells &= cells - 1;
+                        let address = base_addr | bit_pos;
+                        let occ = self.occupancy[address];
+                        if can_clear_free && occ == clamp_min {
+                            remaining &= !(1_u64 << bit_pos);
+                            continue;
+                        }
+                        if let Some(now) = expiry_time
+                            && occ >= min_occ
+                            && self.reset_expired_obstacle(address, now)
+                        {
+                            if saturate_free {
+                                remaining &= !(1_u64 << bit_pos);
+                            }
+                            continue;
+                        }
+                        if reduce > 0. && occ > low_threshold {
+                            let next_occ = occ - reduce;
+                            self.occupancy[address] = next_occ;
+                            if occ >= min_occ && next_occ < min_occ {
+                                self.evidence.set(address, Evidence::Unknown);
+                                self.change_inf_buf(false, self.address_to_index(address));
+                            }
+                        }
+                    }
+                    if remaining != orig_bits {
+                        self.rays.set_probability_word(word, remaining);
+                    }
+                    brick_any |= remaining;
+                }
+                if brick_any == 0 && saturate_free {
+                    self.rays.clear_prob_brick_flag(brick_id);
                 }
             }
         }
