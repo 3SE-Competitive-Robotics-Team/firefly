@@ -1,7 +1,7 @@
 use super::{
     imu_block::ImuBlock,
     landmark_block::RelPoseLin,
-    landmark_block_abs_dynamic::LandmarkBlockAbsDynamic,
+    landmark_block_abs_dynamic::{GramScratch, LandmarkBlockAbsDynamic},
     linearization_base::{Linearization, Options},
 };
 use crate::{
@@ -64,19 +64,50 @@ impl<'a, S: BasaltScalar, const POSE_SIZE: usize> LinearizationAbsQr<'a, S, POSE
                 frame_pairs.push((host, target));
             }
         }
-        let landmark_blocks: Vec<_> = estimator
-            .lmdb
-            .landmarks()
-            .par_iter()
-            .filter(|(id, point)| {
-                used_frames.is_none() && lost_landmarks.is_none()
-                    || used_frames.is_some_and(|frames| frames.contains(&point.host_kf_id.frame_id))
-                    || lost_landmarks.is_some_and(|lost| lost.contains(id))
-            })
-            .map(|(&id, point)| {
-                LandmarkBlockAbsDynamic::new(id, point, &pair_indices, order, options.lb_options)
-            })
-            .collect();
+        let use_parallel = rayon::current_num_threads() > 2;
+        let landmark_blocks: Vec<_> = if use_parallel {
+            estimator
+                .lmdb
+                .landmarks()
+                .par_iter()
+                .filter(|(id, point)| {
+                    used_frames.is_none() && lost_landmarks.is_none()
+                        || used_frames
+                            .is_some_and(|frames| frames.contains(&point.host_kf_id.frame_id))
+                        || lost_landmarks.is_some_and(|lost| lost.contains(id))
+                })
+                .map(|(&id, point)| {
+                    LandmarkBlockAbsDynamic::new(
+                        id,
+                        point,
+                        &pair_indices,
+                        order,
+                        options.lb_options,
+                    )
+                })
+                .collect()
+        } else {
+            estimator
+                .lmdb
+                .landmarks()
+                .iter()
+                .filter(|(id, point)| {
+                    used_frames.is_none() && lost_landmarks.is_none()
+                        || used_frames
+                            .is_some_and(|frames| frames.contains(&point.host_kf_id.frame_id))
+                        || lost_landmarks.is_some_and(|lost| lost.contains(id))
+                })
+                .map(|(&id, point)| {
+                    LandmarkBlockAbsDynamic::new(
+                        id,
+                        point,
+                        &pair_indices,
+                        order,
+                        options.lb_options,
+                    )
+                })
+                .collect()
+        };
         let mut num_rows = 0;
         let landmark_offsets = landmark_blocks
             .iter()
@@ -154,18 +185,38 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
                 relative.t_t_h = crate::utils::sophus_utils::se3_matrix(&pose);
             }
         }
-        let (mut error, valid) = self
-            .landmark_blocks
-            .par_iter_mut()
-            .map(|block| {
-                let error = block.linearize_landmark(
+        let threads = rayon::current_num_threads();
+        let (mut error, valid) = if threads >= 2 && self.landmark_blocks.len() >= 48 {
+            let chunk = self.landmark_blocks.len().div_ceil(threads).max(1);
+            self.landmark_blocks
+                .par_chunks_mut(chunk)
+                .map(|blocks| {
+                    let mut sum = S::zero();
+                    let mut all_valid = true;
+                    for block in blocks {
+                        sum += block.linearize_landmark(
+                            estimator.lmdb.landmark(block.landmark_id),
+                            &estimator.calib,
+                            &self.relative_pose_lin,
+                        );
+                        all_valid &= !block.is_numerical_failure();
+                    }
+                    (sum, all_valid)
+                })
+                .reduce(|| (S::zero(), true), |(a, av), (b, bv)| (a + b, av && bv))
+        } else {
+            let mut sum = S::zero();
+            let mut all_valid = true;
+            for block in &mut self.landmark_blocks {
+                sum += block.linearize_landmark(
                     estimator.lmdb.landmark(block.landmark_id),
                     &estimator.calib,
                     &self.relative_pose_lin,
                 );
-                (error, !block.is_numerical_failure())
-            })
-            .reduce(|| (S::zero(), true), |(a, av), (b, bv)| (a + b, av && bv));
+                all_valid &= !block.is_numerical_failure();
+            }
+            (sum, all_valid)
+        };
         for block in &mut self.imu_blocks {
             error += block.linearize_imu(&estimator.frame_states);
         }
@@ -175,9 +226,21 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         (error, valid)
     }
     fn perform_qr(&mut self) {
-        self.landmark_blocks
-            .par_iter_mut()
-            .for_each(LandmarkBlockAbsDynamic::perform_qr);
+        let threads = rayon::current_num_threads();
+        if threads >= 2 && self.landmark_blocks.len() >= 48 {
+            let chunk = self.landmark_blocks.len().div_ceil(threads).max(1);
+            self.landmark_blocks
+                .par_chunks_mut(chunk)
+                .for_each(|blocks| {
+                    for block in blocks {
+                        block.perform_qr();
+                    }
+                });
+        } else {
+            for block in &mut self.landmark_blocks {
+                block.perform_qr();
+            }
+        }
     }
     /// # Panics
     /// Requires nonnegative damping.
@@ -217,18 +280,39 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         }
         decrease
     }
+    fn back_substitute_with_normal_equations(
+        &mut self,
+        estimator: &mut BundleAdjustmentBase<S>,
+        increment: &DVector<S>,
+        h: &DMatrix<S>,
+        b: &DVector<S>,
+    ) -> S {
+        if self.has_pose_damping()
+            || !self.marg_scaling.is_empty()
+            || self
+                .landmark_blocks
+                .iter()
+                .any(LandmarkBlockAbsDynamic::has_landmark_damping)
+        {
+            return self.back_substitute(estimator, increment);
+        }
+        let mut r1_half_sq = S::zero();
+        for block in &mut self.landmark_blocks {
+            r1_half_sq += block.back_substitute_undamped(
+                estimator.lmdb.landmark_mut(block.landmark_id),
+                increment,
+            );
+        }
+        let h_inc = h * increment;
+        let half = S::from_f64_lossy(0.5);
+        r1_half_sq - increment.dot(&(h_inc * half + b))
+    }
+
     fn jacobian_column_squared_norms(&self) -> DVector<S> {
-        let mut result = self
-            .landmark_blocks
-            .par_iter()
-            .fold(
-                || DVector::zeros(self.order.total_size),
-                |mut diagonal, block| {
-                    block.add_pose_diagonal_squared(&mut diagonal);
-                    diagonal
-                },
-            )
-            .reduce(|| DVector::zeros(self.order.total_size), |a, b| a + b);
+        let mut result = DVector::zeros(self.order.total_size);
+        for block in &self.landmark_blocks {
+            block.add_pose_diagonal_squared(&mut result);
+        }
         for block in &self.imu_blocks {
             block.add_jp_diag2(&mut result);
         }
@@ -245,16 +329,16 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         result
     }
     fn scale_jl_cols(&mut self) {
-        self.landmark_blocks
-            .par_iter_mut()
-            .for_each(LandmarkBlockAbsDynamic::scale_landmark_columns);
+        for block in &mut self.landmark_blocks {
+            block.scale_landmark_columns();
+        }
     }
     /// # Panics
     /// Requires unscaled marginalization data and valid block states.
     fn scale_jp_cols(&mut self, scaling: &DVector<S>) {
-        self.landmark_blocks
-            .par_iter_mut()
-            .for_each(|block| block.scale_pose_columns(scaling));
+        for block in &mut self.landmark_blocks {
+            block.scale_pose_columns(scaling);
+        }
         for block in &mut self.imu_blocks {
             block.scale_jp_cols(scaling);
         }
@@ -264,9 +348,9 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         }
     }
     fn set_landmark_damping(&mut self, lambda: S) {
-        self.landmark_blocks
-            .par_iter_mut()
-            .for_each(|block| block.set_landmark_damping(lambda));
+        for block in &mut self.landmark_blocks {
+            block.set_landmark_damping(lambda);
+        }
     }
     /// # Panics
     /// Requires a square-root marginalization prior and valid block dimensions.
@@ -322,26 +406,34 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         estimator: &BundleAdjustmentBase<S>,
     ) -> (DMatrix<S>, DVector<S>) {
         let size = self.order.total_size;
-        // Bound full-size dense accumulators by the worker count. A Rayon fold
-        // initializes per split job, which can otherwise allocate one Hessian
-        // per landmark plus identities for the reduction tree.
-        let chunk_size = self
-            .landmark_blocks
-            .len()
-            .div_ceil(rayon::current_num_threads())
-            .max(1);
-        let (hessian, rhs) = self
-            .landmark_blocks
-            .par_chunks(chunk_size)
-            .map(|blocks| {
-                let (mut h, mut b) = (DMatrix::zeros(size, size), DVector::zeros(size));
-                for block in blocks {
-                    block.add_dense_h_b(&mut h, &mut b);
-                }
-                (h, b)
-            })
-            .reduce_with(|(h, b), (other_h, other_b)| (h + other_h, b + other_b))
-            .unwrap_or_else(|| (DMatrix::zeros(size, size), DVector::zeros(size)));
+        let threads = rayon::current_num_threads();
+        let (mut hessian, rhs) = if threads >= 2 && self.landmark_blocks.len() >= 48 {
+            let chunk_size = self.landmark_blocks.len().div_ceil(threads).max(1);
+            self.landmark_blocks
+                .par_chunks(chunk_size)
+                .map(|blocks| {
+                    let (mut h, mut b) = (DMatrix::zeros(size, size), DVector::zeros(size));
+                    let mut scratch = GramScratch::default();
+                    for block in blocks {
+                        block.add_dense_h_b_lower_with_scratch(&mut h, &mut b, &mut scratch);
+                    }
+                    (h, b)
+                })
+                .reduce_with(|(h, b), (other_h, other_b)| (h + other_h, b + other_b))
+                .unwrap_or_else(|| (DMatrix::zeros(size, size), DVector::zeros(size)))
+        } else {
+            let (mut h, mut b) = (DMatrix::zeros(size, size), DVector::zeros(size));
+            let mut scratch = GramScratch::default();
+            for block in &self.landmark_blocks {
+                block.add_dense_h_b_lower_with_scratch(&mut h, &mut b, &mut scratch);
+            }
+            (h, b)
+        };
+        for col in 0..size {
+            for row in col + 1..size {
+                hessian[(col, row)] = hessian[(row, col)];
+            }
+        }
         let mut accumulator = DenseAccumulator::from_parts(hessian, rhs);
         for block in &self.imu_blocks {
             block.add_dense_h_b(&mut accumulator);
