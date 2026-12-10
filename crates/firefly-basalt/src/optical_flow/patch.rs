@@ -48,6 +48,241 @@ const fn build_pattern50_meta() -> [(u8, u8, u8, u8); 52] {
 
 const PATTERN50_META: [(u8, u8, u8, u8); 52] = build_pattern50_meta();
 
+/// Lightweight 16-point 2-DOF pure-translation patch for coarse pyramid levels (`level >= 1`).
+/// Matches the spatial aperture of `Pattern51` (`{-3, -1, +1, +3}`) or `Pattern50`/`Pattern52`
+/// (`{-5, -2, +2, +5}`). Level 0 refines full 3-DOF SE(2) with the configured `Pattern`.
+#[derive(Clone, Debug)]
+pub(crate) struct CoarsePatch16 {
+    inv_j0: [f32; 16],
+    inv_j1: [f32; 16],
+    h_inv_jt_data: [f32; 2],
+    wide: bool,
+    pub(crate) valid: bool,
+}
+
+impl CoarsePatch16 {
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Builds 16-point gradients and closed-form 2x2 inverse Hessian"
+    )]
+    pub(crate) fn new(image: &Image<'_, u16>, pos: Vector2<f32>, wide: bool) -> Self {
+        let max_x = image.w as f32 - 3.0;
+        let max_y = image.h as f32 - 3.0;
+        let span = if wide { 5.0_f32 } else { 3.0_f32 };
+        let min_pos = 2.0 + span;
+        if !(pos.x >= min_pos && pos.x < max_x - span && pos.y >= min_pos && pos.y < max_y - span) {
+            return Self {
+                inv_j0: [0.0; 16],
+                inv_j1: [0.0; 16],
+                h_inv_jt_data: [0.0; 2],
+                wide,
+                valid: false,
+            };
+        }
+        let rel_offsets: [usize; 4] = if wide { [0, 3, 7, 10] } else { [0, 2, 4, 6] };
+        let row_len = if wide { 14 } else { 10 };
+        let origin_x = pos.x - span;
+        let origin_y = pos.y - span;
+        let ix0 = origin_x as usize;
+        let iy0 = origin_y as usize;
+        let dx = origin_x - ix0 as f32;
+        let dy = origin_y - iy0 as f32;
+        let ddx = 1.0 - dx;
+        let ddy = 1.0 - dy;
+        let w00 = ddx * ddy;
+        let w01 = ddx * dy;
+        let w10 = dx * ddy;
+        let w11 = dx * dy;
+
+        let mut data = [0.0_f32; 16];
+        let mut j0 = [0.0_f32; 16];
+        let mut j1 = [0.0_f32; 16];
+        let mut sum = 0.0_f32;
+        let mut gs0 = 0.0_f32;
+        let mut gs1 = 0.0_f32;
+        let base_x = ix0 - 1;
+        for (r, &ry) in rel_offsets.iter().enumerate() {
+            let y = iy0 + ry;
+            let rm1 = &image.row(y - 1)[base_x..base_x + row_len];
+            let r0 = &image.row(y)[base_x..base_x + row_len];
+            let rp1 = &image.row(y + 1)[base_x..base_x + row_len];
+            let rp2 = &image.row(y + 2)[base_x..base_x + row_len];
+            for (c, &rx) in rel_offsets.iter().enumerate() {
+                let x = rx + 1;
+                let p01 = f32::from(r0[x - 1]);
+                let p11 = f32::from(r0[x]);
+                let p21 = f32::from(r0[x + 1]);
+                let p31 = f32::from(r0[x + 2]);
+                let p02 = f32::from(rp1[x - 1]);
+                let p12 = f32::from(rp1[x]);
+                let p22 = f32::from(rp1[x + 1]);
+                let p32 = f32::from(rp1[x + 2]);
+                let p10 = f32::from(rm1[x]);
+                let p20 = f32::from(rm1[x + 1]);
+                let p13 = f32::from(rp2[x]);
+                let p23 = f32::from(rp2[x + 1]);
+                let val = w00 * p11 + w01 * p12 + w10 * p21 + w11 * p22;
+                let right = w00 * p21 + w01 * p22 + w10 * p31 + w11 * p32;
+                let left = w00 * p01 + w01 * p02 + w10 * p11 + w11 * p12;
+                let down = w00 * p12 + w01 * p13 + w10 * p22 + w11 * p23;
+                let up = w00 * p10 + w01 * p11 + w10 * p20 + w11 * p21;
+                let gx = 0.5 * (right - left);
+                let gy = 0.5 * (down - up);
+                let k = r * 4 + c;
+                data[k] = val;
+                j0[k] = gx;
+                j1[k] = gy;
+                sum += val;
+                gs0 += gx;
+                gs1 += gy;
+            }
+        }
+        if sum <= f32::EPSILON * 16.0 || !sum.is_finite() {
+            return Self {
+                inv_j0: [0.0; 16],
+                inv_j1: [0.0; 16],
+                h_inv_jt_data: [0.0; 2],
+                wide,
+                valid: false,
+            };
+        }
+        let inv_sum = 1.0 / sum;
+        let mean_inv = 16.0 * inv_sum;
+        let gs0_s = gs0 * inv_sum;
+        let gs1_s = gs1 * inv_sum;
+        let mut h00 = 0.0_f32;
+        let mut h01 = 0.0_f32;
+        let mut h11 = 0.0_f32;
+        for k in 0..16 {
+            let d = data[k];
+            let a = (j0[k] - gs0_s * d) * mean_inv;
+            let b = (j1[k] - gs1_s * d) * mean_inv;
+            j0[k] = a;
+            j1[k] = b;
+            data[k] = d * mean_inv;
+            h00 += a * a;
+            h01 += a * b;
+            h11 += b * b;
+        }
+        let det = h00 * h11 - h01 * h01;
+        if !(det.is_finite() && det > 1e-12) {
+            return Self {
+                inv_j0: [0.0; 16],
+                inv_j1: [0.0; 16],
+                h_inv_jt_data: [0.0; 2],
+                wide,
+                valid: false,
+            };
+        }
+        let inv_det = 1.0 / det;
+        let ih00 = h11 * inv_det;
+        let ih01 = -h01 * inv_det;
+        let ih11 = h00 * inv_det;
+        let mut inv_j0 = [0.0_f32; 16];
+        let mut inv_j1 = [0.0_f32; 16];
+        let mut hd0 = 0.0_f32;
+        let mut hd1 = 0.0_f32;
+        for k in 0..16 {
+            let r0 = ih00 * j0[k] + ih01 * j1[k];
+            let r1 = ih01 * j0[k] + ih11 * j1[k];
+            inv_j0[k] = r0;
+            inv_j1[k] = r1;
+            hd0 += r0 * data[k];
+            hd1 += r1 * data[k];
+        }
+        Self {
+            inv_j0,
+            inv_j1,
+            h_inv_jt_data: [hd0, hd1],
+            wide,
+            valid: hd0.is_finite() && hd1.is_finite(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn track(
+        &self,
+        image: &Image<'_, u16>,
+        translation: &mut Vector2<f32>,
+        max_iterations: i32,
+        tol_sq: f32,
+    ) -> bool {
+        let max_x = image.w as f32 - 3.0;
+        let max_y = image.h as f32 - 3.0;
+        let span = if self.wide { 5.0_f32 } else { 3.0_f32 };
+        let rel_offsets: [usize; 4] = if self.wide {
+            [0, 3, 7, 10]
+        } else {
+            [0, 2, 4, 6]
+        };
+        let row_len = if self.wide { 12 } else { 8 };
+        let min_pos = 2.0 + span;
+        let inner_max_x = max_x - span;
+        let inner_max_y = max_y - span;
+        let mut tx = translation.x;
+        let mut ty = translation.y;
+        for _ in 0..max_iterations {
+            if !(tx >= min_pos && tx < inner_max_x && ty >= min_pos && ty < inner_max_y) {
+                return false;
+            }
+            let origin_x = tx - span;
+            let origin_y = ty - span;
+            let ix0 = origin_x as usize;
+            let iy0 = origin_y as usize;
+            let dx = origin_x - ix0 as f32;
+            let dy = origin_y - iy0 as f32;
+            let ddx = 1.0 - dx;
+            let ddy = 1.0 - dy;
+            let w00 = ddx * ddy;
+            let w01 = ddx * dy;
+            let w10 = dx * ddy;
+            let w11 = dx * dy;
+
+            let mut sum = 0.0_f32;
+            let mut acc0 = 0.0_f32;
+            let mut acc1 = 0.0_f32;
+            for (r, &ry) in rel_offsets.iter().enumerate() {
+                let y = iy0 + ry;
+                let row0 = &image.row(y)[ix0..ix0 + row_len];
+                let row1 = &image.row(y + 1)[ix0..ix0 + row_len];
+                let k0 = r * 4;
+                for (c, &rx) in rel_offsets.iter().enumerate() {
+                    let v = w00 * f32::from(row0[rx])
+                        + w01 * f32::from(row1[rx])
+                        + w10 * f32::from(row0[rx + 1])
+                        + w11 * f32::from(row1[rx + 1]);
+                    sum += v;
+                    acc0 += self.inv_j0[k0 + c] * v;
+                    acc1 += self.inv_j1[k0 + c] * v;
+                }
+            }
+            if sum <= f32::EPSILON || !sum.is_finite() {
+                return false;
+            }
+            let scale = 16.0 / sum;
+            let inc_x = self.h_inv_jt_data[0] - scale * acc0;
+            let inc_y = self.h_inv_jt_data[1] - scale * acc1;
+            if !(inc_x.is_finite() && inc_y.is_finite() && inc_x.abs() < 1e6 && inc_y.abs() < 1e6) {
+                return false;
+            }
+            tx += inc_x;
+            ty += inc_y;
+            if !(2.0 <= tx && tx < max_x && 2.0 <= ty && ty < max_y) {
+                return false;
+            }
+            if inc_x * inc_x + inc_y * inc_y < tol_sq {
+                break;
+            }
+        }
+        translation.x = tx;
+        translation.y = ty;
+        true
+    }
+}
+
 /// Stack-resident 16×16 `f32` image tile cached across Gauss-Newton iterations
 /// at a single pyramid level. Padded to 273 elements so `((iy & 15) << 4) + (ix & 15) + 17`
 /// is statically in bounds with zero panic branches.
