@@ -93,7 +93,7 @@ fn free_only_rays_respect_positive_miss_updates_and_inclusive_inflation() {
 #[test]
 fn rays_crossing_later_endpoints_keep_the_terminating_miss() {
     use super::raycast::FrameRays;
-    let mut rays = FrameRays::new(8, true);
+    let mut rays = FrameRays::new(8, 8, true);
     let pos = |x| Vector3::new(x, 0.5, 0.5);
     rays.endpoint(5, pos(5.25), true);
     rays.endpoint(3, pos(3.75), true);

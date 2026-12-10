@@ -116,6 +116,18 @@ impl DepthSampling {
         (self.margin..size.saturating_sub(self.margin)).step_by(self.step)
     }
 
+    pub(super) fn bounds(self, width: usize, height: usize) -> (usize, usize, usize, usize, usize) {
+        (
+            self.margin,
+            width.saturating_sub(self.margin),
+            self.margin,
+            height.saturating_sub(self.margin),
+            self.step,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn coordinates(
         self,
         width: usize,

@@ -65,7 +65,7 @@ fn snapshot(map: &GridMap) -> Vec<f64> {
     for point in map.projected_points() {
         values.extend_from_slice(point.as_slice());
     }
-    values.extend_from_slice(map.occupancy_buffer());
+    values.extend(map.occupancy_buffer());
     values.extend(map.inflation_buffer().iter().map(|&v| f64::from(v)));
     if let Some((low, high)) = map.bounds() {
         values.extend(low.map(f64::from));

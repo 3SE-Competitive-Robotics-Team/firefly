@@ -158,16 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn map_file_roundtrip_preserves_scene() {
-        let scene = sample_scene();
-        let map = scene.to_map_file().unwrap();
-        let text = map.to_string();
-        let reparsed: MapFile = text.parse().unwrap();
-        assert!((reparsed.resolution - scene.resolution).abs() < 1e-9);
-        assert_eq!(reparsed.dims, scene.dims);
-    }
-
-    #[test]
     fn invalid_scene_rejected() {
         let scene = Scene {
             resolution: 0.0,

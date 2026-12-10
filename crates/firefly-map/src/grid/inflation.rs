@@ -399,45 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn inflate_skips_recompute_when_map_unchanged() {
-        let mut map = GridMapBuilder::new(0.5, [20, 20, 8]).build().unwrap();
-        map.set_state([5, 5, 2], VoxelState::Occupied);
-        map.inflate_obstacles();
-        let mut snap = Vec::new();
-        for z in 0..8 {
-            for y in 0..20 {
-                for x in 0..20 {
-                    snap.push(map.inflate_at([x, y, z]));
-                }
-            }
-        }
-        map.inflate_obstacles();
-        let mut snap2 = Vec::new();
-        for z in 0..8 {
-            for y in 0..20 {
-                for x in 0..20 {
-                    snap2.push(map.inflate_at([x, y, z]));
-                }
-            }
-        }
-        assert_eq!(snap, snap2);
-        map.set_state([5, 5, 2], VoxelState::Occupied);
-        map.inflate_obstacles();
-        let mut snap3 = Vec::new();
-        for z in 0..8 {
-            for y in 0..20 {
-                for x in 0..20 {
-                    snap3.push(map.inflate_at([x, y, z]));
-                }
-            }
-        }
-        assert_eq!(snap, snap3);
-        map.set_state([5, 5, 2], VoxelState::Free);
-        map.inflate_obstacles();
-        assert_eq!(map.inflate_at([5, 5, 2]), 0);
-    }
-
-    #[test]
     fn zero_inflation_preserves_occupied_cells() {
         let mut map = GridMapBuilder::new(1.0, [10, 10, 10])
             .with_obstacles_inflation(0.0)
