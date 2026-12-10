@@ -96,6 +96,7 @@ impl<S: BasaltScalar> GenericCamera<S> {
     }
     /// # Panics
     /// Panics unless the point dimension is three or four.
+    #[inline]
     pub fn project<const D: usize>(
         &self,
         point: &SVector<S, D>,
