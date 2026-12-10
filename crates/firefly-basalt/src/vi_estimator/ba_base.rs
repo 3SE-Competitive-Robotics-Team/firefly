@@ -449,6 +449,18 @@ impl<S: BasaltScalar> BundleAdjustmentBase<S> {
         h.view_mut((0, 0), (n, n)).add_assign(prior_h);
     }
 
+    /// Adds only the marginalization prior RHS for Chord Gauss-Newton iterations.
+    pub(crate) fn add_marg_prior_rhs(&self, prior: &MargLinData<S>, b: &mut DVector<S>) {
+        let delta = self.compute_delta(&prior.order);
+        let n = prior.order.total_size;
+        let prior_b = if prior.is_sqrt {
+            prior.h.transpose() * (&prior.b + &prior.h * delta)
+        } else {
+            &prior.h * delta + &prior.b
+        };
+        b.rows_mut(0, n).add_assign(prior_b);
+    }
+
     /// # Panics
     /// Requires matching prior dimensions and linearized states in its order.
     pub fn compute_marg_prior_error(&self, prior: &MargLinData<S>) -> S {
