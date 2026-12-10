@@ -36,6 +36,7 @@ pub(super) struct GridMap {
     rays: FrameRays,
     inflation_candidates: Vec<usize>,
     projected: Vec<Vector3<f64>>,
+    u_dirs: Vec<Vector3<f64>>,
     camera_position: Vector3<f64>,
     camera_rotation: Matrix3<f64>,
     camera_to_body_rotation: Matrix3<f64>,
@@ -114,6 +115,7 @@ impl GridMap {
             rays: FrameRays::new(capacity, misses_saturate_at_free),
             inflation_candidates: Vec::new(),
             projected: Vec::new(),
+            u_dirs: Vec::new(),
             camera_position: Vector3::zeros(),
             camera_rotation: Matrix3::identity(),
             camera_to_body_rotation: rotation,
@@ -329,36 +331,66 @@ impl GridMap {
         }
         let sampling = DepthSampling::for_map(p);
         let inv_factor = 1. / p.k_depth_scaling_factor;
-        for (index, (u, v)) in sampling.coordinates(image.width, image.height).enumerate() {
-            let address = if image.sampling.is_some() {
-                index
-            } else {
-                v * image.width + u
-            };
-            let raw = f64::from(image.pixels[address]);
-            let depth = if p.use_depth_filter {
-                raw * inv_factor
-            } else {
-                raw / p.k_depth_scaling_factor
-            };
-            let minimum = if p.use_depth_filter {
-                p.depth_filter_mindist
-            } else {
-                0.1
-            };
-            if depth < minimum {
-                continue;
+        let use_filter = p.use_depth_filter;
+        let minimum = if use_filter {
+            p.depth_filter_mindist
+        } else {
+            0.1
+        };
+        let inv_focal = [1. / p.fx, 1. / p.fy];
+        let max_abs_coord = f64::from(i32::MAX / 4) * p.resolution;
+        let cam = self.camera_position;
+        let r0 = self.camera_rotation.column(0).into_owned();
+        let r1 = self.camera_rotation.column(1).into_owned();
+        let r2 = self.camera_rotation.column(2).into_owned();
+        let (u_start, u_end, v_start, v_end, step) = sampling.bounds(image.width, image.height);
+        if u_start >= u_end || v_start >= v_end {
+            return Ok(());
+        }
+        let cols = (u_end - u_start).div_ceil(step);
+        let rows = (v_end - v_start).div_ceil(step);
+        self.projected.reserve(cols * rows);
+        self.u_dirs.clear();
+        self.u_dirs.extend((0..cols).map(|ci| {
+            let u = u_start + ci * step;
+            r0 * ((u as f64 - p.cx) * inv_focal[0])
+        }));
+        let packed = image.sampling.is_some();
+        let width = image.width;
+        let scale = p.k_depth_scaling_factor;
+        for ri in 0..rows {
+            let v = v_start + ri * step;
+            let row_dir = r1 * ((v as f64 - p.cy) * inv_focal[1]) + r2;
+            let row_base = if packed { ri * cols } else { v * width };
+            for (ci, u_dir) in self.u_dirs.iter().enumerate() {
+                let address = if packed {
+                    row_base + ci
+                } else {
+                    row_base + u_start + ci * step
+                };
+                let raw = f64::from(image.pixels[address]);
+                let depth = if use_filter {
+                    raw * inv_factor
+                } else {
+                    raw / scale
+                };
+                if depth < minimum {
+                    continue;
+                }
+                let dir = u_dir + row_dir;
+                let point = Vector3::new(
+                    dir.x.mul_add(depth, cam.x),
+                    dir.y.mul_add(depth, cam.y),
+                    dir.z.mul_add(depth, cam.z),
+                );
+                let in_fast_range = point.x.abs() < max_abs_coord
+                    && point.y.abs() < max_abs_coord
+                    && point.z.abs() < max_abs_coord;
+                if !in_fast_range && !self.indexable(point) {
+                    return Err(invalid("projected point exceeds signed-index range"));
+                }
+                self.projected.push(point);
             }
-            let local = Vector3::new(
-                (u as f64 - p.cx) * depth / p.fx,
-                (v as f64 - p.cy) * depth / p.fy,
-                depth,
-            );
-            let point = self.camera_rotation * local + self.camera_position;
-            if !self.indexable(point) {
-                return Err(invalid("projected point exceeds signed-index range"));
-            }
-            self.projected.push(point);
         }
         Ok(())
     }
