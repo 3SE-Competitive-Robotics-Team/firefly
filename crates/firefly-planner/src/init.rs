@@ -17,13 +17,12 @@ pub fn init_polynomial(config: &InitConfig, start: Endpoint, end: Endpoint) -> R
             "invalid polynomial initialization limits",
         ));
     }
-    let seed = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-        .build(&[], &[2.0])?
-        .solve()?;
+    let seed = Minco::single_piece(start, end, 2.0)?;
     let pieces =
         (((end.position - start.position).norm() / config.piece_length).round() as usize).max(2);
+    let step = 2.0 / pieces as f64;
     let points: Vec<_> = (1..pieces)
-        .map(|i| Point3::from(seed.eval(2.0 * i as f64 / pieces as f64).position))
+        .map(|i| Point3::from(seed.eval_piece_position(0, step * i as f64)))
         .collect();
     MincoBuilder::new(SolverOrder::MinimumJerk, start, end).build(
         &points,

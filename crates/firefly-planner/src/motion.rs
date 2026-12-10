@@ -1,6 +1,6 @@
 //! Coordinate bounded position/yaw commands and a stopping tail on one time axis.
 use firefly_map::{GridMap, SegmentRule};
-use firefly_trajectory::{Endpoint, MincoBuilder, SolverOrder, Trajectory};
+use firefly_trajectory::{Endpoint, Minco, MincoBuilder, SolverOrder, Trajectory};
 use nalgebra::{DMatrix, DVector, Point3, Vector3};
 use std::time::Duration;
 
@@ -40,11 +40,7 @@ fn endpoint(position: Vector3<f64>) -> Endpoint {
 }
 
 fn segment(start: Endpoint, end: Endpoint, duration: f64) -> Option<Trajectory> {
-    MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-        .build(&[], &[duration])
-        .ok()?
-        .solve()
-        .ok()
+    Minco::single_piece(start, end, duration).ok()
 }
 
 /// Exact prefix: cutting a polynomial changes its duration, not its coefficients.
@@ -113,36 +109,77 @@ pub(crate) fn executable(
     {
         return false;
     }
-    let count = ((duration - from.max(0.)).max(0.) / dt).ceil() as usize;
-    let mut previous = trajectory.eval(from.clamp(0., duration)).position;
-    (0..=count).all(|i| {
-        let sample = trajectory.eval((from.max(0.) + i as f64 * dt).min(duration));
-        let p = sample.position;
-        p.iter()
-            .chain(sample.velocity.iter())
-            .chain(sample.acceleration.iter())
-            .all(|x| x.is_finite())
-            && map.segment_is_clear(
+    let start_t = from.max(0.);
+    let count = ((duration - start_t).max(0.) / dt).ceil() as usize;
+    let durations = trajectory.durations().as_slice();
+    let last_piece = durations.len() - 1;
+    let mut piece = 0usize;
+    let mut piece_start = 0.0_f64;
+    let init_t = start_t.min(duration);
+    while piece < last_piece && init_t >= piece_start + durations[piece] {
+        piece_start += durations[piece];
+        piece += 1;
+    }
+    let mut previous = trajectory.eval_piece_position(piece, init_t - piece_start);
+    let v_lim2 = (config.max_velocity + 1e-6).powi(2);
+    let a_lim2 = (config.max_acceleration + 1e-6).powi(2);
+    let j_lim2 = (config.max_jerk + 1e-6).powi(2);
+    for i in 0..=count {
+        let t = (start_t + i as f64 * dt).min(duration);
+        while piece < last_piece && t >= piece_start + durations[piece] {
+            piece_start += durations[piece];
+            piece += 1;
+        }
+        let (p, vel, acc, jerk) = trajectory.eval_piece_pvaj(piece, t - piece_start);
+        let dynamics_ok = p.x.is_finite()
+            && p.y.is_finite()
+            && p.z.is_finite()
+            && vel.norm_squared() <= v_lim2
+            && acc.norm_squared() <= a_lim2
+            && jerk.norm_squared() <= j_lim2;
+        if !dynamics_ok
+            || !map.segment_is_clear(
                 std::mem::replace(&mut previous, p),
                 p,
                 SegmentRule::KnownObstacles,
             )
-            && sample.velocity.norm() <= config.max_velocity + 1e-6
-            && sample.acceleration.norm() <= config.max_acceleration + 1e-6
-            && sample.jerk.norm() <= config.max_jerk + 1e-6
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn angular_feasible(yaw: &Trajectory) -> bool {
     let duration = yaw.duration();
     let n = (duration / 0.01).ceil() as usize;
-    n <= 20_000
-        && (0..=n).all(|i| {
-            let state = yaw.eval((i as f64 * 0.01).min(duration));
-            state.position.x.is_finite()
-                && state.velocity.x.abs() <= MAX_YAW_RATE + 1e-6
-                && state.acceleration.x.abs() <= MAX_YAW_ACCELERATION + 1e-6
-        })
+    if n > 20_000 {
+        return false;
+    }
+    let durations = yaw.durations().as_slice();
+    let last_piece = durations.len() - 1;
+    let coeffs = yaw.coefficients().as_slice();
+    let mut piece = 0usize;
+    let mut piece_start = 0.0_f64;
+    let max_rate = MAX_YAW_RATE + 1e-6;
+    let max_acc = MAX_YAW_ACCELERATION + 1e-6;
+    for i in 0..=n {
+        let t = (i as f64 * 0.01).min(duration);
+        while piece < last_piece && t >= piece_start + durations[piece] {
+            piece_start += durations[piece];
+            piece += 1;
+        }
+        let tl = t - piece_start;
+        let c = &coeffs[piece * 6..piece * 6 + 6];
+        let pos = c[0] + tl * (c[1] + tl * (c[2] + tl * (c[3] + tl * (c[4] + tl * c[5]))));
+        let vel =
+            c[1] + tl * (2.0 * c[2] + tl * (3.0 * c[3] + tl * (4.0 * c[4] + tl * 5.0 * c[5])));
+        let acc = 2.0 * c[2] + tl * (6.0 * c[3] + tl * (12.0 * c[4] + tl * 20.0 * c[5]));
+        if !(pos.is_finite() && vel.abs() <= max_rate && acc.abs() <= max_acc) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn yaw_trajectory(
@@ -299,6 +336,11 @@ pub(crate) fn coordinate(
     }
     // Bound retries and memory independently of the length of the global mission.
     let max_prefix = proposed.duration().min(horizon_seconds);
+    let heading = if proposed.eval(proposed.duration()).velocity.norm_squared() > 1e-12 {
+        goal_yaw.unwrap_or(desired)
+    } else {
+        desired
+    };
     for cut in (1..=12).rev() {
         let duration = max_prefix * f64::from(cut) / 12.;
         let head = prefix(proposed, duration)?;
@@ -313,14 +355,12 @@ pub(crate) fn coordinate(
         };
         for i in 0..8 {
             let tail = brake(start, 0.25 * 1.5_f64.powi(i))?;
+            if !executable(map, &tail, 0., config) {
+                continue;
+            }
             let position = append(&head, &tail)?;
-            let heading = if proposed.eval(proposed.duration()).velocity.norm() > 1e-6 {
-                goal_yaw.unwrap_or(desired)
-            } else {
-                desired
-            };
             let yaw = yaw_trajectory(&position, initial_yaw, Some(heading))?;
-            if executable(map, &position, 0., config) && angular_feasible(&yaw) {
+            if angular_feasible(&yaw) {
                 return Some(Motion {
                     position,
                     yaw,
@@ -424,16 +464,16 @@ fn retime(mut trajectory: Trajectory, config: &PlannerConfig) -> Option<Trajecto
         velocity: last.velocity,
         acceleration: last.acceleration,
     };
-    let mut time = 0.;
     let waypoints: Vec<_> = trajectory
         .durations()
+        .as_slice()
         .iter()
+        .enumerate()
         .take(trajectory.pieces() - 1)
-        .map(|duration| {
-            time += duration;
-            Point3::from(trajectory.eval(time).position)
-        })
+        .map(|(i, &dur)| Point3::from(trajectory.eval_piece_position(i, dur)))
         .collect();
+    let mut minco: Option<Minco> = None;
+    let mut times = Vec::with_capacity(trajectory.pieces());
     for _ in 0..8 {
         if !trajectory.duration().is_finite()
             || trajectory.coefficients().iter().any(|x| !x.is_finite())
@@ -449,16 +489,19 @@ fn retime(mut trajectory: Trajectory, config: &PlannerConfig) -> Option<Trajecto
         if factor <= 1. + 1e-9 {
             return Some(trajectory);
         }
-        let times: Vec<_> = trajectory
-            .durations()
-            .iter()
-            .map(|duration| duration * factor.max(1.01))
-            .collect();
-        trajectory = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
-            .build(&waypoints, &times)
-            .ok()?
-            .solve()
-            .ok()?;
+        let scale = factor.max(1.01);
+        times.clear();
+        times.extend(trajectory.durations().as_slice().iter().map(|&d| d * scale));
+        if let Some(m) = &mut minco {
+            m.update(start, end, &waypoints, &times).ok()?;
+            m.solve_into(&mut trajectory).ok()?;
+        } else {
+            let m = MincoBuilder::new(SolverOrder::MinimumJerk, start, end)
+                .build(&waypoints, &times)
+                .ok()?;
+            m.solve_into(&mut trajectory).ok()?;
+            minco = Some(m);
+        }
     }
     None
 }
