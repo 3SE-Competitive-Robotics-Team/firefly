@@ -71,6 +71,14 @@ pub trait Linearization<S: BasaltScalar, const POSE_SIZE: usize>: Send + Sync {
     /// Only the absolute QR backend implements column scaling; Schur backends abort this query.
     #[must_use]
     fn jacobian_column_squared_norms(&self) -> DVector<S>;
+    /// Re-evaluate only the residual vector and assemble the updated RHS `b` reusing the
+    /// existing linearized Jacobians and orthogonal QR factors (Chord Gauss-Newton step).
+    fn update_chord_rhs(
+        &mut self,
+        _estimator: &BundleAdjustmentBase<S>,
+    ) -> Option<(S, DVector<S>, bool)> {
+        None
+    }
 }
 
 /// 按配置选出的线性化后端。

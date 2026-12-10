@@ -460,4 +460,61 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> Linearization<S, POSE_SIZE>
         }
         (hessian, rhs)
     }
+
+    fn update_chord_rhs(
+        &mut self,
+        estimator: &BundleAdjustmentBase<S>,
+    ) -> Option<(S, DVector<S>, bool)> {
+        if !self.marg_scaling.is_empty()
+            || self.has_pose_damping()
+            || !self
+                .landmark_blocks
+                .iter()
+                .all(LandmarkBlockAbsDynamic::supports_chord)
+        {
+            return None;
+        }
+        for (&(host, target), relative) in self.frame_pairs.iter().zip(&mut self.relative_pose_lin)
+        {
+            if host == target {
+                relative.t_t_h = Matrix4::identity();
+            } else {
+                let host_state = estimator.pose_linearization_at(host.frame_id);
+                let target_state = estimator.pose_linearization_at(target.frame_id);
+                let pose = compute_rel_pose(
+                    host_state.pose(),
+                    &estimator.calib.t_i_c[host.cam_id],
+                    target_state.pose(),
+                    &estimator.calib.t_i_c[target.cam_id],
+                    None,
+                    None,
+                );
+                relative.t_t_h = crate::utils::sophus_utils::se3_matrix(&pose);
+            }
+        }
+
+        let size = self.order.total_size;
+        let mut rhs = DVector::zeros(size);
+        let mut error = S::zero();
+        let mut all_valid = true;
+        for block in &mut self.landmark_blocks {
+            let (e, valid) = block.update_residual_and_rhs(
+                estimator.lmdb.landmark(block.landmark_id),
+                &estimator.calib,
+                &self.relative_pose_lin,
+                &mut rhs,
+            );
+            error += e;
+            all_valid &= valid;
+        }
+        for block in &mut self.imu_blocks {
+            error += block.linearize_imu(&estimator.frame_states);
+            block.add_dense_b(&mut rhs);
+        }
+        if let Some(prior) = self.marginalization {
+            error += estimator.compute_marg_prior_error(prior);
+            estimator.add_marg_prior_rhs(prior, &mut rhs);
+        }
+        Some((error, rhs, all_valid))
+    }
 }

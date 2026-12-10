@@ -175,6 +175,9 @@ pub struct LandmarkBlockAbsDynamic<S: BasaltScalar, const POSE_SIZE: usize> {
     residual_col: usize,
     landmark_scaling: Vector3<S>,
     damping_rotations: Vec<(S, S)>,
+    /// Saved Householder reflectors from `perform_qr` for Chord residual-only updates.
+    q_tau: [S; 3],
+    q_ess: Vec<S>,
     observations: Vec<Observation<S>>,
     /// Sorted unique global pose column offsets for the compact 6-column pose blocks.
     pose_offsets: Vec<usize>,
@@ -263,6 +266,8 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
             residual_col,
             landmark_scaling: Vector3::repeat(S::one()),
             damping_rotations: Vec::with_capacity(6),
+            q_tau: [S::zero(); 3],
+            q_ess: Vec::new(),
             observations,
             pose_offsets,
             global_pose_cols,
@@ -438,6 +443,7 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
             let mut heap_essential = Vec::new();
             let mut stack_dot = [S::zero(); STACK_COLS];
             let mut heap_dot = Vec::new();
+            self.q_ess.clear();
 
             for column in 0..3 {
                 let remaining = rows - column;
@@ -472,6 +478,8 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
                     }
                     (beta - first) / beta
                 };
+                self.q_tau[column] = tau;
+                self.q_ess.extend_from_slice(essential);
 
                 if tail_len == 0 {
                     let factor = S::one() - tau;
@@ -780,6 +788,151 @@ impl<S: BasaltScalar, const POSE_SIZE: usize> LandmarkBlockAbsDynamic<S, POSE_SI
                 }
             }
         }
+    }
+
+    /// Whether this block can reuse saved Householder reflectors for Chord RHS updates.
+    #[inline]
+    pub(crate) fn supports_chord(&self) -> bool {
+        self.options.use_householder && !self.has_landmark_damping()
+    }
+
+    /// Re-evaluates only the reprojection residuals at the current pose/landmark state,
+    /// applies the saved Householder `Qᵀ` reflectors to the single residual column,
+    /// updates `storage[:, residual_col]` for subsequent `back_substitute`, and accumulates
+    /// `J_p2ᵀ r_2` into `rhs` (Chord Gauss-Newton step).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Fuses residual reprojection, saved QR apply, and RHS scatter"
+    )]
+    pub(crate) fn update_residual_and_rhs(
+        &mut self,
+        point: &Keypoint<S>,
+        calibration: &Calibration<S>,
+        relative_poses: &[RelPoseLin<S>],
+        rhs: &mut DVector<S>,
+    ) -> (S, bool) {
+        debug_assert_eq!(self.state, State::Marginalized);
+        debug_assert!(!self.has_landmark_damping());
+        debug_assert!(self.options.use_householder);
+
+        let rows = self.num_q2_rows();
+        let ncols = self.ncols;
+        let p = self.landmark_col;
+        let res_col = self.residual_col;
+        let dummy_unproj = SMatrix::<S, 4, 2>::zeros();
+        let mut host_ray = StereographicParam::unproject(&point.direction, None);
+        host_ray[3] = point.inv_dist;
+
+        let huber = self.options.huber_parameter;
+        let huber_sq = huber * huber;
+        let obs_std_dev = self.options.obs_std_dev;
+        let obs_var = obs_std_dev * obs_std_dev;
+        let half = S::from_f64_lossy(0.5);
+        let two = S::from_f64_lossy(2.0);
+
+        let mut stack_r = [S::zero(); STACK_ROWS];
+        let mut heap_r = Vec::new();
+        let r_col: &mut [S] = if rows <= STACK_ROWS {
+            &mut stack_r[..rows]
+        } else {
+            heap_r.resize(rows, S::zero());
+            &mut heap_r[..rows]
+        };
+
+        let mut error_sum = S::zero();
+        let mut all_finite = true;
+        for (index, observation) in self.observations.iter().enumerate() {
+            if observation.target_local_col.is_none() {
+                continue;
+            }
+            let relative = &relative_poses[observation.pair_index];
+            let mut residual = Vector2::zeros();
+            let valid = linearize_point_precomputed(
+                &observation.pixel,
+                &host_ray,
+                &dummy_unproj,
+                &relative.t_t_h,
+                &calibration.intrinsics[observation.cam_id],
+                &mut residual,
+                None,
+                None,
+                None,
+            );
+            if self.options.use_valid_projections_only && !valid {
+                continue;
+            }
+            if !valid {
+                all_finite = false;
+                continue;
+            }
+            let squared = residual.norm_squared();
+            let weight = if huber > S::zero() && squared > huber_sq {
+                huber / squared.sqrt()
+            } else {
+                S::one()
+            };
+            let error = if huber > S::zero() {
+                half * (two - weight) * weight * squared
+            } else {
+                half * squared
+            };
+            let sqrt_weight = weight.sqrt() / obs_std_dev;
+            error_sum += error / obs_var;
+            r_col[index * 2] = residual[0] * sqrt_weight;
+            r_col[index * 2 + 1] = residual[1] * sqrt_weight;
+        }
+
+        // Apply saved Householder Qᵀ to the single residual column.
+        let mut ess_off = 0;
+        for column in 0..3 {
+            let tail_len = rows - column - 1;
+            let tau = self.q_tau[column];
+            let ess = &self.q_ess[ess_off..ess_off + tail_len];
+            ess_off += tail_len;
+            if tail_len == 0 {
+                r_col[column] *= S::one() - tau;
+            } else if tau != S::zero() {
+                let mut dot = S::zero();
+                for (r, &e) in ess.iter().enumerate() {
+                    dot += e * r_col[column + 1 + r];
+                }
+                dot += r_col[column];
+                r_col[column] -= tau * dot;
+                for (r, &e) in ess.iter().enumerate() {
+                    r_col[column + 1 + r] -= (tau * e) * dot;
+                }
+            }
+        }
+
+        // Store updated Qᵀ r back so `back_substitute` uses exact Chord residuals.
+        for (row, &rv) in r_col.iter().enumerate() {
+            self.storage[row * ncols + res_col] = rv;
+        }
+
+        if p > 0 && rows > 3 {
+            let mut stack_b = [S::zero(); STACK_COLS];
+            let mut heap_b = Vec::new();
+            let local_b: &mut [S] = if p <= STACK_COLS {
+                &mut stack_b[..p]
+            } else {
+                heap_b.resize(p, S::zero());
+                &mut heap_b[..p]
+            };
+            for (row, &rv) in r_col.iter().enumerate().skip(3) {
+                let j_row = &self.storage[row * ncols..row * ncols + p];
+                for (dst, &jv) in local_b.iter_mut().zip(j_row) {
+                    *dst += jv * rv;
+                }
+            }
+            let b_data = rhs.as_mut_slice();
+            for (bc, &g_c0) in self.pose_offsets.iter().enumerate() {
+                let l_c0 = bc * POSE_SIZE;
+                for k in 0..POSE_SIZE {
+                    b_data[g_c0 + k] += local_b[l_c0 + k];
+                }
+            }
+        }
+        (error_sum, all_finite)
     }
 
     /// Fast `O(3p)` back-substitution when the landmark block has no landmark damping:
