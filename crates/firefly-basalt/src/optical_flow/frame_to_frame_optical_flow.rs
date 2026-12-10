@@ -1,6 +1,6 @@
 use super::{
     AffineCompact2, KeypointId, OpticalFlowInput, OpticalFlowResult,
-    patch::{OpticalFlowPatch, PatchTile},
+    patch::{CoarsePatch16, OpticalFlowPatch, PatchTile},
     patterns::Pattern,
 };
 use crate::image::image_pyr::{PyramidLevels, SharedImagePyr};
@@ -28,12 +28,16 @@ use std::{
 mod tests;
 
 struct TrackPatches<P: Pattern<f32, N>, const N: usize> {
-    levels: Vec<OpticalFlowPatch<f32, P, N>>,
+    coarse: Vec<CoarsePatch16>,
+    fine: Option<OpticalFlowPatch<f32, P, N>>,
 }
 
 impl<P: Pattern<f32, N>, const N: usize> Default for TrackPatches<P, N> {
     fn default() -> Self {
-        Self { levels: Vec::new() }
+        Self {
+            coarse: Vec::new(),
+            fine: None,
+        }
     }
 }
 
@@ -274,8 +278,9 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
         transform.linear = Matrix2::identity();
         let num_levels = usize::try_from(self.config.optical_flow_levels).unwrap() + 1;
         if let Some(out) = out_patches.as_deref_mut() {
-            out.levels.clear();
-            out.levels.reserve(num_levels);
+            out.coarse.clear();
+            out.coarse.reserve(num_levels.saturating_sub(1));
+            out.fine = None;
         }
         let mut valid = true;
         for level in (0..num_levels).rev() {
@@ -284,33 +289,81 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
             }
             let scale = (1_i32 << level) as f32;
             transform.translation /= scale;
-            let cache_idx = num_levels - 1 - level;
-            if let Some(patch) = cached_patches.and_then(|c| c.levels.get(cache_idx)) {
+            if level > 0 {
+                let coarse_idx = num_levels - 1 - level;
+                let max_iter = self.config.optical_flow_max_iterations.min(4);
+                if let Some(patch) = cached_patches
+                    .and_then(|c| c.coarse.get(coarse_idx))
+                    .filter(|p| p.valid)
+                {
+                    valid &= patch.track(
+                        &pyramid.lvl(level),
+                        &mut transform.translation,
+                        max_iter,
+                        1e-2,
+                    );
+                } else {
+                    let patch = CoarsePatch16::new(
+                        &old_pyramid.lvl(level),
+                        old_transform.translation / scale,
+                        P::max_coord() > 4.0,
+                    );
+                    if patch.valid {
+                        valid &= patch.track(
+                            &pyramid.lvl(level),
+                            &mut transform.translation,
+                            max_iter,
+                            1e-2,
+                        );
+                    } else {
+                        // Border fallback: use the full Pattern patch which handles partial masks.
+                        let full = OpticalFlowPatch::<f32, P, N>::new(
+                            &old_pyramid.lvl(level),
+                            &(old_transform.translation / scale),
+                        );
+                        valid &= full.valid;
+                        if valid {
+                            valid &= Self::track_point_at_level_fast(
+                                &pyramid.lvl(level),
+                                &full,
+                                transform,
+                                max_iter,
+                                1e-2,
+                            );
+                        }
+                    }
+                    if valid && let Some(out) = out_patches.as_deref_mut() {
+                        out.coarse.push(patch);
+                    }
+                }
+            } else if let Some(patch) = cached_patches.and_then(|c| c.fine.as_ref()) {
                 valid &= patch.valid;
                 if valid {
                     valid &= Self::track_point_at_level_fast(
-                        &pyramid.lvl(level),
+                        &pyramid.lvl(0),
                         patch,
                         transform,
                         self.config.optical_flow_max_iterations,
+                        1e-5,
                     );
                 }
             } else {
                 let patch = OpticalFlowPatch::<f32, P, N>::new(
-                    &old_pyramid.lvl(level),
-                    &(old_transform.translation / scale),
+                    &old_pyramid.lvl(0),
+                    &old_transform.translation,
                 );
                 valid &= patch.valid;
                 if valid {
                     valid &= Self::track_point_at_level_fast(
-                        &pyramid.lvl(level),
+                        &pyramid.lvl(0),
                         &patch,
                         transform,
                         self.config.optical_flow_max_iterations,
+                        1e-5,
                     );
                 }
                 if valid && let Some(out) = out_patches.as_deref_mut() {
-                    out.levels.push(patch);
+                    out.fine = Some(patch);
                 }
             }
             transform.translation *= scale;
@@ -331,6 +384,7 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
             patch,
             transform,
             self.config.optical_flow_max_iterations,
+            1e-4,
         )
     }
 
@@ -340,6 +394,7 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
         patch: &OpticalFlowPatch<f32, P, N>,
         transform: &mut AffineCompact2,
         max_iterations: i32,
+        tol_sq: f32,
     ) -> bool {
         let pattern = P::pattern2();
         let pat = pattern.as_slice();
@@ -371,6 +426,11 @@ impl<P: Pattern<f32, N> + Sync, const N: usize> FrameToFrameOpticalFlow<P, N> {
             let ny = transform.translation.y;
             if !(2.0 <= nx && nx < max_x && 2.0 <= ny && ny < max_y) {
                 return false;
+            }
+            if increment.x * increment.x + increment.y * increment.y < tol_sq
+                && increment.z.abs() < 5e-3
+            {
+                break;
             }
         }
         true
