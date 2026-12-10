@@ -13,6 +13,18 @@ codegen-units = 1
 codegen-units = 1
 [profile.release.package.firefly-rootslam]
 codegen-units = 1
+[profile.release.package.firefly-map]
+codegen-units = 1
+[profile.release.package.firefly-trajectory]
+codegen-units = 1
+[profile.release.package.firefly-cost]
+codegen-units = 1
+[profile.release.package.firefly-optimize]
+codegen-units = 1
+[profile.release.package.firefly-search]
+codegen-units = 1
+[profile.release.package.firefly-planner]
+codegen-units = 1
 
 [workspace.dependencies]
 firefly-archive = { path = "crates/firefly-archive" }
