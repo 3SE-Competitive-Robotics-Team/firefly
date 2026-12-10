@@ -15,19 +15,22 @@ use nalgebra::Vector3;
 use crate::sampling::{Samples, sample_index, trapezoid_weight};
 use crate::{Accumulator, Penalty};
 
-/// 障碍距离惩罚(官方 v2 双层 clearance)。
+/// 障碍距离惩罚(官方 v2 双层 clearance)，CSR 扁平存储消除逐点 `Vec` 指针追踪。
 pub struct ObstaclePenalty {
     pub clearance_hard: f64,
     pub clearance_soft: f64,
     pub weight_hard: f64,
     pub weight_soft: f64,
     pub samples_per_piece: usize,
-    planes_by_point: Vec<Vec<Plane>>,
+    planes: Vec<Plane>,
+    offsets: Vec<u32>,
     /// 前 2/3 截断(`two_thirds_id`);`None` = 不限(独立使用)。
     two_thirds: Option<usize>,
 }
 
 impl ObstaclePenalty {
+    /// # Panics
+    /// 当总平面数超过 `u32::MAX` 时 panic。
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -38,15 +41,31 @@ impl ObstaclePenalty {
         samples_per_piece: usize,
         planes_by_point: Vec<Vec<Plane>>,
     ) -> Self {
+        let total: usize = planes_by_point.iter().map(Vec::len).sum();
+        let mut planes = Vec::with_capacity(total);
+        let mut offsets = Vec::with_capacity(planes_by_point.len() + 1);
+        offsets.push(0);
+        for bucket in planes_by_point {
+            planes.extend(bucket);
+            offsets.push(u32::try_from(planes.len()).expect("obstacle plane count fits u32"));
+        }
         Self {
             clearance_hard,
             clearance_soft,
             weight_hard,
             weight_soft,
             samples_per_piece,
-            planes_by_point,
+            planes,
+            offsets,
             two_thirds: None,
         }
+    }
+
+    #[inline]
+    fn planes_at(&self, index: usize) -> &[Plane] {
+        let start = self.offsets[index] as usize;
+        let end = self.offsets[index + 1] as usize;
+        &self.planes[start..end]
     }
 
     /// 施加官方前 2/3 截断(规划器在 Rebound 时传入)。
@@ -80,7 +99,7 @@ impl Penalty for ObstaclePenalty {
                     continue;
                 }
                 let omg = trapezoid_weight(j, k);
-                cost += omg * step * self.point_cost(s.position, &self.planes_by_point[idx]);
+                cost += omg * step * self.point_cost(s.position, self.planes_at(idx));
             }
         }
         cost
@@ -114,7 +133,7 @@ impl Penalty for ObstaclePenalty {
                 }
                 let omg = trapezoid_weight(j, k);
                 let (point_cost, point_gradient) =
-                    self.point_cost_and_gradient(s.position, &self.planes_by_point[idx]);
+                    self.point_cost_and_gradient(s.position, self.planes_at(idx));
                 // 采样权重 (omg·T/K) 对 T 的导数:omg·f/K
                 acc.d_f_d_t[i] += weight * omg * point_cost / k as f64;
                 let d_p = point_gradient * (weight * omg * step);
@@ -135,6 +154,7 @@ impl Penalty for ObstaclePenalty {
 
 impl ObstaclePenalty {
     /// 对照官方 obstacleGradCostP：同一次平面遍历输出代价、梯度及激活状态。
+    #[inline]
     pub(crate) fn grad_cost(
         &self,
         index: usize,
@@ -143,14 +163,21 @@ impl ObstaclePenalty {
         if self.two_thirds.is_some_and(|end| index == 0 || index > end) {
             return None;
         }
-        self.point_grad_cost(position, &self.planes_by_point[index])
+        let planes = self.planes_at(index);
+        if planes.is_empty() {
+            return None;
+        }
+        self.point_grad_cost(position, planes)
     }
 
+    #[inline]
     fn point_grad_cost(
         &self,
         position: Vector3<f64>,
         planes: &[Plane],
     ) -> Option<(f64, Vector3<f64>)> {
+        const RADIUS_SQ: f64 = 0.05 * 0.05;
+        const INV_RADIUS_SQ: f64 = 1.0 / RADIUS_SQ;
         let mut active = false;
         let mut cost = 0.0;
         let mut gradient = Vector3::zeros();
@@ -161,16 +188,15 @@ impl ObstaclePenalty {
             let normal = plane.normal();
             if error > 0.0 {
                 active = true;
-                cost += self.weight_hard * error * error * error;
-                gradient += -self.weight_hard * 3.0 * error * error * normal;
+                let e2 = error * error;
+                cost += self.weight_hard * e2 * error;
+                gradient += (-self.weight_hard * 3.0 * e2) * normal;
             }
             if error_soft > 0.0 {
                 active = true;
-                let radius = 0.05;
-                let radius_squared = radius * radius;
-                let term = (1.0 + error_soft * error_soft / radius_squared).sqrt();
-                cost += self.weight_soft * radius_squared * (term - 1.0);
-                gradient += -self.weight_soft * error_soft / term * normal;
+                let term = (1.0 + error_soft * error_soft * INV_RADIUS_SQ).sqrt();
+                cost += self.weight_soft * RADIUS_SQ * (term - 1.0);
+                gradient += (-self.weight_soft * error_soft / term) * normal;
             }
         }
         active.then_some((cost, gradient))

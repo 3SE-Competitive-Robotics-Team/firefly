@@ -14,6 +14,8 @@ use nalgebra::{DMatrix, DVector, Vector3};
 pub struct Accumulator {
     pub d_f_d_c: DMatrix<f64>,
     pub d_f_d_t: DVector<f64>,
+    pub(crate) uniform_vel: Vec<Vector3<f64>>,
+    pub(crate) uniform_gdp: Vec<Vector3<f64>>,
 }
 
 impl Accumulator {
@@ -22,6 +24,8 @@ impl Accumulator {
         Self {
             d_f_d_c: DMatrix::zeros(6 * pieces, 3),
             d_f_d_t: DVector::zeros(pieces),
+            uniform_vel: Vec::new(),
+            uniform_gdp: Vec::new(),
         }
     }
 
@@ -31,21 +35,36 @@ impl Accumulator {
             self.d_f_d_c.fill(0.0);
             self.d_f_d_t.fill(0.0);
         } else {
-            *self = Self::new(pieces);
+            self.d_f_d_c = DMatrix::zeros(6 * pieces, 3);
+            self.d_f_d_t = DVector::zeros(pieces);
         }
     }
 
-    /// 单个激活惩罚的 β·gradᵀ，beta 由采样循环提供。
-    pub(crate) fn add_coefficient_gradient(
+    /// 单个激活惩罚的 β·gradᵀ，按列连续写入，跳过前导零阶次。
+    #[inline]
+    pub(crate) fn add_coefficient_gradient_from(
         &mut self,
         piece: usize,
+        start_power: usize,
         beta: &[f64],
         gradient: Vector3<f64>,
     ) {
-        for (power, value) in beta.iter().enumerate() {
-            for dim in 0..3 {
-                self.d_f_d_c[(piece * 6 + power, dim)] += value * gradient[dim];
-            }
+        let nrows = self.d_f_d_c.nrows();
+        let base = piece * 6 + start_power;
+        let data = self.d_f_d_c.as_mut_slice();
+        let gx = gradient.x;
+        let gy = gradient.y;
+        let gz = gradient.z;
+        let (col0, rest) = data.split_at_mut(nrows);
+        let (col1, col2) = rest.split_at_mut(nrows);
+        let cx = &mut col0[base..base + beta.len()];
+        let cy = &mut col1[base..base + beta.len()];
+        let cz = &mut col2[base..base + beta.len()];
+        for k in 0..beta.len() {
+            let b = beta[k];
+            cx[k] += b * gx;
+            cy[k] += b * gy;
+            cz[k] += b * gz;
         }
     }
 
