@@ -115,6 +115,47 @@ impl<T: Copy + PartialEq> Buffer<T> {
         }
     }
 
+    /// Return 3-bit mask of non-zero entries at `(i0, i1, i2)`, skipping uniform-zero pages in O(1).
+    #[inline]
+    pub(crate) fn nonzero_triple(&self, i0: usize, i1: usize, i2: usize) -> u32
+    where
+        T: PartialEq + Default,
+    {
+        let zero = T::default();
+        if i1 == i0 + 1 && i2 == i0 + 2 {
+            let p0 = i0 / PAGE_LEN;
+            if p0 == i2 / PAGE_LEN {
+                let page = &self.pages[p0];
+                if page.uniform == Some(zero) {
+                    return 0;
+                }
+                let off = i0 % PAGE_LEN;
+                let mut mask = 0u32;
+                if page.data[off] != zero {
+                    mask |= 1;
+                }
+                if page.data[off + 1] != zero {
+                    mask |= 2;
+                }
+                if page.data[off + 2] != zero {
+                    mask |= 4;
+                }
+                return mask;
+            }
+        }
+        let mut mask = 0u32;
+        if self[i0] != zero {
+            mask |= 1;
+        }
+        if self[i1] != zero {
+            mask |= 2;
+        }
+        if self[i2] != zero {
+            mask |= 4;
+        }
+        mask
+    }
+
     pub(crate) fn is_known_uniform(&self, value: T) -> bool {
         self.pages.iter().all(|page| page.uniform == Some(value))
     }

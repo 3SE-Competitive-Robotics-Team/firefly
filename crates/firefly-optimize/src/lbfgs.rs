@@ -97,11 +97,10 @@ pub struct LbfgsReport {
     pub final_x: DVector<f64>,
 }
 
-/// 单次修正对（s, y）及其内积缓存（官方 `iteration_data_t`）。
-struct IterationData {
+/// 单次修正对的标量缓存；向量平铺存在连续 `s_buf` / `y_buf` 中避免 m×2 次堆分配。
+#[derive(Clone, Copy)]
+struct IterationMeta {
     alpha: f64,
-    s: DVector<f64>,
-    y: DVector<f64>,
     ys: f64,
 }
 
@@ -133,12 +132,15 @@ impl Lbfgs {
         let mut evaluations = 1;
 
         let m = cfg.memory;
-        let mut lm: Vec<IterationData> = Vec::from_fn(m, |_| IterationData {
-            alpha: 0.0,
-            s: DVector::zeros(n),
-            y: DVector::zeros(n),
-            ys: 0.0,
-        });
+        let mut lm = vec![
+            IterationMeta {
+                alpha: 0.0,
+                ys: 0.0,
+            };
+            m
+        ];
+        let mut s_buf = vec![0.0; m * n];
+        let mut y_buf = vec![0.0; m * n];
         let mut pf: Vec<f64> = vec![0.0; cfg.past];
         if cfg.past > 0 {
             pf[0] = fx;
@@ -214,24 +216,36 @@ impl Lbfgs {
                 break ERR_MAXIMUMITERATION;
             }
 
-            let slot = &mut lm[end];
-            slot.s.copy_from(&x);
-            slot.s -= &xp;
-            slot.y.copy_from(&g);
-            slot.y -= &gp;
-            let ys = slot.y.dot(&slot.s);
-            let yy = slot.y.dot(&slot.y);
-            slot.ys = ys;
+            let base = end * n;
+            let s_slot = &mut s_buf[base..base + n];
+            let y_slot = &mut y_buf[base..base + n];
+            let xs = x.as_slice();
+            let xps = xp.as_slice();
+            let gs = g.as_slice();
+            let gps = gp.as_slice();
+            let mut ys = 0.0;
+            let mut yy = 0.0;
+            for i in 0..n {
+                let si = xs[i] - xps[i];
+                let yi = gs[i] - gps[i];
+                s_slot[i] = si;
+                y_slot[i] = yi;
+                ys += yi * si;
+                yy += yi * yi;
+            }
+            lm[end].ys = ys;
 
-            d.copy_from(&g);
-            d *= -1.0;
+            let ds = d.as_mut_slice();
+            for i in 0..n {
+                ds[i] = -gs[i];
+            }
 
             // ys 过小跳过 L-BFGS 更新（Ceres 式），保持 d = −g
             if ys > f64::EPSILON {
                 let bound = m.min(k);
                 k += 1;
                 end = (end + 1) % m;
-                two_loop_recursion(&mut lm, end, bound, &mut d, ys, yy);
+                two_loop_recursion(&mut lm, &s_buf, &y_buf, n, end, bound, ds, ys / yy);
             }
 
             step = 1.0;
@@ -370,29 +384,51 @@ fn report(
 
 /// 两循环递归计算 d ← −H·g（Nocedal 1980，p.779）；
 /// `j_start` 为最新修正对槽位，逆序遍历至最老修正对。
+#[allow(clippy::too_many_arguments)]
 fn two_loop_recursion(
-    lm: &mut [IterationData],
+    lm: &mut [IterationMeta],
+    s_buf: &[f64],
+    y_buf: &[f64],
+    dim: usize,
     j_start: usize,
     bound: usize,
-    d: &mut DVector<f64>,
-    ys: f64,
-    yy: f64,
+    dir: &mut [f64],
+    gamma: f64,
 ) {
-    let m = lm.len();
-    let mut j = j_start;
+    let mem = lm.len();
+    let mut slot = j_start;
     for _ in 0..bound {
-        j = (j + m - 1) % m;
-        let it = &mut lm[j];
-        it.alpha = d.dot(&it.s) / it.ys;
-        d.axpy(-it.alpha, &it.y, 1.0);
+        slot = (slot + mem - 1) % mem;
+        let base = slot * dim;
+        let s_vec = &s_buf[base..base + dim];
+        let y_vec = &y_buf[base..base + dim];
+        let mut dot = 0.0;
+        for i in 0..dim {
+            dot += dir[i] * s_vec[i];
+        }
+        let alpha = dot / lm[slot].ys;
+        lm[slot].alpha = alpha;
+        for i in 0..dim {
+            dir[i] -= alpha * y_vec[i];
+        }
     }
     // H₀ 缩放：γ = ys/yy
-    *d *= ys / yy;
+    for di in dir.iter_mut() {
+        *di *= gamma;
+    }
     for _ in 0..bound {
-        let it = &lm[j];
-        let beta = it.y.dot(&*d) / it.ys;
-        d.axpy(it.alpha - beta, &it.s, 1.0);
-        j = (j + 1) % m;
+        let base = slot * dim;
+        let s_vec = &s_buf[base..base + dim];
+        let y_vec = &y_buf[base..base + dim];
+        let mut dot = 0.0;
+        for i in 0..dim {
+            dot += y_vec[i] * dir[i];
+        }
+        let scale = lm[slot].alpha - dot / lm[slot].ys;
+        for i in 0..dim {
+            dir[i] += scale * s_vec[i];
+        }
+        slot = (slot + 1) % mem;
     }
 }
 

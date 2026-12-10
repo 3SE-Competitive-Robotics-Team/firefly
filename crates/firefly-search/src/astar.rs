@@ -33,46 +33,80 @@ impl Path {
     pub fn points(&self) -> &[Vector3<f64>] {
         &self.points
     }
+
+    #[must_use]
+    pub fn into_points(self) -> Vec<Vector3<f64>> {
+        self.points
+    }
 }
 
 /// 线性体素索引（`x * dy * dz + y * dz + z`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node(u32);
 
-impl Node {
-    const NONE: Node = Node(u32::MAX);
+/// 16-byte heap entry: 4 children of our 4-ary heap fit in one exact 64-byte cache line.
+#[derive(Clone, Copy)]
+struct Entry {
+    f: f64,
+    node: Node,
+    pool_idx: u32,
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
-    node: Node,
+struct HashSlot {
+    key: u32,
+    round: u32,
+    pool_idx: u32,
+}
+
+/// Compact 32-byte per-touched-node record; replaces 5 dense full-map arrays (~43 MB).
+#[derive(Clone, Copy)]
+struct PoolNode {
     g: f64,
-    f: f64,
+    node: Node,
+    came_from: u32,
+    heap_pos: u32,
+    idx: [u32; 3],
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum NodeState {
-    Undefined,
-    Open,
-    Closed,
-}
+const NO_PARENT: u32 = u32::MAX;
+const CLOSED_NODE: u32 = u32::MAX - 1;
+const NO_HEAP: u32 = u32::MAX;
+const HEAP_ARITY: usize = 4;
+const INITIAL_TABLE_LEN: usize = 4096;
 
-/// A* 搜索器：节点池缓冲按需扩容、跨搜索复用（官方 `rounds_` 世代）。
+/// `(di, dj, dk, step_class)` for all 27 directions `((di+1)*3+(dj+1))*3+(dk+1)`.
+const DIRS: [(i32, i32, i32, usize); 27] = {
+    let mut table = [(0, 0, 0, 0); 27];
+    let mut idx = 0;
+    let mut di = -1i32;
+    while di <= 1 {
+        let mut dj = -1i32;
+        while dj <= 1 {
+            let mut dk = -1i32;
+            while dk <= 1 {
+                table[idx] = (di, dj, dk, (di * di + dj * dj + dk * dk) as usize);
+                idx += 1;
+                dk += 1;
+            }
+            dj += 1;
+        }
+        di += 1;
+    }
+    table
+};
+
+/// A* 搜索器：稀疏开放寻址哈希表 + 紧凑节点池，跨搜索按世代复用（官方 `rounds_`）。
 pub struct Astar {
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     config: AstarConfig,
-    g_score: Vec<f64>,
-    came_from: Vec<Node>,
-    rounds: Vec<u32>,
-    state: Vec<NodeState>,
+    table: Vec<HashSlot>,
+    table_shift: u32,
+    pool: Vec<PoolNode>,
     round: u32,
-    /// 索引二叉堆（去重 + decrease-key）；`heap_pos[node]` 为堆内下标。
+    /// 索引四叉堆（去重 + decrease-key）；`pool[pool_idx].heap_pos` 为堆内下标。
     heap: Vec<Entry>,
-    heap_pos: Vec<u32>,
 }
-
-const NO_HEAP: u32 = u32::MAX;
-const HEAP_ARITY: usize = 4;
 
 impl Default for Astar {
     fn default() -> Self {
@@ -86,13 +120,11 @@ impl Astar {
         Self {
             cancelled: None,
             config,
-            g_score: Vec::new(),
-            came_from: Vec::new(),
-            rounds: Vec::new(),
-            state: Vec::new(),
+            table: Vec::new(),
+            table_shift: 0,
+            pool: Vec::new(),
             round: 0,
             heap: Vec::new(),
-            heap_pos: Vec::new(),
         }
     }
 
@@ -109,6 +141,7 @@ impl Astar {
     /// `OutOfRange`：起点/终点在地图外或无法外推至自由；`NotFound`：无可达路径；
     /// `ResourceExhausted`：用完节点扩展预算；`Interrupted`：搜索被取消。
     #[fastrace::trace]
+    #[allow(clippy::too_many_lines)]
     pub fn search(
         &mut self,
         map: &GridMap,
@@ -148,46 +181,59 @@ impl Astar {
             })?;
         }
 
-        let total = map.dims()[0] * map.dims()[1] * map.dims()[2];
-        self.ensure_capacity(total);
+        if self.table.is_empty() {
+            self.table = vec![
+                HashSlot {
+                    key: 0,
+                    round: 0,
+                    pool_idx: 0,
+                };
+                INITIAL_TABLE_LEN
+            ];
+            self.table_shift = 32 - INITIAL_TABLE_LEN.trailing_zeros();
+        }
         self.round = self.round.wrapping_add(1);
         if self.round == 0 {
-            self.g_score.fill(f64::INFINITY);
-            self.came_from.fill(Node::NONE);
-            self.rounds.fill(0);
-            self.state.fill(NodeState::Undefined);
+            for slot in &mut self.table {
+                slot.round = 0;
+            }
             self.round = 1;
         }
         let round = self.round;
+        self.pool.clear();
+        self.heap.clear();
 
         let start_node = Node(Self::linear(map, start_idx));
         let goal_node = Node(Self::linear(map, goal_idx));
-        self.touch(start_node, round);
-        self.g_score[start_node.0 as usize] = 0.0;
-        self.came_from[start_node.0 as usize] = Node::NONE;
-        self.state[start_node.0 as usize] = NodeState::Open;
+        let goal_u32 = [goal_idx[0] as u32, goal_idx[1] as u32, goal_idx[2] as u32];
+        let start_u32 = [
+            start_idx[0] as u32,
+            start_idx[1] as u32,
+            start_idx[2] as u32,
+        ];
+        let res = map.resolution();
+        let res_tie = self.config.heuristic_weight * (1.0 + 1.0 / 10000.0) * res;
+        let steps = [0.0, res, std::f64::consts::SQRT_2 * res, SQRT_3 * res];
 
-        self.heap_clear();
+        let start_pool = self.insert_node(start_node, start_u32, 0.0, NO_PARENT, round);
         self.heap_push(Entry {
+            f: Self::heuristic_scaled(res_tie, start_u32, goal_u32),
             node: start_node,
-            g: 0.0,
-            f: self.config.heuristic_weight * Self::heuristic(map, start_idx, goal_idx),
+            pool_idx: start_pool,
         });
 
+        let [dx, dy, dz] = map.dims();
+        let stride_x = (dy * dz) as i32;
+        let stride_y = dz as i32;
         let mut expansions = 0usize;
-        while let Some(Entry { node, g, .. }) = self.heap_pop() {
+        while let Some(Entry { node, pool_idx, .. }) = self.heap_pop() {
             if expansions.is_multiple_of(64)
                 && self.cancelled.as_ref().is_some_and(|cancelled| cancelled())
             {
                 return Err(Error::new(ErrorKind::Interrupted, "a* cancelled"));
             }
-            if self.rounds[node.0 as usize] != round
-                || self.state[node.0 as usize] != NodeState::Open
-            {
-                continue;
-            }
             if node == goal_node {
-                return Ok(self.reconstruct(map, goal_node, start_pt, goal_pt));
+                return Ok(self.reconstruct(map, pool_idx, start_pt, goal_pt));
             }
             if expansions >= self.config.max_expansions {
                 return Err(Error::new(
@@ -196,61 +242,147 @@ impl Astar {
                 ));
             }
             expansions += 1;
-            self.state[node.0 as usize] = NodeState::Closed;
-            let idx = Self::decode(map, node);
-            self.expand(map, idx, goal_idx, node, g);
+            let rec = &mut self.pool[pool_idx as usize];
+            let g = rec.g;
+            let cur_idx = rec.idx;
+            rec.heap_pos = CLOSED_NODE;
+            let idx = [
+                cur_idx[0] as usize,
+                cur_idx[1] as usize,
+                cur_idx[2] as usize,
+            ];
+            let mut free_mask = Self::free_neighbor_mask(map, idx, [dx, dy, dz]);
+            let base_lin = node.0 as i32;
+            while free_mask != 0 {
+                let dir = free_mask.trailing_zeros() as usize;
+                free_mask &= free_mask - 1;
+                let (di, dj, dk, step_class) = DIRS[dir];
+                let nb = Node((base_lin + di * stride_x + dj * stride_y + dk) as u32);
+                let nb_idx = [
+                    (cur_idx[0] as i32 + di) as u32,
+                    (cur_idx[1] as i32 + dj) as u32,
+                    (cur_idx[2] as i32 + dk) as u32,
+                ];
+                self.relax_neighbor(
+                    res_tie,
+                    goal_u32,
+                    pool_idx,
+                    g,
+                    nb,
+                    steps[step_class],
+                    nb_idx,
+                    round,
+                );
+            }
         }
         Err(Error::new(ErrorKind::NotFound, "no path found"))
     }
 
     #[inline]
-    fn expand(&mut self, map: &GridMap, idx: [usize; 3], goal_idx: [usize; 3], node: Node, g: f64) {
+    fn free_neighbor_mask(map: &GridMap, idx: [usize; 3], [dx, dy, dz]: [usize; 3]) -> u32 {
         let blocked = map.inflated_neighborhood_mask(idx);
-        Self::for_each_neighbor(map, idx, blocked, |nb, step, nb_idx| {
-            self.relax_neighbor(map, goal_idx, node, g, nb, step, nb_idx);
-        });
+        let mut free_mask = (!blocked) & 0x07FF_DFFF;
+        if idx[0] == 0 {
+            free_mask &= !0x0000_01FF;
+        }
+        if idx[0] + 1 == dx {
+            free_mask &= !0x07FC_0000;
+        }
+        if idx[1] == 0 {
+            free_mask &= !0x001C_0E07;
+        }
+        if idx[1] + 1 == dy {
+            free_mask &= !0x0703_81C0;
+        }
+        if idx[2] == 0 {
+            free_mask &= !0x0124_9249;
+        }
+        if idx[2] + 1 == dz {
+            free_mask &= !0x0492_4924;
+        }
+        free_mask
     }
 
-    fn for_each_neighbor(
-        map: &GridMap,
-        idx: [usize; 3],
-        blocked: u32,
-        mut visit: impl FnMut(Node, f64, [usize; 3]),
-    ) {
-        let [dx, dy, dz] = map.dims();
-        let resolution = map.resolution();
-        let [x, y, z] = idx;
-        for i in -1i32..=1 {
-            for j in -1i32..=1 {
-                for k in -1i32..=1 {
-                    if i == 0 && j == 0 && k == 0 {
-                        continue;
-                    }
-                    let (nx, ny, nz) = (x as i32 + i, y as i32 + j, z as i32 + k);
-                    if nx < 0
-                        || ny < 0
-                        || nz < 0
-                        || nx >= dx as i32
-                        || ny >= dy as i32
-                        || nz >= dz as i32
-                    {
-                        continue;
-                    }
-                    let direction = ((i + 1) * 3 + (j + 1)) as usize * 3 + (k + 1) as usize;
-                    if blocked & (1 << direction) != 0 {
-                        continue;
-                    }
-                    let step = match i * i + j * j + k * k {
-                        1 => resolution,
-                        2 => std::f64::consts::SQRT_2 * resolution,
-                        3 => SQRT_3 * resolution,
-                        _ => unreachable!("26 邻域步长平方只能是 1/2/3"),
-                    };
-                    let nidx = [nx as usize, ny as usize, nz as usize];
-                    visit(Node(Self::linear(map, nidx)), step, nidx);
-                }
+    #[inline]
+    fn hash(key: u32, shift: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B9) >> shift) as usize
+    }
+
+    #[inline]
+    fn lookup_node(&self, key: u32, round: u32) -> Option<u32> {
+        let mask = self.table.len() - 1;
+        let mut slot = Self::hash(key, self.table_shift);
+        loop {
+            let entry = self.table[slot];
+            if entry.round != round {
+                return None;
             }
+            if entry.key == key {
+                return Some(entry.pool_idx);
+            }
+            slot = (slot + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn insert_node(
+        &mut self,
+        node: Node,
+        idx: [u32; 3],
+        g: f64,
+        came_from: u32,
+        round: u32,
+    ) -> u32 {
+        if (self.pool.len() + 1) * 2 >= self.table.len() {
+            self.grow_table(round);
+        }
+        let pool_idx = self.pool.len() as u32;
+        self.pool.push(PoolNode {
+            g,
+            node,
+            came_from,
+            heap_pos: NO_HEAP,
+            idx,
+        });
+        let mask = self.table.len() - 1;
+        let mut slot = Self::hash(node.0, self.table_shift);
+        while self.table[slot].round == round {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = HashSlot {
+            key: node.0,
+            round,
+            pool_idx,
+        };
+        pool_idx
+    }
+
+    #[cold]
+    fn grow_table(&mut self, round: u32) {
+        let new_len = self.table.len() * 2;
+        let new_shift = 32 - new_len.trailing_zeros();
+        let mask = new_len - 1;
+        let mut new_table = vec![
+            HashSlot {
+                key: 0,
+                round: 0,
+                pool_idx: 0,
+            };
+            new_len
+        ];
+        for (pool_idx, rec) in self.pool.iter().enumerate() {
+            let mut slot = Self::hash(rec.node.0, new_shift);
+            while new_table[slot].round == round {
+                slot = (slot + 1) & mask;
+            }
+            new_table[slot] = HashSlot {
+                key: rec.node.0,
+                round,
+                pool_idx: pool_idx as u32,
+            };
+        }
+        self.table = new_table;
+        self.table_shift = new_shift;
     }
 
     #[inline]
@@ -260,54 +392,55 @@ impl Astar {
     )]
     fn relax_neighbor(
         &mut self,
-        map: &GridMap,
-        goal_idx: [usize; 3],
-        node: Node,
+        res_tie: f64,
+        goal_idx: [u32; 3],
+        parent_pool: u32,
         g: f64,
         nb: Node,
         step_len: f64,
-        nb_idx: [usize; 3],
+        nb_idx: [u32; 3],
+        round: u32,
     ) {
         let tentative = g + step_len;
-        let round = self.round;
-        let explored = self.rounds[nb.0 as usize] == round;
-        if explored
-            && (self.state[nb.0 as usize] == NodeState::Closed
-                || tentative >= self.g_score[nb.0 as usize])
-        {
-            return;
-        }
-        if !explored {
-            self.touch(nb, round);
-            self.state[nb.0 as usize] = NodeState::Open;
-        }
-        self.g_score[nb.0 as usize] = tentative;
-        self.came_from[nb.0 as usize] = node;
+        let pool_idx = if let Some(existing) = self.lookup_node(nb.0, round) {
+            let rec = &mut self.pool[existing as usize];
+            if rec.heap_pos == CLOSED_NODE || tentative >= rec.g {
+                return;
+            }
+            rec.g = tentative;
+            rec.came_from = parent_pool;
+            existing
+        } else {
+            self.insert_node(nb, nb_idx, tentative, parent_pool, round)
+        };
         self.heap_push(Entry {
+            f: tentative + Self::heuristic_scaled(res_tie, nb_idx, goal_idx),
             node: nb,
-            g: tentative,
-            f: tentative + self.config.heuristic_weight * Self::heuristic(map, nb_idx, goal_idx),
+            pool_idx,
         });
     }
 
     #[cfg(test)]
     fn fill_neighbors(map: &GridMap, idx: [usize; 3], out: &mut Vec<(Node, f64, [usize; 3])>) {
         out.clear();
-        let blocked = map.inflated_neighborhood_mask(idx);
-        Self::for_each_neighbor(map, idx, blocked, |node, step, nidx| {
-            out.push((node, step, nidx));
-        });
-    }
-
-    fn heap_clear(&mut self) {
-        for i in 0..self.heap.len() {
-            let node = self.heap[i].node.0 as usize;
-            self.heap_pos[node] = NO_HEAP;
+        let res = map.resolution();
+        let steps = [0.0, res, std::f64::consts::SQRT_2 * res, SQRT_3 * res];
+        let mut free_mask = Self::free_neighbor_mask(map, idx, map.dims());
+        while free_mask != 0 {
+            let dir = free_mask.trailing_zeros() as usize;
+            free_mask &= free_mask - 1;
+            let (di, dj, dk, step_class) = DIRS[dir];
+            let nidx = [
+                (idx[0] as i32 + di) as usize,
+                (idx[1] as i32 + dj) as usize,
+                (idx[2] as i32 + dk) as usize,
+            ];
+            out.push((Node(Self::linear(map, nidx)), steps[step_class], nidx));
         }
-        self.heap.clear();
     }
 
     /// f 相同时取 node 较大者先出。
+    #[inline]
     fn heap_less(a: &Entry, b: &Entry) -> bool {
         match a.f.total_cmp(&b.f) {
             std::cmp::Ordering::Less => true,
@@ -316,12 +449,12 @@ impl Astar {
         }
     }
 
+    #[inline]
     fn heap_push(&mut self, entry: Entry) {
-        let node = entry.node.0 as usize;
-        let pos = self.heap_pos[node];
+        let pos = self.pool[entry.pool_idx as usize].heap_pos;
         if pos == NO_HEAP {
             let index = self.heap.len();
-            self.heap_pos[node] = index as u32;
+            self.pool[entry.pool_idx as usize].heap_pos = index as u32;
             self.heap.push(entry);
             self.sift_up(index);
         } else {
@@ -331,19 +464,21 @@ impl Astar {
         }
     }
 
+    #[inline]
     fn heap_pop(&mut self) -> Option<Entry> {
         let last = self.heap.pop()?;
         if self.heap.is_empty() {
-            self.heap_pos[last.node.0 as usize] = NO_HEAP;
+            self.pool[last.pool_idx as usize].heap_pos = NO_HEAP;
             return Some(last);
         }
         let root = std::mem::replace(&mut self.heap[0], last);
-        self.heap_pos[root.node.0 as usize] = NO_HEAP;
-        self.heap_pos[self.heap[0].node.0 as usize] = 0;
+        self.pool[root.pool_idx as usize].heap_pos = NO_HEAP;
+        self.pool[self.heap[0].pool_idx as usize].heap_pos = 0;
         self.sift_down(0);
         Some(root)
     }
 
+    #[inline]
     fn sift_up(&mut self, mut index: usize) {
         while index > 0 {
             let parent = (index - 1) / HEAP_ARITY;
@@ -351,12 +486,13 @@ impl Astar {
                 break;
             }
             self.heap.swap(index, parent);
-            self.heap_pos[self.heap[index].node.0 as usize] = index as u32;
-            self.heap_pos[self.heap[parent].node.0 as usize] = parent as u32;
+            self.pool[self.heap[index].pool_idx as usize].heap_pos = index as u32;
+            self.pool[self.heap[parent].pool_idx as usize].heap_pos = parent as u32;
             index = parent;
         }
     }
 
+    #[inline]
     fn sift_down(&mut self, mut index: usize) {
         loop {
             let first = HEAP_ARITY * index + 1;
@@ -374,88 +510,72 @@ impl Astar {
                 break;
             }
             self.heap.swap(index, smallest);
-            self.heap_pos[self.heap[index].node.0 as usize] = index as u32;
-            self.heap_pos[self.heap[smallest].node.0 as usize] = smallest as u32;
+            self.pool[self.heap[index].pool_idx as usize].heap_pos = index as u32;
+            self.pool[self.heap[smallest].pool_idx as usize].heap_pos = smallest as u32;
             index = smallest;
         }
     }
 
-    /// 对角启发（对照官方 `tie_breaker_ * getDiagHeu`）：三轴位移格数排序后按
-    /// √3/√2/1 分段计费（体对角/面对角/轴向步），与官方三分支写法数学等价；
-    /// 乘 `TIE_BREAKER` 轻微高估打破 f 平局、偏向直趋目标，乘 resolution 与 g
-    /// （米）保持同量纲。
-    fn heuristic(map: &GridMap, a: [usize; 3], b: [usize; 3]) -> f64 {
-        const TIE_BREAKER: f64 = 1.0 + 1.0 / 10000.0;
-        let dx = a[0].abs_diff(b[0]) as f64;
-        let dy = a[1].abs_diff(b[1]) as f64;
-        let dz = a[2].abs_diff(b[2]) as f64;
+    #[inline]
+    fn heuristic_scaled(res_tie: f64, a: [u32; 3], b: [u32; 3]) -> f64 {
+        let dx = a[0].abs_diff(b[0]);
+        let dy = a[1].abs_diff(b[1]);
+        let dz = a[2].abs_diff(b[2]);
         let low = dx.min(dy).min(dz);
         let high = dx.max(dy).max(dz);
         let mid = dx + dy + dz - low - high;
-        TIE_BREAKER
-            * map.resolution()
-            * (SQRT_3 * low + std::f64::consts::SQRT_2 * (mid - low) + (high - mid))
+        res_tie
+            * (SQRT_3 * f64::from(low)
+                + std::f64::consts::SQRT_2 * f64::from(mid - low)
+                + f64::from(high - mid))
     }
 
-    fn touch(&mut self, node: Node, round: u32) {
-        self.rounds[node.0 as usize] = round;
+    /// 对角启发（对照官方 `tie_breaker_ * getDiagHeu`）。
+    #[cfg(test)]
+    fn heuristic(map: &GridMap, a: [usize; 3], b: [usize; 3]) -> f64 {
+        const TIE_BREAKER: f64 = 1.0 + 1.0 / 10000.0;
+        Self::heuristic_scaled(
+            TIE_BREAKER * map.resolution(),
+            [a[0] as u32, a[1] as u32, a[2] as u32],
+            [b[0] as u32, b[1] as u32, b[2] as u32],
+        )
     }
 
-    fn ensure_capacity(&mut self, total: usize) {
-        if self.g_score.len() < total {
-            self.g_score.resize(total, f64::INFINITY);
-            self.came_from.resize(total, Node::NONE);
-            self.rounds.resize(total, 0);
-            self.state.resize(total, NodeState::Undefined);
-            self.heap_pos.resize(total, NO_HEAP);
-        }
-    }
-
+    #[inline]
     fn linear(map: &GridMap, idx: [usize; 3]) -> u32 {
         let [_, dy, dz] = map.dims();
         ((idx[0] * dy + idx[1]) * dz + idx[2]) as u32
     }
 
-    fn decode(map: &GridMap, node: Node) -> [usize; 3] {
-        let [_, dy, dz] = map.dims();
-        let l = node.0 as usize;
-        let z = l % dz;
-        let y = (l / dz) % dy;
-        let x = l / (dz * dy);
-        [x, y, z]
-    }
-
     fn reconstruct(
         &self,
         map: &GridMap,
-        goal: Node,
+        goal_pool: u32,
         start: Vector3<f64>,
         goal_point: Vector3<f64>,
     ) -> Path {
-        let mut nodes = vec![goal];
-        let mut current = goal;
-        while current != Node::NONE {
-            let prev = self.came_from[current.0 as usize];
-            if prev == Node::NONE {
+        let mut chain = vec![goal_pool];
+        let mut current = goal_pool;
+        while current != NO_PARENT {
+            let prev = self.pool[current as usize].came_from;
+            if prev == NO_PARENT {
                 break;
             }
-            nodes.push(prev);
+            chain.push(prev);
             current = prev;
         }
-        nodes.reverse();
+        chain.reverse();
         let r = map.resolution();
         let origin = map.origin();
-        let mut points: Vec<Vector3<f64>> = nodes
-            .into_iter()
-            .map(|n| {
-                let idx = Self::decode(map, n);
-                Vector3::new(
-                    origin.x + (idx[0] as f64 + 0.5) * r,
-                    origin.y + (idx[1] as f64 + 0.5) * r,
-                    origin.z + (idx[2] as f64 + 0.5) * r,
-                )
-            })
-            .collect();
+        let mut points: Vec<Vector3<f64>> = Vec::with_capacity(chain.len() + 2);
+        for pool_idx in chain {
+            let idx = self.pool[pool_idx as usize].idx;
+            points.push(Vector3::new(
+                origin.x + (f64::from(idx[0]) + 0.5) * r,
+                origin.y + (f64::from(idx[1]) + 0.5) * r,
+                origin.z + (f64::from(idx[2]) + 0.5) * r,
+            ));
+        }
         // 保留中心连边；精确端点到所在体素中心的线段完全位于该体素内。
         if points.first() != Some(&start) {
             points.insert(0, start);

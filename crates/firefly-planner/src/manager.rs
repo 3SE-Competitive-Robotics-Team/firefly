@@ -328,7 +328,8 @@ impl PlannerManager {
             acceleration: Vector3::zeros(),
             ..measured
         };
-        (0..trials).any(|_| self.call_rebound_replan(now, start, true, random))
+        let count = if random { trials } else { trials.min(1) };
+        (0..count).any(|_| self.call_rebound_replan(now, start, true, random))
     }
 
     pub(crate) fn plan_from_local_traj(
@@ -352,7 +353,11 @@ impl PlannerManager {
         if self.call_rebound_replan(now, start, new_target, false) {
             return true;
         }
-        if self.call_rebound_replan(now, start, true, false) {
+        // Only retry ColdStart when attempt 1 used WarmStart (i.e. !new_target && no motion_context).
+        if !new_target
+            && self.motion_context.is_none()
+            && self.call_rebound_replan(now, start, true, false)
+        {
             return true;
         }
         (0..trials).any(|_| self.call_rebound_replan(now, start, true, true))

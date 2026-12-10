@@ -15,20 +15,31 @@ impl GridMap {
     /// throughout the corresponding cubical neighborhood on the sensor lattice.
     #[must_use]
     pub fn segment_is_clear(&self, a: Vector3<f64>, b: Vector3<f64>, rule: SegmentRule) -> bool {
-        if !a.iter().chain(b.iter()).all(|v| v.is_finite())
-            || self.window_global(a).is_none()
-            || self.window_global(b).is_none()
-            || self
-                .virtual_wall
-                .is_some_and(|w| w.blocks(a.z) || w.blocks(b.z))
+        if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+            return false;
+        }
+        let (Some(ga), Some(gb)) = (self.window_global(a), self.window_global(b)) else {
+            return false;
+        };
+        if self
+            .virtual_wall
+            .is_some_and(|w| w.blocks(a.z) || w.blocks(b.z))
         {
             return false;
         }
-        let local = |p| (p - self.world_origin) / self.resolution;
-        if !traverse(local(a), local(b), |g| {
-            !self.external_blocked(g) && self.inflate[self.inf_addr(g)] == 0
-        }) {
-            return false;
+        let has_external = self.collision.is_some() || self.field.is_some();
+        if ga == gb {
+            if (has_external && self.external_blocked(ga)) || self.inflate[self.inf_addr(ga)] > 0 {
+                return false;
+            }
+        } else {
+            let inv_res = 1.0 / self.resolution;
+            let local = |p| (p - self.world_origin) * inv_res;
+            if !traverse(local(a), local(b), |g| {
+                !(has_external && self.external_blocked(g)) && self.inflate[self.inf_addr(g)] == 0
+            }) {
+                return false;
+            }
         }
         let SegmentRule::RecentlyFree {
             measured_at,

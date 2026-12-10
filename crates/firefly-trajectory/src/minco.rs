@@ -96,6 +96,52 @@ impl MincoBuilder {
 }
 
 impl Minco {
+    /// Closed-form single-piece minimum-jerk quintic trajectory (no banded LU).
+    ///
+    /// # Errors
+    /// Rejects non-positive/non-finite durations or non-finite endpoints.
+    pub fn single_piece(
+        start: Endpoint,
+        end: Endpoint,
+        duration: f64,
+    ) -> firefly_error::Result<Trajectory> {
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(firefly_error::Error::new(
+                firefly_error::ErrorKind::InvalidArgument,
+                "durations must be positive",
+            ));
+        }
+        let t = duration;
+        let t2 = t * t;
+        let inv_t = 1.0 / t;
+        let inv_t2 = inv_t * inv_t;
+        let inv_t3 = inv_t2 * inv_t;
+        let inv_t4 = inv_t2 * inv_t2;
+        let inv_t5 = inv_t4 * inv_t;
+        let mut coefficients = DMatrix::zeros(COEFFS_PER_PIECE, 3);
+        let c = coefficients.as_mut_slice();
+        for dim in 0..3 {
+            let p0 = start.position[dim];
+            let v0 = start.velocity[dim];
+            let a0 = start.acceleration[dim];
+            let p1 = end.position[dim];
+            let v1 = end.velocity[dim];
+            let a1 = end.acceleration[dim];
+            let c2 = 0.5 * a0;
+            let dx = p1 - p0 - v0 * t - c2 * t2;
+            let dv_t = (v1 - v0 - a0 * t) * t;
+            let da_t2 = (a1 - a0) * t2;
+            let col = &mut c[dim * 6..dim * 6 + 6];
+            col[0] = p0;
+            col[1] = v0;
+            col[2] = c2;
+            col[3] = (10.0 * dx - 4.0 * dv_t + 0.5 * da_t2) * inv_t3;
+            col[4] = (-15.0 * dx + 7.0 * dv_t - da_t2) * inv_t4;
+            col[5] = (6.0 * dx - 3.0 * dv_t + 0.5 * da_t2) * inv_t5;
+        }
+        Trajectory::from_coefficients(coefficients, DVector::from_element(1, duration))
+    }
+
     /// 更新固定段数的参数；只有时长变化才重新组装、分解系统。
     /// 失败保留完整的原参数及 LU。
     /// # Errors
@@ -307,36 +353,40 @@ impl Minco {
     }
 
     /// ∂M/∂Tᵢ · c 的非零块：中间段六行，末段三行。
-    fn dm_dt_c(&self, i: usize, c: &DMatrix<f64>) -> [[f64; 3]; 6] {
-        let mut w = [[0.0; 3]; 6];
-        let ti = self.t[i];
-        let base = 6 * i;
-        let interior = i + 1 < self.pieces;
-        let offset = if interior {
-            for dim in 0..3 {
-                w[0][dim] = 24.0 * c[(base + 4, dim)] + 120.0 * ti * c[(base + 5, dim)];
-                w[1][dim] = 120.0 * c[(base + 5, dim)];
-            }
-            2
-        } else {
-            0
-        };
-        let b1 = beta_derivative(1, ti);
-        let b2 = beta_derivative(2, ti);
-        let b3 = beta_derivative(3, ti);
-        let velocity_row = if interior { 4 } else { 1 };
+    fn dm_dt_c(&self, piece: usize, coeffs: &DMatrix<f64>) -> [[f64; 3]; 6] {
+        let mut out = [[0.0; 3]; 6];
+        let ti = self.t[piece];
+        let t2 = ti * ti;
+        let base = 6 * piece;
+        let interior = piece + 1 < self.pieces;
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         for dim in 0..3 {
-            for k in 0..COEFFS_PER_PIECE {
-                let v = c[(base + k, dim)];
-                w[offset][dim] += b1[k] * v;
-                if interior {
-                    w[offset + 1][dim] += b1[k] * v;
-                }
-                w[velocity_row][dim] += b2[k] * v;
-                w[velocity_row + 1][dim] += b3[k] * v;
+            let col = &data[dim * nrows + base..][..6];
+            let c1 = col[1];
+            let c2 = col[2];
+            let c3 = col[3];
+            let c4 = col[4];
+            let c5 = col[5];
+            let vel = c1 + ti * (2.0 * c2 + ti * (3.0 * c3 + ti * (4.0 * c4 + ti * 5.0 * c5)));
+            let acc = 2.0 * c2 + ti * (6.0 * c3 + ti * (12.0 * c4 + ti * 20.0 * c5));
+            let jerk = 6.0 * c3 + 24.0 * ti * c4 + 60.0 * t2 * c5;
+            if interior {
+                let snap = 24.0 * c4 + 120.0 * ti * c5;
+                let crackle = 120.0 * c5;
+                out[0][dim] = snap;
+                out[1][dim] = crackle;
+                out[2][dim] = vel;
+                out[3][dim] = vel;
+                out[4][dim] = acc;
+                out[5][dim] = jerk;
+            } else {
+                out[0][dim] = vel;
+                out[1][dim] = acc;
+                out[2][dim] = jerk;
             }
         }
-        w
+        out
     }
 
     /// 构造带形系统矩阵（官方 EGO-Planner-v2 `MinJerkOpt` 布局）。
@@ -542,66 +592,83 @@ impl Trajectory {
         self.eval_piece(piece, t)
     }
 
+    /// 指定段的局部时刻位置采样（Horner 展开，跳过高阶导数计算）。
+    #[inline]
+    #[must_use]
+    pub fn eval_piece_position(&self, piece: usize, t_local: f64) -> Vector3<f64> {
+        let nrows = self.coefficients.nrows();
+        let data = self.coefficients.as_slice();
+        let base = piece * COEFFS_PER_PIECE;
+        let eval_axis = |dim: usize| {
+            let c = &data[dim * nrows + base..][..6];
+            c[0] + t_local
+                * (c[1] + t_local * (c[2] + t_local * (c[3] + t_local * (c[4] + t_local * c[5]))))
+        };
+        Vector3::new(eval_axis(0), eval_axis(1), eval_axis(2))
+    }
+
+    /// 指定段的局部时刻位置/速度/加速度/加加速度采样（不计算 snap）。
+    #[inline]
+    #[must_use]
+    pub fn eval_piece_pvaj(
+        &self,
+        piece: usize,
+        t_local: f64,
+    ) -> (Vector3<f64>, Vector3<f64>, Vector3<f64>, Vector3<f64>) {
+        let t = t_local;
+        let t2 = t * t;
+        let nrows = self.coefficients.nrows();
+        let data = self.coefficients.as_slice();
+        let base = piece * COEFFS_PER_PIECE;
+        let mut pos = Vector3::zeros();
+        let mut vel = Vector3::zeros();
+        let mut acc = Vector3::zeros();
+        let mut jerk = Vector3::zeros();
+        for dim in 0..3 {
+            let c = &data[dim * nrows + base..][..6];
+            let (c0, c1, c2, c3, c4, c5) = (c[0], c[1], c[2], c[3], c[4], c[5]);
+            pos[dim] = c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))));
+            vel[dim] = c1 + t * (2.0 * c2 + t * (3.0 * c3 + t * (4.0 * c4 + t * 5.0 * c5)));
+            acc[dim] = 2.0 * c2 + t * (6.0 * c3 + t * (12.0 * c4 + t * 20.0 * c5));
+            jerk[dim] = 6.0 * c3 + 24.0 * t * c4 + 60.0 * t2 * c5;
+        }
+        (pos, vel, acc, jerk)
+    }
+
     /// 指定段的局部时刻采样（`t_local` ∈ [0, `piece_duration(piece)`]）。
     /// 逐段采样必须用此方法而非 [`Self::eval`]：边界时刻经全局时间搜索
     /// 定位分段时有归属歧义，而梯度累加按 (piece, `beta(t_local)`) 归因，
     /// 两端约定必须一致。
+    #[inline]
     #[must_use]
     pub fn eval_piece(&self, piece: usize, t_local: f64) -> Sample {
         let t = t_local;
-        let mut sample = Sample {
-            position: Vector3::zeros(),
-            velocity: Vector3::zeros(),
-            acceleration: Vector3::zeros(),
-            jerk: Vector3::zeros(),
-            snap: Vector3::zeros(),
-        };
-        let beta = beta_derivatives(t);
-        for (derivative, out) in [
-            &mut sample.position,
-            &mut sample.velocity,
-            &mut sample.acceleration,
-            &mut sample.jerk,
-            &mut sample.snap,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for (k, value) in beta[derivative].into_iter().enumerate() {
-                let row = piece * COEFFS_PER_PIECE + k;
-                out.x += self.coefficients[(row, 0)] * value;
-                out.y += self.coefficients[(row, 1)] * value;
-                out.z += self.coefficients[(row, 2)] * value;
-            }
+        let t2 = t * t;
+        let nrows = self.coefficients.nrows();
+        let data = self.coefficients.as_slice();
+        let base = piece * COEFFS_PER_PIECE;
+        let mut position = Vector3::zeros();
+        let mut velocity = Vector3::zeros();
+        let mut acceleration = Vector3::zeros();
+        let mut jerk = Vector3::zeros();
+        let mut snap = Vector3::zeros();
+        for dim in 0..3 {
+            let c = &data[dim * nrows + base..][..6];
+            let (c0, c1, c2, c3, c4, c5) = (c[0], c[1], c[2], c[3], c[4], c[5]);
+            position[dim] = c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))));
+            velocity[dim] = c1 + t * (2.0 * c2 + t * (3.0 * c3 + t * (4.0 * c4 + t * 5.0 * c5)));
+            acceleration[dim] = 2.0 * c2 + t * (6.0 * c3 + t * (12.0 * c4 + t * 20.0 * c5));
+            jerk[dim] = 6.0 * c3 + 24.0 * t * c4 + 60.0 * t2 * c5;
+            snap[dim] = 24.0 * c4 + 120.0 * t * c5;
         }
-        sample
+        Sample {
+            position,
+            velocity,
+            acceleration,
+            jerk,
+            snap,
+        }
     }
-}
-
-fn beta_derivatives(t: f64) -> [[f64; COEFFS_PER_PIECE]; 5] {
-    let mut powers = [1.0; COEFFS_PER_PIECE];
-    for i in 1..COEFFS_PER_PIECE {
-        powers[i] = powers[i - 1] * t;
-    }
-    let mut out = [[0.0; COEFFS_PER_PIECE]; 5];
-    out[0].copy_from_slice(&powers);
-    for j in 1..COEFFS_PER_PIECE {
-        out[1][j] = j as f64 * powers[j - 1];
-    }
-    for j in 2..COEFFS_PER_PIECE {
-        out[2][j] = (j * (j - 1)) as f64 * powers[j - 2];
-    }
-    for j in 3..COEFFS_PER_PIECE {
-        out[3][j] = (j * (j - 1) * (j - 2)) as f64 * powers[j - 3];
-    }
-    for j in 4..COEFFS_PER_PIECE {
-        out[4][j] = (j * (j - 1) * (j - 2) * (j - 3)) as f64 * powers[j - 4];
-    }
-    out
-}
-
-fn beta_derivative(order: usize, t: f64) -> [f64; COEFFS_PER_PIECE] {
-    beta_derivatives(t)[order]
 }
 
 #[cfg(test)]

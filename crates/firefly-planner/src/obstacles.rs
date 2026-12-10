@@ -26,18 +26,16 @@ pub fn two_thirds_id(cols: usize, touch_goal: bool) -> usize {
 #[must_use]
 pub fn constraint_sample_points(traj: &Trajectory, k: usize) -> Vec<Vector3<f64>> {
     let n = traj.pieces();
+    let inv_k = 1.0 / k as f64;
+    let durations = traj.durations().as_slice();
     let mut pts = Vec::with_capacity(n * k + 1);
-    let mut prefix = 0.0;
-    for (i, ti) in traj.durations().iter().enumerate() {
-        let step = ti / k as f64;
-        for j in 0..=k {
-            pts.push(traj.eval(prefix + j as f64 * step).position);
-            if j == k && i + 1 < n {
-                pts.pop();
-            }
+    for (i, &ti) in durations.iter().enumerate() {
+        let step = ti * inv_k;
+        for j in 0..k {
+            pts.push(traj.eval_piece_position(i, j as f64 * step));
         }
-        prefix += ti;
     }
+    pts.push(traj.eval_piece_position(n - 1, durations[n - 1]));
     pts
 }
 
@@ -102,29 +100,28 @@ impl<'a> ObstacleScanner<'a> {
         touch_goal: bool,
     ) -> Option<PointsToCheck> {
         let res = self.map.resolution();
-        let res_2 = res / 2.0;
-        let durations = traj.durations();
+        let res_2 = res * 0.5;
+        let durations = traj.durations().as_slice();
         let n = durations.len();
         let mut t_seg_start = Vec::with_capacity(n + 1);
         let mut acc = 0.0;
         t_seg_start.push(0.0);
-        for ti in durations.iter() {
+        for &ti in durations {
             acc += ti;
             t_seg_start.push(acc);
         }
         let total = acc;
-        let t_step = (res / self.max_vel).min(
-            durations.iter().copied().fold(f64::INFINITY, f64::min)
-                / self.samples_per_piece as f64
-                / 1.5,
-        );
+        let inv_k = 1.0 / self.samples_per_piece as f64;
+        let t_step = (res / self.max_vel)
+            .min(durations.iter().copied().fold(f64::INFINITY, f64::min) * inv_k / 1.5);
         let k = self.samples_per_piece;
 
         let mut pts: PointsToCheck = vec![Vec::new(); id_cps_end];
         let mut t = 0.0;
-        let mut pt_last = traj.eval(0.0).position;
+        let mut pt_last = traj.eval_piece_position(0, 0.0);
         let mut id_cps_curr = 0usize;
         let mut id_piece_curr = 0usize;
+        let mut eval_piece = 0usize;
 
         loop {
             if t > total {
@@ -140,7 +137,8 @@ impl<'a> ObstacleScanner<'a> {
                 return None;
             }
             let next_t_stp = t_seg_start[id_piece_curr]
-                + durations[id_piece_curr] / k as f64
+                + durations[id_piece_curr]
+                    * inv_k
                     * (id_cps_curr as f64 + 1.0 - k as f64 * id_piece_curr as f64);
             if t >= next_t_stp {
                 if id_cps_curr + 1 >= k * (id_piece_curr + 1) {
@@ -151,7 +149,10 @@ impl<'a> ObstacleScanner<'a> {
                     break;
                 }
             }
-            let pt = traj.eval(t).position;
+            while eval_piece + 1 < n && t >= t_seg_start[eval_piece + 1] {
+                eval_piece += 1;
+            }
+            let pt = traj.eval_piece_position(eval_piece, t - t_seg_start[eval_piece]);
             if t < 1e-5 || pts[id_cps_curr].is_empty() || (pt - pt_last).abs().max() > res_2 {
                 pts[id_cps_curr].push((t, pt));
                 pt_last = pt;
@@ -173,6 +174,7 @@ impl<'a> ObstacleScanner<'a> {
     }
 
     /// 追加约束平面，并返回平面生成成功的碰撞段。
+    #[allow(clippy::too_many_lines)]
     pub fn finely_check_with_segments(
         &self,
         astar: &mut Astar,
@@ -184,12 +186,31 @@ impl<'a> ObstacleScanner<'a> {
         const ENOUGH_INTERVAL: usize = 2;
         let cols = points.len();
         let i_end = two_thirds_id(cols, touch_goal);
-        let Some(pts_check) = self.points_to_check(traj, i_end, touch_goal) else {
-            log::debug!("finely check: 稠密采样退化(轨迹耗尽于前 2/3 桶前)");
-            return (CheckResult::Error, Vec::new());
-        };
 
-        /*** 占据分段(官方 in/out + ENOUGH_INTERVAL 滞回) ***/
+        let res = self.map.resolution();
+        let res_2 = res * 0.5;
+        let durations = traj.durations().as_slice();
+        let n = durations.len();
+        let mut t_seg_start = [0.0_f64; 32];
+        let mut seg_starts_heap = Vec::new();
+        let seg_starts: &mut [f64] = if n < t_seg_start.len() {
+            &mut t_seg_start[..=n]
+        } else {
+            seg_starts_heap.resize(n + 1, 0.0);
+            &mut seg_starts_heap
+        };
+        let mut acc = 0.0;
+        for (idx, &ti) in durations.iter().enumerate() {
+            acc += ti;
+            seg_starts[idx + 1] = acc;
+        }
+        let total = acc;
+        let k = self.samples_per_piece;
+        let inv_k = 1.0 / k as f64;
+        let t_step = (res / self.max_vel)
+            .min(durations.iter().copied().fold(f64::INFINITY, f64::min) * inv_k / 1.5);
+
+        /*** 流式稠密采样 + 占据分段（零 PointsToCheck 堆分配，与原滞回逻辑逐样本一致） ***/
         let mut segment_ids: Vec<ConstraintSpan> = Vec::new();
         let mut in_id: i64 = -1;
         let mut out_id: i64 = -1;
@@ -198,9 +219,47 @@ impl<'a> ObstacleScanner<'a> {
         let mut flag_got_start = false;
         let mut flag_got_end = false;
         let mut flag_got_end_maybe = false;
-        for (i, bucket) in pts_check.iter().enumerate() {
-            for (_, p) in bucket {
-                let occ = self.map.is_occupied_inflated(*p);
+
+        let mut t = 0.0;
+        let mut pt_last = traj.eval_piece_position(0, 0.0);
+        let mut id_cps_curr = 0usize;
+        let mut id_piece_curr = 0usize;
+        let mut eval_piece = 0usize;
+        let mut bucket_non_empty = false;
+        let mut any_sample = false;
+
+        loop {
+            if t > total {
+                if touch_goal && any_sample {
+                    break;
+                }
+                log::debug!("finely check: 稠密采样退化(轨迹耗尽于前 2/3 桶前)");
+                return (CheckResult::Error, Vec::new());
+            }
+            let next_t_stp = seg_starts[id_piece_curr]
+                + durations[id_piece_curr]
+                    * inv_k
+                    * (id_cps_curr as f64 + 1.0 - k as f64 * id_piece_curr as f64);
+            if t >= next_t_stp {
+                if id_cps_curr + 1 >= k * (id_piece_curr + 1) {
+                    id_piece_curr = (id_piece_curr + 1).min(n - 1);
+                }
+                id_cps_curr += 1;
+                bucket_non_empty = false;
+                if id_cps_curr >= i_end {
+                    break;
+                }
+            }
+            while eval_piece + 1 < n && t >= seg_starts[eval_piece + 1] {
+                eval_piece += 1;
+            }
+            let pt = traj.eval_piece_position(eval_piece, t - seg_starts[eval_piece]);
+            if t < 1e-5 || !bucket_non_empty || (pt - pt_last).abs().max() > res_2 {
+                bucket_non_empty = true;
+                any_sample = true;
+                pt_last = pt;
+                let i = id_cps_curr;
+                let occ = self.map.is_occupied_inflated(pt);
                 if occ && !last_occ {
                     if same_occ_state_times > ENOUGH_INTERVAL || i == 0 {
                         in_id = i as i64;
@@ -233,6 +292,7 @@ impl<'a> ObstacleScanner<'a> {
                     });
                 }
             }
+            t += t_step;
         }
         if segment_ids.is_empty() {
             return (CheckResult::Free, Vec::new());
@@ -344,7 +404,7 @@ impl<'a> ObstacleScanner<'a> {
             let span = segment_ids[i];
             let (in_pt, out_pt) = (points[span.end], points[span.start]);
             match astar.search(self.map, in_pt, out_pt) {
-                Ok(p) => paths.push(p.points().to_vec()),
+                Ok(p) => paths.push(p.into_points()),
                 Err(_) if i + 1 < segment_ids.len() => {
                     segment_ids[i].end = segment_ids[i + 1].end;
                     segment_ids.remove(i + 1);
@@ -382,7 +442,7 @@ impl<'a> ObstacleScanner<'a> {
             let span = segment_ids[i];
             let (in_pt, out_pt) = (points[span.end], points[span.start]);
             match astar.search(self.map, in_pt, out_pt) {
-                Ok(p) => paths.push(p.points().to_vec()),
+                Ok(p) => paths.push(p.into_points()),
                 Err(_) if i + 1 < segment_ids.len() => {
                     segment_ids[i].end = segment_ids[i + 1].end;
                     segment_ids.remove(i + 1);

@@ -423,18 +423,6 @@ impl Planner {
             let _span =
                 fastrace::local::LocalSpan::enter_with_local_parent(format!("rebound-{iteration}"));
 
-            let mut objective = self.build_objective(
-                start_endpoint,
-                local_goal,
-                &planes_by_point,
-                peers,
-                minco.pieces(),
-                two_thirds,
-                touch_goal,
-                multitopo,
-                gate_latched,
-            );
-            objective.set_cancellation(self.cancellation.clone());
             let x0 = Self::pack(&minco);
             let config = if self.formation.is_some() {
                 LbfgsConfig {
@@ -445,10 +433,37 @@ impl Planner {
             } else {
                 LbfgsConfig::default()
             };
-            let report = Lbfgs::new(config).minimize(&mut objective, x0)?;
+            let cancellation = self.cancellation.clone();
+            let (report, next_gate_latched, swarm_safe, next_planes, next_minco, next_traj) = {
+                let mut objective = self.build_objective(
+                    start_endpoint,
+                    local_goal,
+                    planes_by_point,
+                    peers,
+                    minco.pieces(),
+                    two_thirds,
+                    touch_goal,
+                    multitopo,
+                    gate_latched,
+                );
+                objective.set_cancellation(cancellation);
+                let report = Lbfgs::new(config).minimize(&mut objective, x0)?;
+                let next_gate = objective.gate_latched();
+                let swarm_safe = objective.swarm_safe();
+                let next_planes = objective.take_planes();
+                // 沿用 final_x；取消时它是上游撤销未接受试探后的最后接受点。
+                let (next_minco, next_traj) = objective.take_solution(&report.final_x)?;
+                (
+                    report,
+                    next_gate,
+                    swarm_safe,
+                    next_planes,
+                    next_minco,
+                    next_traj,
+                )
+            };
             self.check_cancelled()?;
-            gate_latched = objective.gate_latched();
-            let swarm_safe = objective.swarm_safe();
+            gate_latched = next_gate_latched;
             log::debug!(
                 "rebound {iteration}: lbfgs iter={} converged={} early_exit={} grad={:.2e}",
                 report.iterations,
@@ -456,9 +471,8 @@ impl Planner {
                 report.early_exit,
                 report.gradient_norm
             );
-            planes_by_point = objective.take_planes();
-            // 沿用 final_x；取消时它是上游撤销未接受试探后的最后接受点。
-            minco = objective.rebuild(&report.final_x)?;
+            planes_by_point = next_planes;
+            minco = next_minco;
             if report.early_exit {
                 rebound_times += 1;
                 log::debug!(
@@ -474,8 +488,7 @@ impl Planner {
                 continue;
             }
 
-            let traj = minco.solve()?;
-            match self.try_finish(&traj, swarm_safe, &mut planes_by_point, touch_goal) {
+            match self.try_finish(&next_traj, swarm_safe, &mut planes_by_point, touch_goal) {
                 FinishCheck::Accept(trajectory) => {
                     return Ok(InnerOutcome {
                         trajectory,
@@ -563,101 +576,89 @@ impl Planner {
     }
 
     #[allow(clippy::many_single_char_names)]
-    /// 单段最大速度（对照 `poly_traj_utils.hpp:165`）。
+    /// 单段最大速度（对照 `poly_traj_utils.hpp:165`），栈数组零堆分配。
     fn piece_max_vel(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // 归一化速度系数：nVel = T·vel(T·u)，u ∈ [0,1]
-        // vel(Tu)=c1+2c2 Tu+3c3 T²u²+4c4 T³u³+5c5 T⁴u⁴
-        // nVel(u)=c1T+2c2T²u+3c3T³u²+4c4T⁴u³+5c5T⁵u⁴，降幂 [5c5T⁵,4c4T⁴,3c3T³,2c2T²,c1T]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t2 * t2;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 9];
         for dim in 0..3 {
-            let c1 = coeffs[(base + 1, dim)];
-            let c2 = coeffs[(base + 2, dim)];
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let nv = vec![
-                5.0 * c5 * t5,
-                4.0 * c4 * t4,
-                3.0 * c3 * t3,
-                2.0 * c2 * t2,
-                c1 * t,
+            let col = &data[dim * nrows + base..][..6];
+            let nv = [
+                5.0 * col[5] * t5,
+                4.0 * col[4] * t4,
+                3.0 * col[3] * t3,
+                2.0 * col[2] * t2,
+                col[1] * t,
             ];
-            let sq = root_finder::poly_sqr(&nv);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            for i in 0..5 {
+                coeff[2 * i] += nv[i] * nv[i];
+                for j in (i + 1)..5 {
+                    coeff[i + j] += 2.0 * nv[i] * nv[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.velocity.norm())
     }
 
     #[allow(clippy::many_single_char_names)]
-    /// 单段最大加速度（对照 `poly_traj_utils.hpp:263`，但保留全程驻点求根而非仅端点）。
+    /// 单段最大加速度（对照 `poly_traj_utils.hpp:263`），栈数组零堆分配。
     fn piece_max_acc(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // nAcc = T²·acc(Tu) = 2c2T²+6c3T³u+12c4T⁴u²+20c5T⁵u³，降幂 [20c5T⁵,12c4T⁴,6c3T³,2c2T²]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t2 * t2;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 7];
         for dim in 0..3 {
-            let c2 = coeffs[(base + 2, dim)];
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let na = vec![20.0 * c5 * t5, 12.0 * c4 * t4, 6.0 * c3 * t3, 2.0 * c2 * t2];
-            let sq = root_finder::poly_sqr(&na);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            let col = &data[dim * nrows + base..][..6];
+            let na = [
+                20.0 * col[5] * t5,
+                12.0 * col[4] * t4,
+                6.0 * col[3] * t3,
+                2.0 * col[2] * t2,
+            ];
+            for i in 0..4 {
+                coeff[2 * i] += na[i] * na[i];
+                for j in (i + 1)..4 {
+                    coeff[i + j] += 2.0 * na[i] * na[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.acceleration.norm())
     }
 
     #[allow(clippy::many_single_char_names)]
     fn piece_max_jerk(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // nJer = T³·jer(Tu)=6c3T³+24c4T⁴u+60c5T⁵u²，降幂 [60c5T⁵,24c4T⁴,6c3T³]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t3 = t * t * t;
+        let t4 = t3 * t;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 5];
         for dim in 0..3 {
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t3 = t * t * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let nj = vec![60.0 * c5 * t5, 24.0 * c4 * t4, 6.0 * c3 * t3];
-            let sq = root_finder::poly_sqr(&nj);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            let col = &data[dim * nrows + base..][..6];
+            let nj = [60.0 * col[5] * t5, 24.0 * col[4] * t4, 6.0 * col[3] * t3];
+            for i in 0..3 {
+                coeff[2 * i] += nj[i] * nj[i];
+                for j in (i + 1)..3 {
+                    coeff[i + j] += 2.0 * nj[i] * nj[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.jerk.norm())
     }
 
@@ -682,11 +683,14 @@ impl Planner {
             return eval(traj.eval_piece(piece, 0.0));
         }
         let n = coeff.len();
-        let mut deriv = Vec::with_capacity(n - 1);
+        let mut deriv_buf = [0.0_f64; 8];
+        let deriv = &mut deriv_buf[..n - 1];
+        let mut norm_sq = 0.0;
         for i in 0..n - 1 {
-            deriv.push(coeff[i] * (n - 1 - i) as f64);
+            let d = coeff[i] * (n - 1 - i) as f64;
+            deriv[i] = d;
+            norm_sq += d * d;
         }
-        let norm_sq: f64 = deriv.iter().map(|x| x * x).sum();
         if norm_sq < DBL_EPSILON {
             let a = eval(traj.eval_piece(piece, 0.0));
             let b = eval(traj.eval_piece(piece, dur));
@@ -697,50 +701,39 @@ impl Planner {
         let mut l = -0.0625_f64;
         let mut r = 1.0625_f64;
         for _ in 0..20 {
-            if root_finder::poly_val(&deriv, l, true).abs() < DBL_EPSILON {
+            if root_finder::poly_val(deriv, l, true).abs() < DBL_EPSILON {
                 l *= 0.5;
             } else {
                 break;
             }
         }
         for _ in 0..20 {
-            if root_finder::poly_val(&deriv, r, true).abs() < DBL_EPSILON {
+            if root_finder::poly_val(deriv, r, true).abs() < DBL_EPSILON {
                 r = f64::midpoint(r, 1.0);
             } else {
                 break;
             }
         }
-        let mut candidates = root_finder::solve_polynomial(&deriv, l, r, tol);
-        candidates.insert(crate::root_finder::OrderedF64(0.0));
-        candidates.insert(crate::root_finder::OrderedF64(1.0));
-        let mut max_val: f64 = 0.0;
-        let mut first = true;
+        let candidates = root_finder::solve_polynomial(deriv, l, r, tol);
+        let mut max_val = eval(traj.eval_piece(piece, 0.0)).max(eval(traj.eval_piece(piece, dur)));
         for c in candidates {
             let u = c.0;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let v = eval(traj.eval_piece(piece, u * dur));
-            if first || v > max_val {
-                max_val = v;
-                first = false;
+            if (0.0..=1.0).contains(&u) {
+                let v = eval(traj.eval_piece(piece, u * dur));
+                if v > max_val {
+                    max_val = v;
+                }
             }
         }
-        if first {
-            let a = eval(traj.eval_piece(piece, 0.0));
-            let b = eval(traj.eval_piece(piece, dur));
-            a.max(b)
-        } else {
-            max_val
-        }
+        max_val
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build_objective<'a>(
-        &'a self,
+        &'a mut self,
         start: Endpoint,
         end: Endpoint,
-        planes_by_point: &[Vec<Plane>],
+        planes_by_point: Vec<Vec<Plane>>,
         peers: &[firefly_cost::Peer],
         pieces: usize,
         two_thirds: usize,
@@ -749,29 +742,34 @@ impl Planner {
         gate_latched: bool,
     ) -> MincoObjective<'a> {
         let k = self.config.constraint_points_per_piece;
+        let has_planes = planes_by_point.iter().any(|p| !p.is_empty());
         // 两份平面分别归本轮代价快照与 Detector 所有；新增平面仅供下一轮。
         let cost = MincoCost {
             samples_per_piece: k,
             weight_smoothness: self.config.weight_smoothness,
             weight_time: self.config.weight_time,
-            obstacle: Some((
-                1.0,
-                ObstaclePenalty::new(
-                    self.config.obstacle_clearance,
-                    self.config.obstacle_clearance_soft,
-                    self.config.weight_obstacle,
-                    self.config.weight_obstacle_soft,
-                    k,
-                    planes_by_point.to_vec(),
-                )
-                .with_two_thirds(two_thirds),
-            )),
-            swarm: Some((
-                self.config.weight_swarm * self.last_swarm_weight_mod,
-                SwarmPenalty::new(self.config.swarm_clearance, 2.0, 1.0, peers.to_vec())
-                    .with_samples(k)
+            obstacle: has_planes.then(|| {
+                (
+                    1.0,
+                    ObstaclePenalty::new(
+                        self.config.obstacle_clearance,
+                        self.config.obstacle_clearance_soft,
+                        self.config.weight_obstacle,
+                        self.config.weight_obstacle_soft,
+                        k,
+                        planes_by_point.clone(),
+                    )
                     .with_two_thirds(two_thirds),
-            )),
+                )
+            }),
+            swarm: (!peers.is_empty()).then(|| {
+                (
+                    self.config.weight_swarm * self.last_swarm_weight_mod,
+                    SwarmPenalty::new(self.config.swarm_clearance, 2.0, 1.0, peers.to_vec())
+                        .with_samples(k)
+                        .with_two_thirds(two_thirds),
+                )
+            }),
             feasibility: Some((
                 self.config.weight_feasibility,
                 FeasibilityPenalty::new(
@@ -799,10 +797,11 @@ impl Planner {
         };
         MincoObjective::new(start, end, pieces, cost).with_detector(
             &self.map,
+            &mut self.astar,
             k,
             self.config.max_velocity,
             touch_goal,
-            planes_by_point.to_vec(),
+            planes_by_point,
             multitopo,
             gate_latched,
         )

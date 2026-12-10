@@ -36,7 +36,7 @@ fn assembled_obstacle_cost_matches_independent_upstream_formula() {
             constraint_points_per_piece: samples,
             ..PlannerConfig::default()
         };
-        let planner = planner(config);
+        let mut planner = planner(config);
         for distance in [0.05f64, 0.3, 0.8] {
             let state = endpoint(Vector3::new(distance, 0., 0.));
             let m = MincoBuilder::new(SolverOrder::MinimumJerk, state, state)
@@ -44,7 +44,7 @@ fn assembled_obstacle_cost_matches_independent_upstream_formula() {
                 .unwrap();
             let planes = vec![vec![Plane::new(Vector3::zeros(), Vector3::x())]; samples + 1];
             let mut objective =
-                planner.build_objective(state, state, &planes, &[], 1, samples, true, false, false);
+                planner.build_objective(state, state, planes, &[], 1, samples, true, false, false);
             let actual = objective.evaluate(&Planner::pack(&m));
             let hard_error = (hard_clearance - distance).max(0.);
             let soft_error = (soft_clearance - distance).max(0.);

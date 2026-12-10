@@ -4,7 +4,7 @@
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::DMatrix;
 
-/// 带形矩阵按对角线连续存储：`data[(i - j + upper_bw) * n + j]`。
+/// 带形矩阵按列连续存储：`data[j * width + (i + upper_bw - j)]`，`width = lower_bw + upper_bw + 1`。
 #[derive(Debug, Clone)]
 pub struct BandedMatrix {
     n: usize,
@@ -32,11 +32,13 @@ impl BandedMatrix {
         }
     }
 
+    #[inline]
     fn idx(&self, i: usize, j: usize) -> usize {
-        (i + self.upper_bw - j) * self.n + j
+        j * (self.lower_bw + self.upper_bw + 1) + (i + self.upper_bw - j)
     }
 
     /// 设置元素；带外位置静默忽略。
+    #[inline]
     pub fn set(&mut self, i: usize, j: usize, v: f64) {
         if i < self.n && j < self.n && i + self.upper_bw >= j && i <= j + self.lower_bw {
             let idx = self.idx(i, j);
@@ -54,13 +56,14 @@ impl BandedMatrix {
     }
 }
 
-/// 带形 LU 分解（无部分主元）：A = LU，乘数/上三角就地存储。
+/// 带形 LU 分解（无部分主元）：A = LU，乘数/上三角按列就地存储，并缓存对角倒数。
 #[derive(Debug)]
 pub struct BandedPlu {
     n: usize,
     lower_bw: usize,
     upper_bw: usize,
     data: Vec<f64>,
+    inv_diag: Vec<f64>,
 }
 
 impl BandedPlu {
@@ -84,117 +87,218 @@ impl BandedPlu {
         upper_bw: usize,
         mut data: Vec<f64>,
     ) -> Result<Self> {
-        factor_data(n, lower_bw, upper_bw, &mut data)?;
+        let mut inv_diag = vec![0.0; n];
+        factor_data(n, lower_bw, upper_bw, &mut data, &mut inv_diag)?;
         Ok(Self {
             n,
             lower_bw,
             upper_bw,
             data,
+            inv_diag,
         })
     }
 
-    /// 在已有分解上重算，复用 `data` 缓冲；带形维度必须一致。
+    /// 在已有分解上重算，复用 `data` 与 `inv_diag` 缓冲；带形维度必须一致。
     pub fn refactorize(&mut self, a: &BandedMatrix) -> Result<()> {
         assert_eq!(self.n, a.n);
         assert_eq!(self.lower_bw, a.lower_bw);
         assert_eq!(self.upper_bw, a.upper_bw);
-        self.data.clone_from(&a.data);
-        factor_data(self.n, self.lower_bw, self.upper_bw, &mut self.data)
+        self.data.copy_from_slice(&a.data);
+        factor_data(
+            self.n,
+            self.lower_bw,
+            self.upper_bw,
+            &mut self.data,
+            &mut self.inv_diag,
+        )
     }
 
-    fn get(&self, i: usize, j: usize) -> f64 {
-        if i < self.n && j < self.n && i + self.upper_bw >= j && i <= j + self.lower_bw {
-            self.data[(i + self.upper_bw - j) * self.n + j]
-        } else {
-            0.0
-        }
-    }
-
-    /// 解 Ax = b（前代 Ly=b + 回代 Ux=y，官方 solve 逻辑）。
+    /// 解 Ax = b（单列前代 Ly=b + 回代 Ux=y）。
     fn solve_into(&self, b: &mut [f64]) {
         let n = self.n;
+        let lower_bw = self.lower_bw;
+        let upper_bw = self.upper_bw;
+        let width = lower_bw + upper_bw + 1;
         for j in 0..n {
-            let i_max = (j + self.lower_bw).min(n - 1);
-            for i in j + 1..=i_max {
-                let l = self.get(i, j);
-                if l != 0.0 {
-                    b[i] -= l * b[j];
-                }
+            let bj = b[j];
+            let i_len = lower_bw.min(n - 1 - j);
+            let col = &self.data[j * width + upper_bw + 1..][..i_len];
+            let dst = &mut b[j + 1..][..i_len];
+            for (d, &l) in dst.iter_mut().zip(col) {
+                *d -= l * bj;
             }
         }
         for j in (0..n).rev() {
-            b[j] /= self.get(j, j);
-            let i_min = j.saturating_sub(self.upper_bw);
-            for i in i_min..j {
-                let u = self.get(i, j);
-                if u != 0.0 {
-                    b[i] -= u * b[j];
-                }
+            let bj = b[j] * self.inv_diag[j];
+            b[j] = bj;
+            let i_len = j.min(upper_bw);
+            let col = &self.data[j * width + upper_bw - i_len..][..i_len];
+            let dst = &mut b[j - i_len..j];
+            for (d, &u) in dst.iter_mut().zip(col) {
+                *d -= u * bj;
             }
         }
     }
 
-    /// 解 Aᵀx = b：Aᵀ = UᵀLᵀ（无主元时 P = I），
-    /// 先解 Uᵀy = b 再解 Lᵀx = y（官方 solveAdj 逻辑）。
-    fn solve_transpose_into(&self, b: &mut [f64]) {
+    /// 同时解三列右端（MINCO 3D 轨迹），带形矩阵只读一遍。
+    fn solve_3_into(&self, bx: &mut [f64], by: &mut [f64], bz: &mut [f64]) {
         let n = self.n;
+        let lower_bw = self.lower_bw;
+        let upper_bw = self.upper_bw;
+        let width = lower_bw + upper_bw + 1;
         for j in 0..n {
-            b[j] /= self.get(j, j);
-            let i_max = (j + self.upper_bw).min(n - 1);
-            for i in j + 1..=i_max {
-                let u = self.get(j, i);
-                if u != 0.0 {
-                    b[i] -= u * b[j];
-                }
+            let xj = bx[j];
+            let yj = by[j];
+            let zj = bz[j];
+            let i_len = lower_bw.min(n - 1 - j);
+            let col = &self.data[j * width + upper_bw + 1..][..i_len];
+            let dx = &mut bx[j + 1..][..i_len];
+            let dy = &mut by[j + 1..][..i_len];
+            let dz = &mut bz[j + 1..][..i_len];
+            for k in 0..i_len {
+                let l = col[k];
+                dx[k] -= l * xj;
+                dy[k] -= l * yj;
+                dz[k] -= l * zj;
             }
         }
         for j in (0..n).rev() {
-            let i_min = j.saturating_sub(self.lower_bw);
-            for i in i_min..j {
-                let l = self.get(j, i);
-                if l != 0.0 {
-                    b[i] -= l * b[j];
-                }
+            let inv_d = self.inv_diag[j];
+            let xj = bx[j] * inv_d;
+            let yj = by[j] * inv_d;
+            let zj = bz[j] * inv_d;
+            bx[j] = xj;
+            by[j] = yj;
+            bz[j] = zj;
+            let i_len = j.min(upper_bw);
+            let col = &self.data[j * width + upper_bw - i_len..][..i_len];
+            let dx = &mut bx[j - i_len..j];
+            let dy = &mut by[j - i_len..j];
+            let dz = &mut bz[j - i_len..j];
+            for k in 0..i_len {
+                let u = col[k];
+                dx[k] -= u * xj;
+                dy[k] -= u * yj;
+                dz[k] -= u * zj;
             }
+        }
+    }
+
+    /// 解 Aᵀx = b（单列：Uᵀy = b 再 Lᵀx = y，利用列连续存储做内积）。
+    fn solve_transpose_into(&self, b: &mut [f64]) {
+        let n = self.n;
+        let lower_bw = self.lower_bw;
+        let upper_bw = self.upper_bw;
+        let width = lower_bw + upper_bw + 1;
+        for j in 0..n {
+            let i_len = j.min(upper_bw);
+            let col = &self.data[j * width + upper_bw - i_len..][..i_len];
+            let prev = &b[j - i_len..j];
+            let mut sum = b[j];
+            for (&u, &y) in col.iter().zip(prev) {
+                sum -= u * y;
+            }
+            b[j] = sum * self.inv_diag[j];
+        }
+        for j in (0..n).rev() {
+            let i_len = lower_bw.min(n - 1 - j);
+            let col = &self.data[j * width + upper_bw + 1..][..i_len];
+            let next = &b[j + 1..][..i_len];
+            let mut sum = b[j];
+            for (&l, &x) in col.iter().zip(next) {
+                sum -= l * x;
+            }
+            b[j] = sum;
+        }
+    }
+
+    /// 同时解三列伴随右端 Aᵀx = b，列连续访问且零浮点除法。
+    fn solve_transpose_3_into(&self, bx: &mut [f64], by: &mut [f64], bz: &mut [f64]) {
+        let n = self.n;
+        let lower_bw = self.lower_bw;
+        let upper_bw = self.upper_bw;
+        let width = lower_bw + upper_bw + 1;
+        for j in 0..n {
+            let i_len = j.min(upper_bw);
+            let col = &self.data[j * width + upper_bw - i_len..][..i_len];
+            let px = &bx[j - i_len..j];
+            let py = &by[j - i_len..j];
+            let pz = &bz[j - i_len..j];
+            let mut sx = bx[j];
+            let mut sy = by[j];
+            let mut sz = bz[j];
+            for k in 0..i_len {
+                let u = col[k];
+                sx -= u * px[k];
+                sy -= u * py[k];
+                sz -= u * pz[k];
+            }
+            let inv_d = self.inv_diag[j];
+            bx[j] = sx * inv_d;
+            by[j] = sy * inv_d;
+            bz[j] = sz * inv_d;
+        }
+        for j in (0..n).rev() {
+            let i_len = lower_bw.min(n - 1 - j);
+            let col = &self.data[j * width + upper_bw + 1..][..i_len];
+            let nx = &bx[j + 1..][..i_len];
+            let ny = &by[j + 1..][..i_len];
+            let nz = &bz[j + 1..][..i_len];
+            let mut sx = bx[j];
+            let mut sy = by[j];
+            let mut sz = bz[j];
+            for k in 0..i_len {
+                let l = col[k];
+                sx -= l * nx[k];
+                sy -= l * ny[k];
+                sz -= l * nz[k];
+            }
+            bx[j] = sx;
+            by[j] = sy;
+            bz[j] = sz;
         }
     }
 }
 
-/// 带形 LU 分解主体：就地改写 `data`，供构造与重分解共用。
-fn factor_data(n: usize, lower_bw: usize, upper_bw: usize, data: &mut [f64]) -> Result<()> {
-    let get = |data: &[f64], i: usize, j: usize| {
-        if i + upper_bw >= j && i <= j + lower_bw {
-            data[(i + upper_bw - j) * n + j]
-        } else {
-            0.0
-        }
-    };
-
-    for k in 0..n.saturating_sub(1) {
-        let i_max = (k + lower_bw).min(n - 1);
-        let pivot = get(data, k, k);
+/// 带形 LU 分解主体：就地改写列连续 `data` 并填充 `inv_diag`。
+fn factor_data(
+    n: usize,
+    lower_bw: usize,
+    upper_bw: usize,
+    data: &mut [f64],
+    inv_diag: &mut [f64],
+) -> Result<()> {
+    let width = lower_bw + upper_bw + 1;
+    for (k, inv_slot) in inv_diag.iter_mut().enumerate().take(n) {
+        let col_k = k * width;
+        let pivot = data[col_k + upper_bw];
         if pivot == 0.0 {
             return Err(Error::new(
                 ErrorKind::Convergence,
                 "banded matrix is singular",
             ));
         }
-        for i in k + 1..=i_max {
-            let v = get(data, i, k);
-            if v != 0.0 {
-                data[(i + upper_bw - k) * n + k] = v / pivot;
-            }
+        let inv_pivot = 1.0 / pivot;
+        *inv_slot = inv_pivot;
+        if k + 1 == n {
+            break;
         }
-        let j_max = (k + upper_bw).min(n - 1);
-        for j in k + 1..=j_max {
-            let c = get(data, k, j);
+        let i_len = lower_bw.min(n - 1 - k);
+        let l_start = col_k + upper_bw + 1;
+        for v in &mut data[l_start..l_start + i_len] {
+            *v *= inv_pivot;
+        }
+        let j_len = upper_bw.min(n - 1 - k);
+        let (left, right) = data.split_at_mut((k + 1) * width);
+        let l_col = &left[l_start..l_start + i_len];
+        for dj in 1..=j_len {
+            let col_j = &mut right[(dj - 1) * width..dj * width];
+            let c_idx = upper_bw - dj;
+            let c = col_j[c_idx];
             if c != 0.0 {
-                for i in k + 1..=i_max {
-                    let lik = get(data, i, k);
-                    if lik != 0.0 {
-                        let idx = (i + upper_bw - j) * n + j;
-                        data[idx] -= lik * c;
-                    }
+                let dst = &mut col_j[c_idx + 1..c_idx + 1 + i_len];
+                for (d, &lik) in dst.iter_mut().zip(l_col) {
+                    *d -= lik * c;
                 }
             }
         }
@@ -236,9 +340,17 @@ impl BandedSolver {
     }
 
     pub fn solve_in_place(&self, rhs: &mut DMatrix<f64>) {
-        assert_eq!(rhs.nrows(), self.plu.n);
-        for mut col in rhs.column_iter_mut() {
-            self.plu.solve_into(col.as_mut_slice());
+        let n = self.plu.n;
+        assert_eq!(rhs.nrows(), n);
+        if rhs.ncols() == 3 {
+            let slice = rhs.as_mut_slice();
+            let (bx, rest) = slice.split_at_mut(n);
+            let (by, bz) = rest.split_at_mut(n);
+            self.plu.solve_3_into(bx, by, bz);
+        } else {
+            for mut col in rhs.column_iter_mut() {
+                self.plu.solve_into(col.as_mut_slice());
+            }
         }
     }
 
@@ -251,9 +363,17 @@ impl BandedSolver {
 
     /// 解 Aᵀx = b 就地；调用方自备缓冲，不覆盖入参。
     pub fn solve_transpose_in_place(&self, rhs: &mut DMatrix<f64>) {
-        assert_eq!(rhs.nrows(), self.plu.n);
-        for mut col in rhs.column_iter_mut() {
-            self.plu.solve_transpose_into(col.as_mut_slice());
+        let n = self.plu.n;
+        assert_eq!(rhs.nrows(), n);
+        if rhs.ncols() == 3 {
+            let slice = rhs.as_mut_slice();
+            let (bx, rest) = slice.split_at_mut(n);
+            let (by, bz) = rest.split_at_mut(n);
+            self.plu.solve_transpose_3_into(bx, by, bz);
+        } else {
+            for mut col in rhs.column_iter_mut() {
+                self.plu.solve_transpose_into(col.as_mut_slice());
+            }
         }
     }
 }
