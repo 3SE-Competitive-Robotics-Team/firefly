@@ -407,7 +407,8 @@ impl<S: BasaltScalar> SqrtKeypointVioEstimator<S> {
                 }
                 self.ba.backup();
                 inc = -inc;
-                let model_decrease = linearization.back_substitute(&mut self.ba, &inc);
+                let model_decrease =
+                    linearization.back_substitute_with_normal_equations(&mut self.ba, &inc, &h, &b);
                 stats.add("backSubstitute", stage.reset()).format("ms");
                 for (&time, state) in &mut self.ba.frame_poses {
                     state.apply_inc(

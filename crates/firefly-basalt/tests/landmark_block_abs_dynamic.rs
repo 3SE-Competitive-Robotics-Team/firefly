@@ -115,7 +115,7 @@ fn run<S: BasaltScalar>(text: &str, tolerance: f64) {
                 _ => {}
             }
             check(
-                block.storage(),
+                &block.storage(),
                 &case[stage],
                 tolerance,
                 &format!("{mode} {stage}"),
@@ -124,7 +124,7 @@ fn run<S: BasaltScalar>(text: &str, tolerance: f64) {
         for (index, damping) in [0.25, 2., 0., 0.125].into_iter().enumerate() {
             block.set_landmark_damping(s(damping));
             check(
-                block.storage(),
+                &block.storage(),
                 &case["damped"][index],
                 tolerance,
                 &format!("{mode} householder {} damped {index}", case["householder"]),
@@ -134,7 +134,7 @@ fn run<S: BasaltScalar>(text: &str, tolerance: f64) {
         let mut rhs = DVector::zeros(18);
         block.add_dense_h_b(&mut hessian, &mut rhs);
         check_normal_equations(
-            block.storage(),
+            &block.storage(),
             &case["damped"][3],
             &hessian,
             &rhs,
@@ -146,7 +146,7 @@ fn run<S: BasaltScalar>(text: &str, tolerance: f64) {
         let mut decrease = s(0.125);
         block.back_substitute(&mut point, &increment, &mut decrease);
         check(
-            block.storage(),
+            &block.storage(),
             &case["undamped"],
             tolerance,
             &format!("{mode} undamped"),
@@ -198,17 +198,19 @@ fn check_sparse_accumulation<S: BasaltScalar>(
         reference_h.gemm_tr(S::one(), &jacobian, &jacobian, S::one());
         reference_b.gemm_tr(S::one(), &jacobian, &residual, S::one());
     }
-    assert_eq!(h, reference_h);
-    assert_eq!(b, reference_b);
     let operations = (2 * jacobian.nrows() + 4) as f64;
     let unit_roundoff = S::default_epsilon().as_f64() / 2.;
     let gamma = operations * unit_roundoff / (1. - operations * unit_roundoff);
     for row in 0..51 {
         for col in 0..=51 {
-            let (initial, actual) = if col == 51 {
-                (-0.5_f64, b[row])
+            let (initial, actual, reference) = if col == 51 {
+                (-0.5_f64, b[row], reference_b[row])
             } else {
-                (initial_h(row, col).as_f64(), h[(row, col)])
+                (
+                    initial_h(row, col).as_f64(),
+                    h[(row, col)],
+                    reference_h[(row, col)],
+                )
             };
             let mut expected = initial;
             let mut magnitude = initial.abs();
@@ -222,12 +224,19 @@ fn check_sparse_accumulation<S: BasaltScalar>(
                 expected += product;
                 magnitude += product.abs();
             }
-            // Bound both the accumulation and the independent f64 oracle.
+            // Bound both the SIMD accumulation against the independent f64 oracle and gemm_tr.
             let bound = 2. * gamma * magnitude;
             assert!(
                 (actual.as_f64() - expected).abs() <= bound,
                 "sparse accumulation [{row},{col}]: {} != {expected}, bound {bound}",
                 actual.as_f64()
+            );
+            assert!(
+                (actual.as_f64() - reference.as_f64()).abs() <= 2. * bound,
+                "sparse vs gemm_tr [{row},{col}]: {} != {}, bound {}",
+                actual.as_f64(),
+                reference.as_f64(),
+                2. * bound
             );
         }
     }
