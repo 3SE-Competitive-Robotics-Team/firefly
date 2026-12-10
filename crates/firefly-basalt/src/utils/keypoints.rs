@@ -59,11 +59,9 @@ mod tests;
 use firefly_camera_models::image::image::Image;
 use firefly_error::{Error, ErrorKind, Result};
 use nalgebra::{Isometry3, Matrix3, Matrix4, Rotation3, Translation3, UnitQuaternion, Vector2};
-use purecv::{
-    core::Matrix,
-    features2d::{FastFeatureDetector, FastType},
-    imgproc::good_features_to_track,
-};
+#[cfg(test)]
+use purecv::features2d::{FastFeatureDetector, FastType};
+use purecv::{core::Matrix, imgproc::good_features_to_track};
 
 const HALF_PATCH_SIZE: i32 = 15;
 const EDGE_THRESHOLD: f64 = 19.0;
@@ -106,6 +104,103 @@ pub fn detect_keypoints_mapping(
     Ok(())
 }
 
+#[inline]
+fn fast9_score_above(pixels: &[u8], ps: usize, sx: usize, sy: usize, thresh: i32) -> u8 {
+    let row = sy * ps;
+    let rm3 = (sy - 3) * ps;
+    let rp3 = (sy + 3) * ps;
+    let v = i32::from(pixels[row + sx]);
+    let p0 = i32::from(pixels[rm3 + sx]);
+    let p4 = i32::from(pixels[row + sx + 3]);
+    let p8 = i32::from(pixels[rp3 + sx]);
+    let p12 = i32::from(pixels[row + sx - 3]);
+    let vt_hi = v + thresh;
+    let vt_lo = v - thresh;
+    let h0 = p0 > vt_hi;
+    let h4 = p4 > vt_hi;
+    let h8 = p8 > vt_hi;
+    let h12 = p12 > vt_hi;
+    let l0 = p0 < vt_lo;
+    let l4 = p4 < vt_lo;
+    let l8 = p8 < vt_lo;
+    let l12 = p12 < vt_lo;
+    let maybe_hi = (h12 || h4) && (h8 || h0);
+    let maybe_lo = (l12 || l4) && (l8 || l0);
+    if !maybe_hi && !maybe_lo {
+        return 0;
+    }
+    let rm1 = (sy - 1) * ps;
+    let rm2 = (sy - 2) * ps;
+    let rp1 = (sy + 1) * ps;
+    let rp2 = (sy + 2) * ps;
+    let d = [
+        v - p0,
+        v - i32::from(pixels[rm3 + sx + 1]),
+        v - i32::from(pixels[rm2 + sx + 2]),
+        v - i32::from(pixels[rm1 + sx + 3]),
+        v - p4,
+        v - i32::from(pixels[rp1 + sx + 3]),
+        v - i32::from(pixels[rp2 + sx + 2]),
+        v - i32::from(pixels[rp3 + sx + 1]),
+        v - p8,
+        v - i32::from(pixels[rp3 + sx - 1]),
+        v - i32::from(pixels[rp2 + sx - 2]),
+        v - i32::from(pixels[rp1 + sx - 3]),
+        v - p12,
+        v - i32::from(pixels[rm1 + sx - 3]),
+        v - i32::from(pixels[rm2 + sx - 2]),
+        v - i32::from(pixels[rm3 + sx - 1]),
+    ];
+    let mut mask_hi = 0_u32;
+    let mut mask_lo = 0_u32;
+    if maybe_lo {
+        for (i, &di) in d.iter().enumerate() {
+            if di > thresh {
+                mask_lo |= 1 << i;
+            }
+        }
+        mask_lo |= mask_lo << 16;
+        let m = mask_lo & (mask_lo >> 1);
+        let m = m & (m >> 2);
+        let m = m & (m >> 4);
+        mask_lo = m & (mask_lo >> 8);
+    }
+    if maybe_hi {
+        for (i, &di) in d.iter().enumerate() {
+            if di < -thresh {
+                mask_hi |= 1 << i;
+            }
+        }
+        mask_hi |= mask_hi << 16;
+        let m = mask_hi & (mask_hi >> 1);
+        let m = m & (m >> 2);
+        let m = m & (m >> 4);
+        mask_hi = m & (mask_hi >> 8);
+    }
+    if mask_lo == 0 && mask_hi == 0 {
+        return 0;
+    }
+    let mut a0 = 0_i32;
+    let mut b0 = 0_i32;
+    for k in (0..16).step_by(2) {
+        let mut a = d[k + 1];
+        let mut b = a;
+        for j in 2..=8 {
+            let dj = d[(k + j) & 15];
+            if dj < a {
+                a = dj;
+            }
+            if dj > b {
+                b = dj;
+            }
+        }
+        a0 = a0.max(a.min(d[k])).max(a.min(d[(k + 9) & 15]));
+        b0 = b0.min(b.max(d[k])).min(b.max(d[(k + 9) & 15]));
+    }
+    let best = a0.max(-b0);
+    if best > thresh { (best - 1) as u8 } else { 0 }
+}
+
 /// Detect FAST corners in unoccupied cells, using thresholds 40, 20, 10, 5.
 /// # Errors
 /// Rejects nonpositive cell sizes, images smaller than a cell, or detector errors.
@@ -115,6 +210,10 @@ pub fn detect_keypoints_mapping(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cell occupancy scan, single-point fast path, and multi-point tiering"
 )]
 pub fn detect_keypoints(
     image: &Image<'_, u16>,
@@ -148,61 +247,167 @@ pub fn detect_keypoints(
             cells[y * width + x] += 1;
         }
     }
+    let margin = EDGE_THRESHOLD as usize;
+    let width_limit = image.w.saturating_sub(margin);
+    let height_limit = image.h.saturating_sub(margin);
     let mut vacant = Vec::new();
     for x in (xs..=xe).step_by(patch_size) {
+        if x + patch_size <= margin + 3 || x + 3 >= width_limit {
+            continue;
+        }
         for y in (ys..=ye).step_by(patch_size) {
+            if y + patch_size <= margin + 3 || y + 3 >= height_limit {
+                continue;
+            }
             if cells[(y - ys) / patch_size * width + (x - xs) / patch_size] == 0 {
                 vacant.push((x, y));
             }
         }
     }
-    // FAST parallelizes each small cell internally. Submit the independent cells
-    // together so those nested jobs stay on workers instead of waking the pool
-    // from the caller for every threshold. Indexed collection preserves IDs.
-    let detected: Result<Vec<_>> = vacant
-        .into_par_iter()
-        .map(|(x, y)| {
-            let mut corners = Vec::new();
-            let mut pixels = Vec::with_capacity(patch_size * patch_size);
+    if patch_size < 7 || vacant.is_empty() {
+        return Ok(());
+    }
+    let area = patch_size * patch_size;
+
+    let detect_cell_into =
+        |x: usize, y: usize, pixels: &mut [u8], scores: &mut [u8], out: &mut Vec<Vector2<f64>>| {
             let (mut low, mut high) = (u8::MAX, u8::MIN);
-            for sy in y..y + patch_size {
-                for sx in x..x + patch_size {
-                    let value = (image.get(sx, sy) >> 8) as u8;
-                    low = low.min(value);
-                    high = high.max(value);
-                    pixels.push(value);
+            for dy in 0..patch_size {
+                let src = &image.row(y + dy)[x..x + patch_size];
+                let dst = &mut pixels[dy * patch_size..(dy + 1) * patch_size];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    let v = (s >> 8) as u8;
+                    if v < low {
+                        low = v;
+                    }
+                    if v > high {
+                        high = v;
+                    }
+                    *d = v;
                 }
             }
-            let image8 = Matrix::from_vec(patch_size, patch_size, 1, pixels);
+            let range = high - low;
+            if range <= 5 {
+                return;
+            }
+
+            let ps = patch_size;
+            let end = ps - 3;
+
+            scores.fill(0);
+            let mut any_candidate = false;
+            for sy in 3..end {
+                let row = sy * ps;
+                for sx in 3..end {
+                    let s = fast9_score_above(pixels, ps, sx, sy, 5);
+                    if s != 0 {
+                        scores[row + sx] = s;
+                        any_candidate = true;
+                    }
+                }
+            }
+            if !any_candidate {
+                return;
+            }
+
+            if num_points_cell == 1 {
+                let mut best_score = 0_u8;
+                let mut best_pos = Vector2::zeros();
+                for sy in 3..end {
+                    let row = sy * ps;
+                    for sx in 3..end {
+                        let s = scores[row + sx];
+                        if s <= best_score {
+                            continue;
+                        }
+                        if s > scores[row - ps + sx - 1]
+                            && s > scores[row - ps + sx]
+                            && s > scores[row - ps + sx + 1]
+                            && s > scores[row + sx - 1]
+                            && s > scores[row + sx + 1]
+                            && s > scores[row + ps + sx - 1]
+                            && s > scores[row + ps + sx]
+                            && s > scores[row + ps + sx + 1]
+                        {
+                            let position = Vector2::new((x + sx) as f64, (y + sy) as f64);
+                            if image.in_bounds(&position, EDGE_THRESHOLD) {
+                                best_score = s;
+                                best_pos = position;
+                            }
+                        }
+                    }
+                }
+                if best_score >= 5 {
+                    out.push(best_pos);
+                }
+                return;
+            }
+
+            let mut candidates: Vec<(usize, usize, u8)> = Vec::new();
+            for sy in 3..end {
+                let row = sy * ps;
+                for sx in 3..end {
+                    let s = scores[row + sx];
+                    if s >= 5
+                        && s > scores[row - ps + sx - 1]
+                        && s > scores[row - ps + sx]
+                        && s > scores[row - ps + sx + 1]
+                        && s > scores[row + sx - 1]
+                        && s > scores[row + sx + 1]
+                        && s > scores[row + ps + sx - 1]
+                        && s > scores[row + ps + sx]
+                        && s > scores[row + ps + sx + 1]
+                    {
+                        candidates.push((sx, sy, s));
+                    }
+                }
+            }
             let mut added = 0;
-            let mut threshold = 40;
-            // FAST requires a strict intensity difference from the centre pixel.
-            while threshold >= high - low && threshold >= 5 {
+            let mut threshold = 40_u8;
+            while threshold >= range && threshold >= 5 {
                 threshold /= 2;
             }
             while added < num_points_cell && threshold >= 5 {
-                let mut points = FastFeatureDetector::new(threshold, true, FastType::Type9_16)
-                    .detect(&image8)
-                    .map_err(vision_error)?;
-                points.sort_unstable_by(|a, b| b.response.total_cmp(&a.response));
-                for p in points {
+                let mut tier: Vec<(usize, usize, u8)> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, s)| s >= threshold)
+                    .collect();
+                tier.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                for (sx, sy, _) in tier {
                     if added >= num_points_cell {
                         break;
                     }
-                    let position =
-                        Vector2::new(x as f64 + f64::from(p.pt.x), y as f64 + f64::from(p.pt.y));
+                    let position = Vector2::new((x + sx) as f64, (y + sy) as f64);
                     if image.in_bounds(&position, EDGE_THRESHOLD) {
-                        corners.push(position);
+                        out.push(position);
                         added += 1;
                     }
                 }
                 threshold /= 2;
             }
-            Ok(corners)
-        })
-        .collect();
-    for corners in detected? {
-        kd.corners.extend(corners);
+        };
+
+    if rayon::current_num_threads() > 2 && vacant.len() >= 32 {
+        let detected: Vec<Vec<Vector2<f64>>> = vacant
+            .into_par_iter()
+            .map(|(x, y)| {
+                let mut pixels = vec![0_u8; area];
+                let mut scores = vec![0_u8; area];
+                let mut corners = Vec::new();
+                detect_cell_into(x, y, &mut pixels, &mut scores, &mut corners);
+                corners
+            })
+            .collect();
+        for corners in detected {
+            kd.corners.extend(corners);
+        }
+    } else {
+        let mut pixels = vec![0_u8; area];
+        let mut scores = vec![0_u8; area];
+        for (x, y) in vacant {
+            detect_cell_into(x, y, &mut pixels, &mut scores, &mut kd.corners);
+        }
     }
     Ok(())
 }
