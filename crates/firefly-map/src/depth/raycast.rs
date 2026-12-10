@@ -1,5 +1,6 @@
 //! `raycast.cpp`: integer-cell direction, strict tie comparisons, end cell excluded.
 use crate::observed::EVIDENCE_PAGE_WORDS;
+#[cfg(test)]
 use nalgebra::Vector3;
 
 #[derive(Clone, Copy)]
@@ -21,11 +22,12 @@ pub(super) struct FrameRays {
     /// 4 KB L1 direct-mapped cache `(addr, slot)` covering >3 depth rows of
     /// duplicate pixels without touching bitmasks or hash table.
     l1_cache: [(u32, u32); L1_CACHE_LEN],
-    /// Separate per-512-cell-page bitmasks (8 `u64`s = 64 B per page).
+    /// Separate per-`4×4×4`-sub-brick bitmasks so every `8×8×8` brick (8 `u64`s = 64 B)
+    /// fits in one single cache line.
     pub(super) visited: Vec<u64>,
     endpoint: Vec<u64>,
     prob: Vec<u64>,
-    /// 1 bit per 512-voxel page (~864 B total, L1-resident).
+    /// 1 bit per `8×8×8` (512-voxel) brick (~864 B total, L1-resident).
     visited_page_mask: Vec<u64>,
     endpoint_brick_mask: Vec<u64>,
     prob_brick_mask: Vec<u64>,
@@ -35,6 +37,7 @@ pub(super) struct FrameRays {
     endpoint_votes: Vec<(u32, u32)>,
     /// Cold ray-start geometry written once on insertion and read once sequentially in DDA.
     endpoints: Vec<EndpointGeom>,
+    inv_lut: Vec<f64>,
     misses_saturate_at_free: bool,
     pub(super) updates: Vec<(usize, u32)>,
     pub(super) cell_count: usize,
@@ -44,11 +47,13 @@ pub(super) struct FrameRays {
 
 struct EndpointGeom {
     start: [f64; 3],
+    cell: [i32; 3],
+    local: [i32; 3],
     address: u32,
 }
 
 impl FrameRays {
-    pub(super) fn new(capacity: usize, misses_saturate_at_free: bool) -> Self {
+    pub(super) fn new(capacity: usize, max_dim: usize, misses_saturate_at_free: bool) -> Self {
         let words = capacity.div_ceil(64).next_multiple_of(EVIDENCE_PAGE_WORDS);
         let num_bricks = words / EVIDENCE_PAGE_WORDS;
         let brick_words = num_bricks.div_ceil(64);
@@ -66,6 +71,11 @@ impl FrameRays {
             if !num_bricks.is_multiple_of(64) {
                 prob_brick_mask[brick_words - 1] = (1_u64 << (num_bricks % 64)) - 1;
             }
+        }
+        let mut inv_lut = Vec::with_capacity(max_dim + 2);
+        inv_lut.push(f64::INFINITY);
+        for d in 1..=max_dim + 1 {
+            inv_lut.push(1.0 / (d as f64));
         }
         let table_len = (capacity.saturating_mul(2).next_power_of_two()).clamp(64, 16_384);
         let shift = 32 - table_len.trailing_zeros();
@@ -90,6 +100,7 @@ impl FrameRays {
             touched_endpoint_bricks: Vec::new(),
             endpoint_votes: Vec::new(),
             endpoints: Vec::new(),
+            inv_lut,
             misses_saturate_at_free,
             updates: Vec::new(),
             cell_count: 0,
@@ -290,7 +301,14 @@ impl FrameRays {
     }
 
     #[inline]
-    pub(super) fn endpoint(&mut self, address: usize, start: Vector3<f64>, hit: bool) {
+    pub(super) fn endpoint_at(
+        &mut self,
+        address: usize,
+        start: [f64; 3],
+        cell: [i32; 3],
+        local: [i32; 3],
+        hit: bool,
+    ) {
         if address == self.last_endpoint_addr {
             let votes = &mut self.endpoint_votes[self.last_endpoint_slot as usize];
             if hit {
@@ -341,7 +359,9 @@ impl FrameRays {
             let new_slot = u32::try_from(self.endpoints.len()).expect("map capacity fits i32");
             self.endpoint_votes.push((u32::from(hit), u32::from(!hit)));
             self.endpoints.push(EndpointGeom {
-                start: [start.x, start.y, start.z],
+                start,
+                cell,
+                local,
                 address: addr_u32,
             });
             self.table_insert(address, new_slot);
@@ -365,13 +385,232 @@ impl FrameRays {
         self.last_endpoint_slot = slot;
     }
 
+    #[cfg(test)]
+    pub(super) fn endpoint(&mut self, address: usize, start: Vector3<f64>, hit: bool) {
+        let cell = [
+            start.x.floor() as i32,
+            start.y.floor() as i32,
+            start.z.floor() as i32,
+        ];
+        self.endpoint_at(address, [start.x, start.y, start.z], cell, cell, hit);
+    }
+
+    /// 3D `8×8×8`-brick DDA with register-cached `4×4×4` sub-brick bitmasks and
+    /// brick-level `endpoint` / `prob` skip masks.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn trace_brick(
+        &mut self,
+        camera_cell: [i32; 3],
+        camera_address: usize,
+        size: [i32; 3],
+        bnx: usize,
+        bny: usize,
+    ) {
+        let sx = size[0];
+        let sy = size[1];
+        let sz = size[2];
+        let cam_word = camera_address >> 6;
+        let cam_mask_bit = 1_u64 << (camera_address & 63);
+        let n_endpoints = self.endpoints.len();
+        for i in 0..n_endpoints {
+            let end_address = self.endpoints[i].address as usize;
+            if end_address == camera_address {
+                // The reverse DDA excludes the camera cell, even for a zero-length ray.
+                self.first_visit(camera_address, i as u32);
+                continue;
+            }
+            self.endpoint_votes[i].1 += 1;
+            if !self.first_visit(end_address, i as u32) {
+                continue;
+            }
+            let start = self.endpoints[i].start;
+            let cell = self.endpoints[i].cell;
+            let [mut lx, mut ly, mut lz] = self.endpoints[i].local;
+            let dx = camera_cell[0] - cell[0];
+            let dy = camera_cell[1] - cell[1];
+            let dz = camera_cell[2] - cell[2];
+            let step_x = dx.signum();
+            let step_y = dy.signum();
+            let step_z = dz.signum();
+            let delta = [
+                self.inv_lut[dx.unsigned_abs() as usize],
+                self.inv_lut[dy.unsigned_abs() as usize],
+                self.inv_lut[dz.unsigned_abs() as usize],
+            ];
+            let mut next_t = [
+                intbound_fast(start[0], f64::from(cell[0]), dx, delta[0]),
+                intbound_fast(start[1], f64::from(cell[1]), dy, delta[1]),
+                intbound_fast(start[2], f64::from(cell[2]), dz, delta[2]),
+            ];
+
+            // Cache active `4×4×4` sub-brick words in registers across consecutive steps.
+            let mut word_idx = end_address >> 6;
+            let mut bit_pos = end_address & 63;
+            let mut orig_visited = self.visited[word_idx];
+            let mut cur_visited = orig_visited;
+            let init_brick = word_idx >> 3;
+            let init_word = init_brick >> 6;
+            let init_mask = 1_u64 << (init_brick & 63);
+            let cam_mask = if word_idx == cam_word {
+                cam_mask_bit
+            } else {
+                0
+            };
+            let mut stop_mask = cur_visited | cam_mask;
+            let mut cur_ep = if self.endpoint_brick_mask[init_word] & init_mask != 0 {
+                self.endpoint[word_idx] & !cam_mask
+            } else {
+                0
+            };
+            let mut cur_prob = if self.prob_brick_mask[init_word] & init_mask != 0 {
+                self.prob[word_idx]
+            } else {
+                0
+            };
+
+            loop {
+                let crossed_sub = if next_t[0] < next_t[1] {
+                    if next_t[0] < next_t[2] {
+                        next_t[0] += delta[0];
+                        let old = lx;
+                        lx += step_x;
+                        if ((old ^ lx) & !3) == 0 && lx != sx {
+                            bit_pos = (bit_pos as isize + step_x as isize) as usize;
+                            false
+                        } else {
+                            if lx == sx {
+                                lx = 0;
+                            } else if lx < 0 {
+                                lx = sx - 1;
+                            }
+                            true
+                        }
+                    } else {
+                        next_t[2] += delta[2];
+                        let old = lz;
+                        lz += step_z;
+                        if ((old ^ lz) & !3) == 0 && lz != sz {
+                            bit_pos = (bit_pos as isize + (step_z as isize) * 16) as usize;
+                            false
+                        } else {
+                            if lz == sz {
+                                lz = 0;
+                            } else if lz < 0 {
+                                lz = sz - 1;
+                            }
+                            true
+                        }
+                    }
+                } else if next_t[1] < next_t[2] {
+                    next_t[1] += delta[1];
+                    let old = ly;
+                    ly += step_y;
+                    if ((old ^ ly) & !3) == 0 && ly != sy {
+                        bit_pos = (bit_pos as isize + (step_y as isize) * 4) as usize;
+                        false
+                    } else {
+                        if ly == sy {
+                            ly = 0;
+                        } else if ly < 0 {
+                            ly = sy - 1;
+                        }
+                        true
+                    }
+                } else {
+                    next_t[2] += delta[2];
+                    let old = lz;
+                    lz += step_z;
+                    if ((old ^ lz) & !3) == 0 && lz != sz {
+                        bit_pos = (bit_pos as isize + (step_z as isize) * 16) as usize;
+                        false
+                    } else {
+                        if lz == sz {
+                            lz = 0;
+                        } else if lz < 0 {
+                            lz = sz - 1;
+                        }
+                        true
+                    }
+                };
+
+                if crossed_sub {
+                    if cur_visited != orig_visited {
+                        self.visited[word_idx] = cur_visited;
+                        let prev_brick = word_idx >> 3;
+                        let bword = &mut self.visited_page_mask[prev_brick >> 6];
+                        let bbit = 1_u64 << (prev_brick & 63);
+                        if *bword & bbit == 0 {
+                            *bword |= bbit;
+                            self.touched_visited_bricks.push(prev_brick as u32);
+                        }
+                    }
+                    let ux = lx as usize;
+                    let uy = ly as usize;
+                    let uz = lz as usize;
+                    let new_brick = ((uz >> 3) * bny + (uy >> 3)) * bnx + (ux >> 3);
+                    let sub = (uz & 4) | ((uy & 4) >> 1) | ((ux & 4) >> 2);
+                    word_idx = (new_brick << 3) | sub;
+                    bit_pos = ((uz & 3) << 4) | ((uy & 3) << 2) | (ux & 3);
+                    orig_visited = self.visited[word_idx];
+                    cur_visited = orig_visited;
+                    let bw = new_brick >> 6;
+                    let bb = 1_u64 << (new_brick & 63);
+                    let cm = if word_idx == cam_word {
+                        cam_mask_bit
+                    } else {
+                        0
+                    };
+                    stop_mask = cur_visited | cm;
+                    cur_ep = if self.endpoint_brick_mask[bw] & bb != 0 {
+                        self.endpoint[word_idx] & !cm
+                    } else {
+                        0
+                    };
+                    cur_prob = if self.prob_brick_mask[bw] & bb != 0 {
+                        self.prob[word_idx]
+                    } else {
+                        0
+                    };
+                }
+
+                let cell_bit = 1_u64 << bit_pos;
+                let ep_slot = if cur_ep & cell_bit != 0 {
+                    let a = (word_idx << 6) | bit_pos;
+                    let slot = self.table_get(a);
+                    self.endpoint_votes[slot as usize].1 += 1;
+                    slot
+                } else {
+                    EMPTY_ADDR
+                };
+                if stop_mask & cell_bit != 0 {
+                    if cur_visited != orig_visited {
+                        self.visited[word_idx] = cur_visited;
+                        let prev_brick = word_idx >> 3;
+                        let bword = &mut self.visited_page_mask[prev_brick >> 6];
+                        let bbit = 1_u64 << (prev_brick & 63);
+                        if *bword & bbit == 0 {
+                            *bword |= bbit;
+                            self.touched_visited_bricks.push(prev_brick as u32);
+                        }
+                    }
+                    break;
+                }
+                cur_visited |= cell_bit;
+                self.cell_count += 1;
+                if cur_prob & cell_bit != 0 {
+                    self.updates.push(((word_idx << 6) | bit_pos, ep_slot));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn trace(&mut self, camera: Vector3<f64>, address: impl Fn(Vector3<i32>) -> usize) {
         let camera_cell = camera.map(|v| v.floor() as i32);
         let camera_address = address(camera_cell);
         for i in 0..self.endpoints.len() {
             let end_address = self.endpoints[i].address as usize;
             if end_address == camera_address {
-                // The reverse DDA excludes the camera cell, even for a zero-length ray.
                 self.first_visit(camera_address, i as u32);
                 continue;
             }
@@ -417,12 +656,30 @@ impl FrameRays {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn is_endpoint(&self, address: usize) -> bool {
         self.endpoint[address >> 6] & (1_u64 << (address & 63)) != 0
     }
 }
 
+#[inline]
+fn intbound_fast(s: f64, cell_f: f64, ds: i32, inv_abs_ds: f64) -> f64 {
+    if ds == 0 {
+        return f64::INFINITY;
+    }
+    let frac = s - cell_f;
+    let rem = if ds > 0 {
+        if frac == 1.0 { 1.0 } else { 1.0 - frac }
+    } else if frac == 0.0 {
+        1.0
+    } else {
+        frac
+    };
+    rem * inv_abs_ds
+}
+
+#[cfg(test)]
 struct RayCaster {
     cell: Vector3<i32>,
     end: Vector3<i32>,
@@ -430,6 +687,8 @@ struct RayCaster {
     t_max: Vector3<f64>,
     t_delta: Vector3<f64>,
 }
+
+#[cfg(test)]
 fn intbound(s: f64, ds: f64) -> f64 {
     if ds < 0. {
         return intbound(-s, -ds);
@@ -437,6 +696,8 @@ fn intbound(s: f64, ds: f64) -> f64 {
     let s = (s.fract() + 1.).fract();
     (1. - s) / ds
 }
+
+#[cfg(test)]
 impl RayCaster {
     fn new(start: Vector3<f64>, end: Vector3<i32>) -> Self {
         let cell = start.map(|v| v.floor() as i32);
@@ -451,6 +712,8 @@ impl RayCaster {
         }
     }
 }
+
+#[cfg(test)]
 impl Iterator for RayCaster {
     type Item = Vector3<i32>;
     fn next(&mut self) -> Option<Self::Item> {

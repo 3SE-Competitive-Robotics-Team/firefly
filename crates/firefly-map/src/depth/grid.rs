@@ -100,6 +100,7 @@ impl GridMap {
         let misses_saturate_at_free = parameters.p_miss <= 0.5 && clamp_min_log < min_occupancy_log;
         // `initMap` camera-to-body rotation, before extrinsicCallback overrides it.
         let rotation = Matrix3::new(0., 0., 1., -1., 0., 0., 0., -1., 0.);
+        let max_dim = size.x.max(size.y).max(size.z) as usize;
         Ok(Self {
             collision_revision: 0,
             prob_hit_log: logit(parameters.p_hit),
@@ -119,7 +120,7 @@ impl GridMap {
             evidence: EvidenceBuffer::new(bcap),
             inflate: vec![0; inf_capacity],
             collision_bits: crate::grid::buffer::Buffer::new(0, inf_capacity.div_ceil(64)),
-            rays: FrameRays::new(bcap, misses_saturate_at_free),
+            rays: FrameRays::new(bcap, max_dim, misses_saturate_at_free),
             inflation_candidates: Vec::new(),
             projected: Vec::new(),
             u_dirs: Vec::new(),
@@ -405,35 +406,149 @@ impl GridMap {
     #[fastrace::trace]
     fn raycast_process(&mut self, measured_at: f64) {
         self.rays.clear();
-        let size = self.size;
-        let low = self.window.expect("rays require a current window").low();
+        let (camera_cell, camera_address) = self.collect_ray_endpoints();
+        self.rays.trace_brick(
+            camera_cell,
+            camera_address,
+            [self.size.x, self.size.y, self.size.z],
+            self.brick_dims[0],
+            self.brick_dims[1],
+        );
+        self.apply_ray_updates(camera_address, measured_at);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn collect_ray_endpoints(&mut self) -> ([i32; 3], usize) {
+        let sx = self.size.x;
+        let sy = self.size.y;
+        let sz = self.size.z;
+        let window = self.window.expect("rays require a current window");
+        let low_i64 = window.low();
+        let end_i64 = window.end();
+        let low = [
+            i32::try_from(low_i64[0]).expect("validated mapper coordinates fit i32"),
+            i32::try_from(low_i64[1]).expect("validated mapper coordinates fit i32"),
+            i32::try_from(low_i64[2]).expect("validated mapper coordinates fit i32"),
+        ];
         // Inside a window of one ring period each axis can wrap at most once.
-        let base = Index::from_fn(|i, _| {
-            let low = i32::try_from(low[i]).expect("validated mapper coordinates fit i32");
-            low - low.rem_euclid(size[i])
-        });
+        let base = [
+            low[0] - low[0].rem_euclid(sx),
+            low[1] - low[1].rem_euclid(sy),
+            low[2] - low[2].rem_euclid(sz),
+        ];
+        let r = self.parameters.resolution;
+        let res_inv = self.resolution_inv;
+        let min_pos = [
+            low_i64[0] as f64 * r,
+            low_i64[1] as f64 * r,
+            low_i64[2] as f64 * r,
+        ];
+        let max_pos = [
+            end_i64[0] as f64 * r,
+            end_i64[1] as f64 * r,
+            end_i64[2] as f64 * r,
+        ];
+        let cam = self.camera_position;
+        let min_delta = [min_pos[0] - cam.x, min_pos[1] - cam.y, min_pos[2] - cam.z];
+        let max_delta = [max_pos[0] - cam.x, max_pos[1] - cam.y, max_pos[2] - cam.z];
+        let r_eps = r * 1e-6;
         let bnx = self.brick_dims[0];
         let bny = self.brick_dims[1];
-        let address = |index: Index| {
-            let local = (index - base).zip_map(&size, |v, n| if v >= n { v - n } else { v });
-            brick_address(
-                [local.x as usize, local.y as usize, local.z as usize],
-                bnx,
-                bny,
+        let to_local_and_addr = |c: [i32; 3]| -> ([i32; 3], usize) {
+            let mut lx = c[0] - base[0];
+            if lx >= sx {
+                lx -= sx;
+            }
+            let mut ly = c[1] - base[1];
+            if ly >= sy {
+                ly -= sy;
+            }
+            let mut lz = c[2] - base[2];
+            if lz >= sz {
+                lz -= sz;
+            }
+            (
+                [lx, ly, lz],
+                brick_address([lx as usize, ly as usize, lz as usize], bnx, bny),
             )
         };
-        for i in 0..self.projected.len() {
-            let mut point = self.projected[i];
-            let occupied = self.is_in_buffer(point);
-            if !occupied {
-                point = self.closest_point_in_map(point);
+        let clip_to_map = |point: Vector3<f64>| -> ([f64; 3], [i32; 3]) {
+            let dx = point.x - cam.x;
+            let dy = point.y - cam.y;
+            let dz = point.z - cam.z;
+            let mut t = 1.0_f64;
+            if point.x >= max_pos[0] {
+                t = t.min(max_delta[0] / dx);
+            } else if point.x < min_pos[0] {
+                t = t.min(min_delta[0] / dx);
             }
-            let start = point / self.parameters.resolution;
-            self.rays
-                .endpoint(address(start.map(|v| v.floor() as i32)), start, occupied);
+            if point.y >= max_pos[1] {
+                t = t.min(max_delta[1] / dy);
+            } else if point.y < min_pos[1] {
+                t = t.min(min_delta[1] / dy);
+            }
+            if point.z >= max_pos[2] {
+                t = t.min(max_delta[2] / dz);
+            } else if point.z < min_pos[2] {
+                t = t.min(min_delta[2] / dz);
+            }
+            let amax = dx.abs().max(dy.abs()).max(dz.abs());
+            let nudge = r_eps / amax;
+            let scale = (t - nudge).max(0.0);
+            let s = [
+                (cam.x + dx * scale) * res_inv,
+                (cam.y + dy * scale) * res_inv,
+                (cam.z + dz * scale) * res_inv,
+            ];
+            let c = [
+                s[0].floor() as i32,
+                s[1].floor() as i32,
+                s[2].floor() as i32,
+            ];
+            (s, c)
+        };
+        for i in 0..self.projected.len() {
+            let point = self.projected[i];
+            let (start, cell, occupied) = if point.x >= min_pos[0]
+                && point.x < max_pos[0]
+                && point.y >= min_pos[1]
+                && point.y < max_pos[1]
+                && point.z >= min_pos[2]
+                && point.z < max_pos[2]
+            {
+                let s = [point.x * res_inv, point.y * res_inv, point.z * res_inv];
+                let c = [
+                    s[0].floor() as i32,
+                    s[1].floor() as i32,
+                    s[2].floor() as i32,
+                ];
+                if (c[0].wrapping_sub(low[0]) as u32) < (sx as u32)
+                    && (c[1].wrapping_sub(low[1]) as u32) < (sy as u32)
+                    && (c[2].wrapping_sub(low[2]) as u32) < (sz as u32)
+                {
+                    (s, c, true)
+                } else {
+                    let (s, c) = clip_to_map(point);
+                    (s, c, false)
+                }
+            } else {
+                let (s, c) = clip_to_map(point);
+                (s, c, false)
+            };
+            let (local, addr) = to_local_and_addr(cell);
+            self.rays.endpoint_at(addr, start, cell, local, occupied);
         }
-        self.rays
-            .trace(self.camera_position / self.parameters.resolution, address);
+        let cam_s = [cam.x * res_inv, cam.y * res_inv, cam.z * res_inv];
+        let camera_cell = [
+            cam_s[0].floor() as i32,
+            cam_s[1].floor() as i32,
+            cam_s[2].floor() as i32,
+        ];
+        let (_, camera_address) = to_local_and_addr(camera_cell);
+        (camera_cell, camera_address)
+    }
+
+    fn apply_ray_updates(&mut self, camera_address: usize, measured_at: f64) {
         self.inflation_candidates.clear();
         let check_expiry = self
             .parameters
@@ -475,11 +590,8 @@ impl GridMap {
         }
         // Rays start at the sensor, but upstream's reverse iterator excludes that
         // cell. Retain this free-space evidence separately from its probability votes.
-        if !self.projected.is_empty() {
-            let address = self.address(self.position_to_index(self.camera_position));
-            if self.occupancy[address] < self.min_occupancy_log {
-                self.rays.mark_visited(address);
-            }
+        if !self.projected.is_empty() && self.occupancy[camera_address] < self.min_occupancy_log {
+            self.rays.mark_visited(camera_address);
         }
         self.evidence.mark_free_pages(
             self.rays.visited_page_mask(),
