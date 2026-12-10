@@ -344,7 +344,7 @@ impl<'a> ObstacleScanner<'a> {
             let span = segment_ids[i];
             let (in_pt, out_pt) = (points[span.end], points[span.start]);
             match astar.search(self.map, in_pt, out_pt) {
-                Ok(p) => paths.push(p.points().to_vec()),
+                Ok(p) => paths.push(p.into_points()),
                 Err(_) if i + 1 < segment_ids.len() => {
                     segment_ids[i].end = segment_ids[i + 1].end;
                     segment_ids.remove(i + 1);
@@ -382,7 +382,7 @@ impl<'a> ObstacleScanner<'a> {
             let span = segment_ids[i];
             let (in_pt, out_pt) = (points[span.end], points[span.start]);
             match astar.search(self.map, in_pt, out_pt) {
-                Ok(p) => paths.push(p.points().to_vec()),
+                Ok(p) => paths.push(p.into_points()),
                 Err(_) if i + 1 < segment_ids.len() => {
                     segment_ids[i].end = segment_ids[i + 1].end;
                     segment_ids.remove(i + 1);
