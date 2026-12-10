@@ -563,101 +563,89 @@ impl Planner {
     }
 
     #[allow(clippy::many_single_char_names)]
-    /// 单段最大速度（对照 `poly_traj_utils.hpp:165`）。
+    /// 单段最大速度（对照 `poly_traj_utils.hpp:165`），栈数组零堆分配。
     fn piece_max_vel(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // 归一化速度系数：nVel = T·vel(T·u)，u ∈ [0,1]
-        // vel(Tu)=c1+2c2 Tu+3c3 T²u²+4c4 T³u³+5c5 T⁴u⁴
-        // nVel(u)=c1T+2c2T²u+3c3T³u²+4c4T⁴u³+5c5T⁵u⁴，降幂 [5c5T⁵,4c4T⁴,3c3T³,2c2T²,c1T]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t2 * t2;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 9];
         for dim in 0..3 {
-            let c1 = coeffs[(base + 1, dim)];
-            let c2 = coeffs[(base + 2, dim)];
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let nv = vec![
-                5.0 * c5 * t5,
-                4.0 * c4 * t4,
-                3.0 * c3 * t3,
-                2.0 * c2 * t2,
-                c1 * t,
+            let col = &data[dim * nrows + base..][..6];
+            let nv = [
+                5.0 * col[5] * t5,
+                4.0 * col[4] * t4,
+                3.0 * col[3] * t3,
+                2.0 * col[2] * t2,
+                col[1] * t,
             ];
-            let sq = root_finder::poly_sqr(&nv);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            for i in 0..5 {
+                coeff[2 * i] += nv[i] * nv[i];
+                for j in (i + 1)..5 {
+                    coeff[i + j] += 2.0 * nv[i] * nv[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.velocity.norm())
     }
 
     #[allow(clippy::many_single_char_names)]
-    /// 单段最大加速度（对照 `poly_traj_utils.hpp:263`，但保留全程驻点求根而非仅端点）。
+    /// 单段最大加速度（对照 `poly_traj_utils.hpp:263`），栈数组零堆分配。
     fn piece_max_acc(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // nAcc = T²·acc(Tu) = 2c2T²+6c3T³u+12c4T⁴u²+20c5T⁵u³，降幂 [20c5T⁵,12c4T⁴,6c3T³,2c2T²]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t2 * t2;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 7];
         for dim in 0..3 {
-            let c2 = coeffs[(base + 2, dim)];
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let na = vec![20.0 * c5 * t5, 12.0 * c4 * t4, 6.0 * c3 * t3, 2.0 * c2 * t2];
-            let sq = root_finder::poly_sqr(&na);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            let col = &data[dim * nrows + base..][..6];
+            let na = [
+                20.0 * col[5] * t5,
+                12.0 * col[4] * t4,
+                6.0 * col[3] * t3,
+                2.0 * col[2] * t2,
+            ];
+            for i in 0..4 {
+                coeff[2 * i] += na[i] * na[i];
+                for j in (i + 1)..4 {
+                    coeff[i + j] += 2.0 * na[i] * na[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.acceleration.norm())
     }
 
     #[allow(clippy::many_single_char_names)]
     fn piece_max_jerk(traj: &Trajectory, piece: usize, dur: f64) -> f64 {
-        // nJer = T³·jer(Tu)=6c3T³+24c4T⁴u+60c5T⁵u²，降幂 [60c5T⁵,24c4T⁴,6c3T³]
         let coeffs = traj.coefficients();
+        let nrows = coeffs.nrows();
+        let data = coeffs.as_slice();
         let base = piece * 6;
-        let mut coeff_sum: Option<Vec<f64>> = None;
+        let t = dur;
+        let t3 = t * t * t;
+        let t4 = t3 * t;
+        let t5 = t4 * t;
+        let mut coeff = [0.0_f64; 5];
         for dim in 0..3 {
-            let c3 = coeffs[(base + 3, dim)];
-            let c4 = coeffs[(base + 4, dim)];
-            let c5 = coeffs[(base + 5, dim)];
-            let t = dur;
-            let t3 = t * t * t;
-            let t4 = t3 * t;
-            let t5 = t4 * t;
-            let nj = vec![60.0 * c5 * t5, 24.0 * c4 * t4, 6.0 * c3 * t3];
-            let sq = root_finder::poly_sqr(&nj);
-            if let Some(sum) = coeff_sum.as_mut() {
-                for (i, v) in sq.iter().enumerate() {
-                    sum[i] += v;
+            let col = &data[dim * nrows + base..][..6];
+            let nj = [60.0 * col[5] * t5, 24.0 * col[4] * t4, 6.0 * col[3] * t3];
+            for i in 0..3 {
+                coeff[2 * i] += nj[i] * nj[i];
+                for j in (i + 1)..3 {
+                    coeff[i + j] += 2.0 * nj[i] * nj[j];
                 }
-            } else {
-                coeff_sum = Some(sq);
             }
         }
-        let coeff = coeff_sum.unwrap_or_default();
         Self::max_from_squared_poly(traj, piece, dur, &coeff, |s| s.jerk.norm())
     }
 
@@ -682,11 +670,15 @@ impl Planner {
             return eval(traj.eval_piece(piece, 0.0));
         }
         let n = coeff.len();
-        let mut deriv = Vec::with_capacity(n - 1);
+        assert!(n <= 9, "squared polynomial degree exceeds stack buffer");
+        let mut deriv_buf = [0.0_f64; 8];
+        let deriv = &mut deriv_buf[..n - 1];
+        let mut norm_sq = 0.0;
         for i in 0..n - 1 {
-            deriv.push(coeff[i] * (n - 1 - i) as f64);
+            let d = coeff[i] * (n - 1 - i) as f64;
+            deriv[i] = d;
+            norm_sq += d * d;
         }
-        let norm_sq: f64 = deriv.iter().map(|x| x * x).sum();
         if norm_sq < DBL_EPSILON {
             let a = eval(traj.eval_piece(piece, 0.0));
             let b = eval(traj.eval_piece(piece, dur));
@@ -697,42 +689,31 @@ impl Planner {
         let mut l = -0.0625_f64;
         let mut r = 1.0625_f64;
         for _ in 0..20 {
-            if root_finder::poly_val(&deriv, l, true).abs() < DBL_EPSILON {
+            if root_finder::poly_val(deriv, l, true).abs() < DBL_EPSILON {
                 l *= 0.5;
             } else {
                 break;
             }
         }
         for _ in 0..20 {
-            if root_finder::poly_val(&deriv, r, true).abs() < DBL_EPSILON {
+            if root_finder::poly_val(deriv, r, true).abs() < DBL_EPSILON {
                 r = f64::midpoint(r, 1.0);
             } else {
                 break;
             }
         }
-        let mut candidates = root_finder::solve_polynomial(&deriv, l, r, tol);
-        candidates.insert(crate::root_finder::OrderedF64(0.0));
-        candidates.insert(crate::root_finder::OrderedF64(1.0));
-        let mut max_val: f64 = 0.0;
-        let mut first = true;
+        let candidates = root_finder::solve_polynomial(deriv, l, r, tol);
+        let mut max_val = eval(traj.eval_piece(piece, 0.0)).max(eval(traj.eval_piece(piece, dur)));
         for c in candidates {
             let u = c.0;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let v = eval(traj.eval_piece(piece, u * dur));
-            if first || v > max_val {
-                max_val = v;
-                first = false;
+            if (0.0..=1.0).contains(&u) {
+                let v = eval(traj.eval_piece(piece, u * dur));
+                if v > max_val {
+                    max_val = v;
+                }
             }
         }
-        if first {
-            let a = eval(traj.eval_piece(piece, 0.0));
-            let b = eval(traj.eval_piece(piece, dur));
-            a.max(b)
-        } else {
-            max_val
-        }
+        max_val
     }
 
     #[allow(clippy::too_many_arguments)]
