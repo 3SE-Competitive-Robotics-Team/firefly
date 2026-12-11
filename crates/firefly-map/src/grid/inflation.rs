@@ -74,6 +74,11 @@ impl GridMap {
         ];
         let stride_x = self.inf_dims[1] * self.inf_dims[2];
         let stride_y = self.inf_dims[2];
+        let has_external = self.collision.is_some() || self.field.is_some();
+        let wall_mask = u32::from(wall_blocked[0])
+            | (u32::from(wall_blocked[1]) << 1)
+            | (u32::from(wall_blocked[2]) << 2);
+        let z_valid_mask = u32::from(center[2] > 0) | 2 | (u32::from(center[2] + 1 < dims[2]) << 2);
         let mut out = 0u32;
         for di in -1i32..=1 {
             let nx = center[0] as i32 + di;
@@ -81,29 +86,30 @@ impl GridMap {
                 continue;
             }
             let plane = sx[(di + 1) as usize] * stride_x;
+            let gx = g[0] + i64::from(di);
             for dj in -1i32..=1 {
                 let ny = center[1] as i32 + dj;
                 if ny < 0 || ny >= dims[1] as i32 {
                     continue;
                 }
                 let row = plane + sy[(dj + 1) as usize] * stride_y;
-                for dk in -1i32..=1 {
-                    let nz = center[2] as i32 + dk;
-                    if nz < 0 || nz >= dims[2] as i32 {
-                        continue;
-                    }
-                    let index = ((di + 1) * 3 + (dj + 1)) as usize * 3 + (dk + 1) as usize;
-                    if wall_blocked[(dk + 1) as usize]
-                        || self.external_blocked([
-                            g[0] + i64::from(di),
-                            g[1] + i64::from(dj),
-                            g[2] + i64::from(dk),
-                        ])
-                        || self.inflate[row + sz[(dk + 1) as usize]] > 0
-                    {
-                        out |= 1 << index;
+                let dir_base = ((di + 1) * 3 + (dj + 1)) as usize * 3;
+                let mut col_mask = wall_mask
+                    | self
+                        .inflate
+                        .nonzero_triple(row + sz[0], row + sz[1], row + sz[2]);
+                if has_external {
+                    let gy = g[1] + i64::from(dj);
+                    let mut rem = z_valid_mask & !col_mask;
+                    while rem != 0 {
+                        let slot = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        if self.external_blocked([gx, gy, g[2] + slot as i64 - 1]) {
+                            col_mask |= 1 << slot;
+                        }
                     }
                 }
+                out |= (col_mask & z_valid_mask) << dir_base;
             }
         }
         out
