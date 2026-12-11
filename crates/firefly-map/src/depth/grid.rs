@@ -3,7 +3,10 @@ use super::{
     config::{DepthSampling, invalid, logit},
     raycast::FrameRays,
 };
-use crate::{Evidence, ObservedSpace, VoxelBox, observed::EvidenceBuffer};
+use crate::{
+    Evidence, ObservedSpace, VoxelBox,
+    observed::{EvidenceBuffer, brick_address, brick_capacity, brick_dims},
+};
 use firefly_error::Result;
 use nalgebra::{Isometry3, Matrix3, Vector3};
 use std::time::{Duration, Instant};
@@ -20,6 +23,7 @@ pub(super) struct GridMap {
     parameters: MappingParameters,
     resolution_inv: f64,
     size: Index,
+    brick_dims: [usize; 3],
     inf_size: Index,
     inf_grid: i32,
     window: Option<VoxelBox>,
@@ -87,8 +91,10 @@ impl GridMap {
         let size = half_range * 2;
         let inf_grid = inf_grid as i32;
         let inf_size = size + Index::repeat(2 * inf_grid);
-        let capacity = Self::capacity(size)?;
+        let _capacity = Self::capacity(size)?;
         let inf_capacity = Self::capacity(inf_size)?;
+        let bdims = brick_dims([size.x as usize, size.y as usize, size.z as usize]);
+        let bcap = brick_capacity([size.x as usize, size.y as usize, size.z as usize]);
         let clamp_min_log = logit(parameters.p_min);
         let min_occupancy_log = logit(parameters.p_occ);
         let misses_saturate_at_free = parameters.p_miss <= 0.5 && clamp_min_log < min_occupancy_log;
@@ -104,15 +110,16 @@ impl GridMap {
             parameters,
             resolution_inv,
             size,
+            brick_dims: bdims,
             inf_size,
             inf_grid,
             window: None,
             inf_window: None,
-            occupancy: vec![clamp_min_log; capacity],
-            evidence: EvidenceBuffer::new(capacity),
+            occupancy: vec![clamp_min_log; bcap],
+            evidence: EvidenceBuffer::new(bcap),
             inflate: vec![0; inf_capacity],
             collision_bits: crate::grid::buffer::Buffer::new(0, inf_capacity.div_ceil(64)),
-            rays: FrameRays::new(capacity, misses_saturate_at_free),
+            rays: FrameRays::new(bcap, misses_saturate_at_free),
             inflation_candidates: Vec::new(),
             projected: Vec::new(),
             u_dirs: Vec::new(),
@@ -405,9 +412,15 @@ impl GridMap {
             let low = i32::try_from(low[i]).expect("validated mapper coordinates fit i32");
             low - low.rem_euclid(size[i])
         });
+        let bnx = self.brick_dims[0];
+        let bny = self.brick_dims[1];
         let address = |index: Index| {
             let local = (index - base).zip_map(&size, |v, n| if v >= n { v - n } else { v });
-            ((local.z * size.y + local.y) * size.x + local.x) as usize
+            brick_address(
+                [local.x as usize, local.y as usize, local.z as usize],
+                bnx,
+                bny,
+            )
         };
         for i in 0..self.projected.len() {
             let mut point = self.projected[i];
@@ -468,9 +481,11 @@ impl GridMap {
                 self.rays.mark_visited(address);
             }
         }
-        let active_words = self.occupancy.len().div_ceil(64);
-        self.evidence
-            .mark_free(&self.rays.visited[..active_words], measured_at);
+        self.evidence.mark_free_pages(
+            self.rays.visited_page_mask(),
+            &self.rays.visited,
+            measured_at,
+        );
     }
 
     #[fastrace::trace]
@@ -746,8 +761,21 @@ impl GridMap {
     /// Raw C++ ring-buffer layout; use `buffer_index` to locate a world point.
     #[must_use]
     #[cfg(test)]
-    pub(super) fn occupancy_buffer(&self) -> &[f64] {
-        &self.occupancy
+    pub(super) fn occupancy_buffer(&self) -> Vec<f64> {
+        let sx = self.size.x as usize;
+        let sy = self.size.y as usize;
+        let sz = self.size.z as usize;
+        let bnx = self.brick_dims[0];
+        let bny = self.brick_dims[1];
+        let mut out = Vec::with_capacity(sx * sy * sz);
+        for lz in 0..sz {
+            for ly in 0..sy {
+                for lx in 0..sx {
+                    out.push(self.occupancy[brick_address([lx, ly, lz], bnx, bny)]);
+                }
+            }
+        }
+        out
     }
 
     /// Immutable evidence from real rays, retaining each voxel's measurement time.
@@ -780,7 +808,7 @@ impl GridMap {
     #[cfg(test)]
     pub(super) fn buffer_index(&self, position: Vector3<f64>) -> Option<usize> {
         self.is_in_buffer(position)
-            .then(|| self.address(self.position_to_index(position)))
+            .then(|| self.linear_address(self.position_to_index(position)))
     }
     /// Integer bounds are inclusive, matching `ringbuffer_*bound3i_`.
     #[must_use]

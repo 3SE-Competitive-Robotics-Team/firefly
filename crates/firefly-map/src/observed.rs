@@ -46,6 +46,38 @@ const OCCUPIED_BIT_16: u16 = 1 << 15;
 const STAMP_MASK_16: u16 = !OCCUPIED_BIT_16;
 const MAX_COMPACT_STAMPS: usize = STAMP_MASK_16 as usize;
 
+/// Number of `8×8×8` 3D bricks along each axis for a ring buffer of `dims`.
+#[inline]
+#[must_use]
+pub(crate) const fn brick_dims(dims: [usize; 3]) -> [usize; 3] {
+    [
+        dims[0].div_ceil(8),
+        dims[1].div_ceil(8),
+        dims[2].div_ceil(8),
+    ]
+}
+
+/// Total padded slot capacity (`bnx * bny * bnz * 512`) for `8×8×8` brick storage.
+#[inline]
+#[must_use]
+pub(crate) const fn brick_capacity(dims: [usize; 3]) -> usize {
+    let [bx, by, bz] = brick_dims(dims);
+    bx * by * bz * EVIDENCE_PAGE_LEN
+}
+
+/// Map local ring coordinates `(lx, ly, lz)` to a 3D brick address:
+/// - `addr >> 9` = `8×8×8` brick (1 KB `EvidenceBuffer` page)
+/// - `addr >> 6` = `4×4×4` sub-brick (`u64` bitmask word)
+/// - `addr & 63` = voxel bit inside the `4×4×4` sub-brick
+#[inline]
+#[must_use]
+pub(crate) const fn brick_address(local: [usize; 3], bnx: usize, bny: usize) -> usize {
+    let brick = ((local[2] >> 3) * bny + (local[1] >> 3)) * bnx + (local[0] >> 3);
+    let sub = (local[2] & 4) | ((local[1] & 4) >> 1) | ((local[0] & 4) >> 2);
+    let bit = ((local[2] & 3) << 4) | ((local[1] & 3) << 2) | (local[0] & 3);
+    (brick << 9) | (sub << 6) | bit
+}
+
 #[derive(Clone, Debug)]
 struct Page16 {
     data: [u16; EVIDENCE_PAGE_LEN],
@@ -221,20 +253,13 @@ impl CompactEvidence {
     }
 
     #[cfg(feature = "depth")]
-    fn fill_masked(&mut self, mask: &[u64], code: u16) {
-        let total_pages = self.len.div_ceil(EVIDENCE_PAGE_LEN);
+    fn fill_masked_pages(&mut self, page_mask: &[u64], visited: &[u64], code: u16) {
         let mut full_page: Option<Arc<Page16>> = None;
         let mut dir_mut: Option<&mut Vec<Arc<Chunk16>>> = None;
-        for page_idx in 0..total_pages {
-            let base_word = page_idx * EVIDENCE_PAGE_WORDS;
-            let end_word = (base_word + EVIDENCE_PAGE_WORDS).min(mask.len());
-            let words = &mask[base_word..end_word];
-            let any = words.iter().fold(0_u64, |acc, &w| acc | w);
-            if any == 0 {
+        for (chunk_idx, &chunk_bits) in page_mask.iter().enumerate() {
+            if chunk_bits == 0 {
                 continue;
             }
-            let chunk_idx = page_idx / EVIDENCE_CHUNK_PAGES;
-            let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
             let dir = if let Some(ref mut d) = dir_mut {
                 &mut **d
             } else {
@@ -242,35 +267,65 @@ impl CompactEvidence {
                 dir_mut = Some(d);
                 dir_mut.as_deref_mut().expect("just set")
             };
-            let chunk = Arc::make_mut(&mut dir[chunk_idx]);
-            chunk.non_zero_pages |= 1_u64 << local_p;
-            if words.len() == EVIDENCE_PAGE_WORDS
-                && words.iter().all(|&w| w == u64::MAX)
-                && (page_idx + 1) * EVIDENCE_PAGE_LEN <= self.len
-            {
-                let shared = full_page.get_or_insert_with(|| {
-                    Arc::new(Page16 {
-                        data: [code; EVIDENCE_PAGE_LEN],
-                        uniform: Some(code),
-                    })
-                });
-                chunk.pages[local_p] = Arc::clone(shared);
-                continue;
-            }
-            let page = Arc::make_mut(&mut chunk.pages[local_p]);
-            page.uniform = None;
-            let (groups, _) = page.data.as_chunks_mut::<64>();
-            for (cells, &w) in groups.iter_mut().zip(words) {
-                if w == 0 {
+            let mut slot_mut: Option<&mut Chunk16> = None;
+            let mut bits = chunk_bits;
+            while bits != 0 {
+                let local_p = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base_word = (chunk_idx * EVIDENCE_CHUNK_PAGES + local_p) * EVIDENCE_PAGE_WORDS;
+                let words = &visited[base_word..base_word + EVIDENCE_PAGE_WORDS];
+                let any = words[0]
+                    | words[1]
+                    | words[2]
+                    | words[3]
+                    | words[4]
+                    | words[5]
+                    | words[6]
+                    | words[7];
+                if any == 0 {
                     continue;
                 }
-                if w == u64::MAX {
-                    cells.fill(code);
+                let chunk = if let Some(ref mut c) = slot_mut {
+                    &mut **c
                 } else {
-                    let mut selected = w;
-                    while selected != 0 {
-                        cells[selected.trailing_zeros() as usize] = code;
-                        selected &= selected - 1;
+                    let c = Arc::make_mut(&mut dir[chunk_idx]);
+                    slot_mut = Some(c);
+                    slot_mut.as_deref_mut().expect("just set")
+                };
+                chunk.non_zero_pages |= 1_u64 << local_p;
+                let all = words[0]
+                    & words[1]
+                    & words[2]
+                    & words[3]
+                    & words[4]
+                    & words[5]
+                    & words[6]
+                    & words[7];
+                if all == u64::MAX {
+                    let shared = full_page.get_or_insert_with(|| {
+                        Arc::new(Page16 {
+                            data: [code; EVIDENCE_PAGE_LEN],
+                            uniform: Some(code),
+                        })
+                    });
+                    chunk.pages[local_p] = Arc::clone(shared);
+                    continue;
+                }
+                let page = Arc::make_mut(&mut chunk.pages[local_p]);
+                page.uniform = None;
+                let (groups, _) = page.data.as_chunks_mut::<64>();
+                for (cells, &w) in groups.iter_mut().zip(words) {
+                    if w == 0 {
+                        continue;
+                    }
+                    if w == u64::MAX {
+                        cells.fill(code);
+                    } else {
+                        let mut selected = w;
+                        while selected != 0 {
+                            cells[selected.trailing_zeros() as usize] = code;
+                            selected &= selected - 1;
+                        }
                     }
                 }
             }
@@ -278,42 +333,74 @@ impl CompactEvidence {
     }
 
     #[cfg(feature = "depth")]
-    fn clear_range(&mut self, start: usize, end: usize) {
-        if start >= end {
+    #[inline]
+    fn brick_is_non_zero(&self, brick_id: usize) -> bool {
+        let chunk_idx = brick_id / EVIDENCE_CHUNK_PAGES;
+        let local_p = brick_id % EVIDENCE_CHUNK_PAGES;
+        self.chunks[chunk_idx].non_zero_pages & (1_u64 << local_p) != 0
+    }
+
+    #[cfg(feature = "depth")]
+    fn clear_brick(&mut self, brick_id: usize) {
+        let chunk_idx = brick_id / EVIDENCE_CHUNK_PAGES;
+        let local_p = brick_id % EVIDENCE_CHUNK_PAGES;
+        let bit = 1_u64 << local_p;
+        if self.chunks[chunk_idx].non_zero_pages & bit == 0 {
             return;
         }
-        let first_page = start / EVIDENCE_PAGE_LEN;
-        let last_page = (end - 1) / EVIDENCE_PAGE_LEN;
-        for page_idx in first_page..=last_page {
-            let chunk_idx = page_idx / EVIDENCE_CHUNK_PAGES;
-            let local_p = page_idx % EVIDENCE_CHUNK_PAGES;
-            let bit = 1_u64 << local_p;
-            if self.chunks[chunk_idx].non_zero_pages & bit == 0 {
-                continue;
+        let chunks = Arc::make_mut(&mut self.chunks);
+        let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
+        if let Some(page) = Arc::get_mut(&mut chunk.pages[local_p]) {
+            page.data.fill(0);
+            page.uniform = Some(0);
+        } else {
+            chunk.pages[local_p] = Arc::clone(&self.zero_page);
+        }
+        chunk.non_zero_pages &= !bit;
+    }
+
+    #[cfg(feature = "depth")]
+    fn clear_brick_masked(&mut self, brick_id: usize, mask: &[u64; EVIDENCE_PAGE_WORDS]) {
+        let chunk_idx = brick_id / EVIDENCE_CHUNK_PAGES;
+        let local_p = brick_id % EVIDENCE_CHUNK_PAGES;
+        let bit = 1_u64 << local_p;
+        let chunk_ref = &self.chunks[chunk_idx];
+        if chunk_ref.non_zero_pages & bit == 0 {
+            return;
+        }
+        let page_ref = &chunk_ref.pages[local_p];
+        if page_ref.uniform == Some(0) {
+            return;
+        }
+        let mut needs_clear = false;
+        let (groups, _) = page_ref.data.as_chunks::<64>();
+        'scan: for (cells, &m) in groups.iter().zip(mask) {
+            let mut bits = m;
+            while bits != 0 {
+                if cells[bits.trailing_zeros() as usize] != 0 {
+                    needs_clear = true;
+                    break 'scan;
+                }
+                bits &= bits - 1;
             }
-            let page_start = page_idx * EVIDENCE_PAGE_LEN;
-            let lo = start.saturating_sub(page_start);
-            let hi = (end - page_start).min(EVIDENCE_PAGE_LEN);
-            if lo == 0 && hi == EVIDENCE_PAGE_LEN {
-                let chunks = Arc::make_mut(&mut self.chunks);
-                let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
-                if let Some(page) = Arc::get_mut(&mut chunk.pages[local_p]) {
-                    page.data.fill(0);
-                    page.uniform = Some(0);
-                } else {
-                    chunk.pages[local_p] = Arc::clone(&self.zero_page);
-                }
-                chunk.non_zero_pages &= !bit;
+        }
+        if !needs_clear {
+            return;
+        }
+        let chunks = Arc::make_mut(&mut self.chunks);
+        let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
+        let page = Arc::make_mut(&mut chunk.pages[local_p]);
+        page.uniform = None;
+        let (groups, _) = page.data.as_chunks_mut::<64>();
+        for (cells, &m) in groups.iter_mut().zip(mask) {
+            if m == u64::MAX {
+                cells.fill(0);
             } else {
-                let page_ref = &self.chunks[chunk_idx].pages[local_p];
-                if page_ref.data[lo..hi].iter().all(|&c| c == 0) {
-                    continue;
+                let mut bits = m;
+                while bits != 0 {
+                    cells[bits.trailing_zeros() as usize] = 0;
+                    bits &= bits - 1;
                 }
-                let chunks = Arc::make_mut(&mut self.chunks);
-                let chunk = Arc::make_mut(&mut chunks[chunk_idx]);
-                let page = Arc::make_mut(&mut chunk.pages[local_p]);
-                page.data[lo..hi].fill(0);
-                page.uniform = None;
             }
         }
     }
@@ -409,19 +496,19 @@ impl EvidenceBuffer {
     }
 
     #[cfg(feature = "depth")]
-    pub(crate) fn mark_free(&mut self, mask: &[u64], measured_at: f64) {
+    pub(crate) fn mark_free_pages(&mut self, page_mask: &[u64], visited: &[u64], measured_at: f64) {
         match &mut self.0 {
             EvidenceStorage::Compact(compact) => {
                 if let Some(id) = compact.intern(measured_at) {
-                    compact.fill_masked(mask, id);
+                    compact.fill_masked_pages(page_mask, visited, id);
                 } else {
                     let mut wide = compact.to_wide();
-                    wide.fill_masked(mask, Some(pack(measured_at, 0)));
+                    wide.fill_masked(visited, Some(pack(measured_at, 0)));
                     self.0 = EvidenceStorage::Wide(wide);
                 }
             }
             EvidenceStorage::Wide(wide) => {
-                wide.fill_masked(mask, Some(pack(measured_at, 0)));
+                wide.fill_masked(visited, Some(pack(measured_at, 0)));
             }
         }
     }
@@ -467,29 +554,65 @@ impl EvidenceBuffer {
     }
 
     #[cfg(feature = "depth")]
-    pub(crate) fn clear_range(&mut self, start: usize, end: usize) {
-        match &mut self.0 {
-            EvidenceStorage::Compact(compact) => compact.clear_range(start, end),
-            EvidenceStorage::Wide(wide) => wide.fill_range(start, end, None),
+    #[inline]
+    pub(crate) fn brick_is_non_zero(&self, brick_id: usize) -> bool {
+        match &self.0 {
+            EvidenceStorage::Compact(compact) => compact.brick_is_non_zero(brick_id),
+            EvidenceStorage::Wide(_) => true,
         }
     }
 
-    /// Capture x-fastest ring data anchored on global multiples of the dimensions.
+    #[cfg(feature = "depth")]
+    pub(crate) fn clear_brick(&mut self, brick_id: usize) {
+        match &mut self.0 {
+            EvidenceStorage::Compact(compact) => compact.clear_brick(brick_id),
+            EvidenceStorage::Wide(wide) => {
+                let start = brick_id * EVIDENCE_PAGE_LEN;
+                wide.fill_range(start, start + EVIDENCE_PAGE_LEN, None);
+            }
+        }
+    }
+
+    #[cfg(feature = "depth")]
+    pub(crate) fn clear_brick_masked(
+        &mut self,
+        brick_id: usize,
+        mask: &[u64; EVIDENCE_PAGE_WORDS],
+    ) {
+        match &mut self.0 {
+            EvidenceStorage::Compact(compact) => compact.clear_brick_masked(brick_id, mask),
+            EvidenceStorage::Wide(wide) => {
+                let base = brick_id * EVIDENCE_PAGE_LEN;
+                for (w, &m) in mask.iter().enumerate() {
+                    let mut bits = m;
+                    while bits != 0 {
+                        let idx = base + w * 64 + bits.trailing_zeros() as usize;
+                        if wide[idx].is_some() {
+                            wide[idx] = None;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Capture brick-indexed ring data anchored on global multiples of the dimensions.
     /// # Panics
     /// The dimensions must match the buffer and the metric resolution must be positive.
     #[must_use]
     pub(crate) fn snapshot(&self, resolution: f64, bounds: VoxelBox) -> ObservedSpace {
         let dims = bounds.dimensions();
         assert!(resolution.is_finite() && resolution > 0.);
-        assert_eq!(
-            dims.into_iter()
-                .try_fold(1usize, |len, n| len.checked_mul(usize::try_from(n).ok()?)),
-            Some(self.len())
-        );
+        let dims_usize: [usize; 3] = dims.map(|n| usize::try_from(n).expect("positive bounds"));
+        assert_eq!(brick_capacity(dims_usize), self.len());
+        let bdims = brick_dims(dims_usize);
         ObservedSpace {
             resolution,
             bounds,
             dims,
+            bnx: bdims[0],
+            bny: bdims[1],
             cells: self.clone(),
         }
     }
@@ -500,6 +623,8 @@ pub struct ObservedSpace {
     pub(crate) resolution: f64,
     pub(crate) bounds: VoxelBox,
     dims: [i64; 3],
+    bnx: usize,
+    bny: usize,
     cells: EvidenceBuffer,
 }
 
@@ -519,9 +644,15 @@ impl ObservedSpace {
             return Err(invalid("invalid observation resolution"));
         }
         let dims: [i64; 3] = bounds.dimensions();
-        let len = dims
+        let dims_usize: [usize; 3] = [
+            usize::try_from(dims[0]).map_err(|_| invalid("observation dimensions overflow"))?,
+            usize::try_from(dims[1]).map_err(|_| invalid("observation dimensions overflow"))?,
+            usize::try_from(dims[2]).map_err(|_| invalid("observation dimensions overflow"))?,
+        ];
+        let bdims = brick_dims(dims_usize);
+        let len = bdims
             .into_iter()
-            .try_fold(1usize, |n, d| n.checked_mul(usize::try_from(d).ok()?))
+            .try_fold(EVIDENCE_PAGE_LEN, usize::checked_mul)
             .ok_or_else(|| invalid("observation dimensions overflow"))?;
         let mut cells = EvidenceBuffer::new(len);
         for (g, evidence) in voxels {
@@ -533,7 +664,7 @@ impl ObservedSpace {
             {
                 return Err(invalid("invalid observation time"));
             }
-            cells.set(ring_address(g, dims), evidence);
+            cells.set(ring_address(g, dims, bdims[0], bdims[1]), evidence);
         }
         Ok(cells.snapshot(resolution, bounds))
     }
@@ -555,7 +686,9 @@ impl ObservedSpace {
         if !self.bounds.contains(global) {
             return OnlineState::OutsideCoverage;
         }
-        let evidence = self.cells.get(ring_address(global, self.dims));
+        let evidence = self
+            .cells
+            .get(ring_address(global, self.dims, self.bnx, self.bny));
         let (stamp, state) = match evidence {
             Evidence::Unknown => return OnlineState::Unknown,
             Evidence::Free(stamp) => (stamp, OnlineState::Free(stamp)),
@@ -571,9 +704,14 @@ impl ObservedSpace {
     }
 }
 
-fn ring_address(global: [i64; 3], dims: [i64; 3]) -> usize {
-    let [x, y, z]: [usize; 3] = std::array::from_fn(|i| global[i].rem_euclid(dims[i]) as usize);
-    (z * dims[1] as usize + y) * dims[0] as usize + x
+#[inline]
+fn ring_address(global: [i64; 3], dims: [i64; 3], bnx: usize, bny: usize) -> usize {
+    let local: [usize; 3] = [
+        global[0].rem_euclid(dims[0]) as usize,
+        global[1].rem_euclid(dims[1]) as usize,
+        global[2].rem_euclid(dims[2]) as usize,
+    ];
+    brick_address(local, bnx, bny)
 }
 
 #[cfg(test)]
@@ -617,10 +755,11 @@ mod tests {
 
     #[test]
     fn evidence_is_frozen_at_publication_and_expires_at_read_time() {
-        let mut writer = EvidenceBuffer::new(64);
-        writer.set(0, Evidence::Free(0.));
+        let mut writer = EvidenceBuffer::new(brick_capacity([4; 3]));
+        let addr = brick_address([0, 0, 0], 1, 1);
+        writer.set(addr, Evidence::Free(0.));
         let map = writer.snapshot(1., VoxelBox::centered([0; 3], [4; 3]).unwrap());
-        writer.set(0, Evidence::Occupied(2.));
+        writer.set(addr, Evidence::Occupied(2.));
         let age = Duration::from_secs(1);
         assert_eq!(
             map.sample(Vector3::repeat(0.5), 1., age),
@@ -642,9 +781,9 @@ mod tests {
 
     #[test]
     fn stamp_compaction_reclaims_dead_stamps_and_preserves_live_values() {
-        let mut cells = EvidenceBuffer::new(8 * 8 * 8);
-        let a = ring_address([1, 2, 3], [8; 3]);
-        let b = ring_address([6, 5, 4], [8; 3]);
+        let mut cells = EvidenceBuffer::new(brick_capacity([8; 3]));
+        let a = brick_address([1, 2, 3], 1, 1);
+        let b = brick_address([6, 5, 4], 1, 1);
         for i in 0..=MAX_COMPACT_STAMPS + 16 {
             cells.set(a, Evidence::Free(i as f64));
         }
