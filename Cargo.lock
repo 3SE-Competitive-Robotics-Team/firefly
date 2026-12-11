@@ -3516,6 +3516,7 @@ dependencies = [
 name = "firefly-basalt"
 version = "0.1.0"
 dependencies = [
+ "faer",
  "firefly-camera-models",
  "firefly-error",
  "firefly-opengv",
