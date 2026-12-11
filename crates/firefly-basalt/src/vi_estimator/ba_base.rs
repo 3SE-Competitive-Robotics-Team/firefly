@@ -12,7 +12,7 @@ use firefly_camera_models::scalar::BasaltScalar;
 use nalgebra::{
     DMatrix, DVector, Isometry3, Matrix4, SMatrix, SVector, Translation3, Vector2, Vector3, Vector4,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::AddAssign;
 
 pub type Outliers<S> = BTreeMap<usize, Vec<(TimeCamId, S)>>;
@@ -185,7 +185,46 @@ impl<S: BasaltScalar> BundleAdjustmentBase<S> {
         if let Some(out) = outliers.as_deref_mut() {
             out.clear();
         }
+        let inv_var = S::one() / (self.obs_std_dev * self.obs_std_dev);
+        let half = S::from_f64_lossy(0.5);
+        let two = S::from_f64_lossy(2.0);
+        let huber = self.huber_thresh;
+        let huber_sq = huber * huber;
         let mut error = S::zero();
+
+        if outliers.is_none() {
+            let mut transforms: HashMap<(TimeCamId, TimeCamId), Matrix4<S>> = HashMap::new();
+            for (&host, targets) in self.lmdb.observations() {
+                for &target in targets.keys() {
+                    transforms.insert((host, target), self.relative(host, target));
+                }
+            }
+            for point in self.lmdb.landmarks().values() {
+                let mut host_ray = StereographicParam::unproject(&point.direction, None);
+                host_ray[3] = point.inv_dist;
+                for (&target, &pixel) in &point.obs {
+                    let transform = &transforms[&(point.host_kf_id, target)];
+                    let pt = transform * host_ray;
+                    let mut residual = Vector2::zeros();
+                    let valid =
+                        self.calib.intrinsics[target.cam_id].project(&pt, &mut residual, None);
+                    if !valid || !residual.iter().all(nalgebra::ComplexField::is_finite) {
+                        continue;
+                    }
+                    residual -= pixel;
+                    let squared = residual.norm_squared();
+                    if squared < huber_sq {
+                        error += half * inv_var * squared;
+                    } else {
+                        let e = squared.sqrt();
+                        let weight = huber / e;
+                        error += half * (two - weight) * (weight * inv_var) * squared;
+                    }
+                }
+            }
+            return error;
+        }
+
         for (&host, targets) in self.lmdb.observations() {
             for (&target, ids) in targets {
                 let transform = self.relative(host, target);
@@ -216,15 +255,9 @@ impl<S: BasaltScalar> BundleAdjustmentBase<S> {
                         out.entry(id).or_default().push((target, value));
                     }
                     if valid {
-                        let weight = if e < self.huber_thresh {
-                            S::one()
-                        } else {
-                            self.huber_thresh / e
-                        };
-                        error += S::from_f64_lossy(0.5)
-                            * (S::from_f64_lossy(2.0) - weight)
-                            * (weight / (self.obs_std_dev * self.obs_std_dev))
-                            * residual.norm_squared();
+                        let weight = if e < huber { S::one() } else { huber / e };
+                        error +=
+                            half * (two - weight) * (weight * inv_var) * residual.norm_squared();
                     }
                 }
             }
