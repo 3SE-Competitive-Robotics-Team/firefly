@@ -86,16 +86,72 @@ impl GridMap {
                     self.occupancy[at..at + len].fill(self.clamp_min_log);
                     self.evidence.clear_range(at, at + len);
                 }
-                for (offset, at, len) in ring_row(id, self.inf_size, dims.x) {
-                    for i in 0..len {
-                        if self.inflate[at + i] >= OBSTACLE_FLAG {
-                            self.change_inf_buf(false, id + Index::x() * (offset + i as i32));
-                        }
-                    }
-                }
             }
         }
+        self.clear_inflated_slab(low, dims);
         dims.product() as usize
+    }
+
+    fn clear_inflated_slab(&mut self, low: Index, dims: Index) {
+        // Remove inflated obstacles in the evicted slab using `collision_bits` to skip empty rows.
+        let isx = self.inf_size.x;
+        let isy = self.inf_size.y;
+        let isz = self.inf_size.z;
+        let ix0 = low.x.rem_euclid(isx);
+        let ifirst_x = dims.x.min(isx - ix0) as usize;
+        let isecond_x = (dims.x as usize) - ifirst_x;
+        let iy0_start = low.y.rem_euclid(isy);
+        let mut ilz = low.z.rem_euclid(isz);
+        for dz in 0..dims.z {
+            let z = low.z + dz;
+            let iplane = (ilz * isy) as usize;
+            let mut ily = iy0_start;
+            for dy in 0..dims.y {
+                let y = low.y + dy;
+                let irow = (iplane + ily as usize) * isx as usize;
+                let ispans = [
+                    (0_i32, irow + ix0 as usize, ifirst_x),
+                    (ifirst_x as i32, irow, isecond_x),
+                ];
+                for (offset, at, len) in ispans {
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut pos = at;
+                    let end = at + len;
+                    while pos < end {
+                        let bit = pos & 63;
+                        let count = (64 - bit).min(end - pos);
+                        let mask = if count == 64 {
+                            u64::MAX
+                        } else {
+                            ((1_u64 << count) - 1) << bit
+                        };
+                        let mut active = self.collision_bits[pos >> 6] & mask;
+                        if active != 0 {
+                            let word_base = pos & !63;
+                            while active != 0 {
+                                let idx = word_base + active.trailing_zeros() as usize;
+                                active &= active - 1;
+                                if self.inflate[idx] >= OBSTACLE_FLAG {
+                                    let dx = offset + (idx - at) as i32;
+                                    self.change_inf_buf(false, Index::new(low.x + dx, y, z));
+                                }
+                            }
+                        }
+                        pos += count;
+                    }
+                }
+                ily += 1;
+                if ily == isy {
+                    ily = 0;
+                }
+            }
+            ilz += 1;
+            if ilz == isz {
+                ilz = 0;
+            }
+        }
     }
     pub(super) fn closest_point_in_map(&self, point: Vector3<f64>) -> Vector3<f64> {
         let bounds = self.window.expect("ray integration initializes the window");
