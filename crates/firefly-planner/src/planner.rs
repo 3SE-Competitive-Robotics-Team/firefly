@@ -423,18 +423,6 @@ impl Planner {
             let _span =
                 fastrace::local::LocalSpan::enter_with_local_parent(format!("rebound-{iteration}"));
 
-            let mut objective = self.build_objective(
-                start_endpoint,
-                local_goal,
-                &planes_by_point,
-                peers,
-                minco.pieces(),
-                two_thirds,
-                touch_goal,
-                multitopo,
-                gate_latched,
-            );
-            objective.set_cancellation(self.cancellation.clone());
             let x0 = Self::pack(&minco);
             let config = if self.formation.is_some() {
                 LbfgsConfig {
@@ -445,10 +433,37 @@ impl Planner {
             } else {
                 LbfgsConfig::default()
             };
-            let report = Lbfgs::new(config).minimize(&mut objective, x0)?;
+            let cancellation = self.cancellation.clone();
+            let (report, next_gate_latched, swarm_safe, next_planes, next_minco, next_traj) = {
+                let mut objective = self.build_objective(
+                    start_endpoint,
+                    local_goal,
+                    planes_by_point,
+                    peers,
+                    minco.pieces(),
+                    two_thirds,
+                    touch_goal,
+                    multitopo,
+                    gate_latched,
+                );
+                objective.set_cancellation(cancellation);
+                let report = Lbfgs::new(config).minimize(&mut objective, x0)?;
+                let next_gate = objective.gate_latched();
+                let swarm_safe = objective.swarm_safe();
+                let next_planes = objective.take_planes();
+                // 沿用 final_x；取消时它是上游撤销未接受试探后的最后接受点。
+                let (next_minco, next_traj) = objective.take_solution(&report.final_x)?;
+                (
+                    report,
+                    next_gate,
+                    swarm_safe,
+                    next_planes,
+                    next_minco,
+                    next_traj,
+                )
+            };
             self.check_cancelled()?;
-            gate_latched = objective.gate_latched();
-            let swarm_safe = objective.swarm_safe();
+            gate_latched = next_gate_latched;
             log::debug!(
                 "rebound {iteration}: lbfgs iter={} converged={} early_exit={} grad={:.2e}",
                 report.iterations,
@@ -456,9 +471,8 @@ impl Planner {
                 report.early_exit,
                 report.gradient_norm
             );
-            planes_by_point = objective.take_planes();
-            // 沿用 final_x；取消时它是上游撤销未接受试探后的最后接受点。
-            minco = objective.rebuild(&report.final_x)?;
+            planes_by_point = next_planes;
+            minco = next_minco;
             if report.early_exit {
                 rebound_times += 1;
                 log::debug!(
@@ -474,8 +488,7 @@ impl Planner {
                 continue;
             }
 
-            let traj = minco.solve()?;
-            match self.try_finish(&traj, swarm_safe, &mut planes_by_point, touch_goal) {
+            match self.try_finish(&next_traj, swarm_safe, &mut planes_by_point, touch_goal) {
                 FinishCheck::Accept(trajectory) => {
                     return Ok(InnerOutcome {
                         trajectory,
@@ -718,10 +731,10 @@ impl Planner {
 
     #[allow(clippy::too_many_arguments)]
     fn build_objective<'a>(
-        &'a self,
+        &'a mut self,
         start: Endpoint,
         end: Endpoint,
-        planes_by_point: &[Vec<Plane>],
+        planes_by_point: Vec<Vec<Plane>>,
         peers: &[firefly_cost::Peer],
         pieces: usize,
         two_thirds: usize,
@@ -730,29 +743,34 @@ impl Planner {
         gate_latched: bool,
     ) -> MincoObjective<'a> {
         let k = self.config.constraint_points_per_piece;
+        let has_planes = planes_by_point.iter().any(|p| !p.is_empty());
         // 两份平面分别归本轮代价快照与 Detector 所有；新增平面仅供下一轮。
         let cost = MincoCost {
             samples_per_piece: k,
             weight_smoothness: self.config.weight_smoothness,
             weight_time: self.config.weight_time,
-            obstacle: Some((
-                1.0,
-                ObstaclePenalty::new(
-                    self.config.obstacle_clearance,
-                    self.config.obstacle_clearance_soft,
-                    self.config.weight_obstacle,
-                    self.config.weight_obstacle_soft,
-                    k,
-                    planes_by_point.to_vec(),
-                )
-                .with_two_thirds(two_thirds),
-            )),
-            swarm: Some((
-                self.config.weight_swarm * self.last_swarm_weight_mod,
-                SwarmPenalty::new(self.config.swarm_clearance, 2.0, 1.0, peers.to_vec())
-                    .with_samples(k)
+            obstacle: has_planes.then(|| {
+                (
+                    1.0,
+                    ObstaclePenalty::new(
+                        self.config.obstacle_clearance,
+                        self.config.obstacle_clearance_soft,
+                        self.config.weight_obstacle,
+                        self.config.weight_obstacle_soft,
+                        k,
+                        planes_by_point.clone(),
+                    )
                     .with_two_thirds(two_thirds),
-            )),
+                )
+            }),
+            swarm: (!peers.is_empty()).then(|| {
+                (
+                    self.config.weight_swarm * self.last_swarm_weight_mod,
+                    SwarmPenalty::new(self.config.swarm_clearance, 2.0, 1.0, peers.to_vec())
+                        .with_samples(k)
+                        .with_two_thirds(two_thirds),
+                )
+            }),
             feasibility: Some((
                 self.config.weight_feasibility,
                 FeasibilityPenalty::new(
@@ -780,10 +798,11 @@ impl Planner {
         };
         MincoObjective::new(start, end, pieces, cost).with_detector(
             &self.map,
+            &mut self.astar,
             k,
             self.config.max_velocity,
             touch_goal,
-            planes_by_point.to_vec(),
+            planes_by_point,
             multitopo,
             gate_latched,
         )

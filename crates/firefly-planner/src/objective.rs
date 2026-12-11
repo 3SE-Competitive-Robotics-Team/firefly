@@ -50,7 +50,7 @@ pub struct ReboundDetector<'a> {
     max_vel: f64,
     touch_goal: bool,
     planes: Vec<Vec<Plane>>,
-    astar: firefly_search::Astar,
+    astar: &'a mut firefly_search::Astar,
     /// 官方 `use_multitopology_trajs`:开启时按 criterion 3 门控检测。
     multitopo: bool,
     /// 官方 `initial_obstacles_avoided`:初始障碍已避开的锁存位
@@ -63,6 +63,7 @@ impl<'a> ReboundDetector<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         map: &'a GridMap,
+        astar: &'a mut firefly_search::Astar,
         samples_per_piece: usize,
         max_vel: f64,
         touch_goal: bool,
@@ -77,7 +78,7 @@ impl<'a> ReboundDetector<'a> {
             max_vel,
             touch_goal,
             planes,
-            astar: firefly_search::Astar::default(),
+            astar,
             multitopo,
             gate_latched,
         }
@@ -120,7 +121,7 @@ impl<'a> ReboundDetector<'a> {
             }
         }
         scanner.roughly_check(
-            &mut self.astar,
+            self.astar,
             points,
             &mut self.planes,
             self.touch_goal,
@@ -232,6 +233,7 @@ impl<'a> MincoObjective<'a> {
     pub fn with_detector(
         mut self,
         map: &'a GridMap,
+        astar: &'a mut firefly_search::Astar,
         samples_per_piece: usize,
         max_vel: f64,
         touch_goal: bool,
@@ -241,6 +243,7 @@ impl<'a> MincoObjective<'a> {
     ) -> Self {
         self.detector = Some(ReboundDetector::new(
             map,
+            astar,
             samples_per_piece,
             max_vel,
             touch_goal,
@@ -343,6 +346,24 @@ impl<'a> MincoObjective<'a> {
         MincoBuilder::new(SolverOrder::MinimumJerk, self.start, self.end).build(&points, &t)
     }
 
+    /// 直接复用缓存中与 `x` 一致的 `(Minco, Trajectory)`，免去 L-BFGS 结束后重复 LU 与求解。
+    ///
+    /// # Errors
+    /// `InvalidArgument`：时长非正或非有限。
+    pub(crate) fn take_solution(
+        &mut self,
+        x: &DVector<f64>,
+    ) -> firefly_error::Result<(Minco, firefly_trajectory::Trajectory)> {
+        if let Some((last_x, minco, traj)) = self.cache.take()
+            && last_x == *x
+        {
+            return Ok((minco, traj));
+        }
+        let minco = self.rebuild(x)?;
+        let traj = minco.solve()?;
+        Ok((minco, traj))
+    }
+
     /// 打包独立测试接口的梯度，dt 已包含时间项。
     #[must_use]
     pub fn pack(&self, dq: &DMatrix<f64>, dt: &DVector<f64>, vt: &[f64]) -> DVector<f64> {
@@ -360,17 +381,27 @@ impl<'a> MincoObjective<'a> {
 }
 
 /// 官方 allowRebound criterion 2：采样约束点的内部相邻方向余弦 ≥ 0.87。
-/// 首尾各三个点不参与判定；MINCO 路点不代表轨迹上的采样方向。
+/// 首尾各三个点不参与判定；零开方/零除法判定 `dot >= 0 && dot² >= 0.87²·‖a‖²·‖b‖²`。
 fn constraint_points_straight_enough(points: &[Vector3<f64>]) -> bool {
+    const COS_THRESH_SQ: f64 = 0.87 * 0.87;
     if points.len() < 7 {
         return true;
     }
-    (3..=points.len() - 4).all(|i| {
-        let before = points[i] - points[i - 1];
-        let after = points[i + 1] - points[i];
-        let product = before.normalize().dot(&after.normalize());
-        product.is_nan() || product >= 0.87
-    })
+    let mut prev = points[3] - points[2];
+    let mut prev_n2 = prev.norm_squared();
+    for i in 3..=points.len() - 4 {
+        let next = points[i + 1] - points[i];
+        let next_n2 = next.norm_squared();
+        if prev_n2 > 0.0 && next_n2 > 0.0 {
+            let dot = prev.dot(&next);
+            if dot < 0.0 || dot * dot < COS_THRESH_SQ * prev_n2 * next_n2 {
+                return false;
+            }
+        }
+        prev = next;
+        prev_n2 = next_n2;
+    }
+    true
 }
 
 impl Objective for MincoObjective<'_> {
@@ -418,8 +449,14 @@ impl Objective for MincoObjective<'_> {
             }
         }
         for i in 0..self.pieces {
-            gradient[n_q + i] =
-                (self.scratch_dt[i] + self.cost.weight_time) * d_real_d_virtual(x[n_q + i]);
+            let vt = x[n_q + i];
+            let dt_dvt = if vt > 0.0 {
+                vt + 1.0
+            } else {
+                let rt = self.scratch_t[i];
+                (1.0 - vt) * (rt * rt)
+            };
+            gradient[n_q + i] = (self.scratch_dt[i] + self.cost.weight_time) * dt_dvt;
         }
         let time_cost = traj.duration() * self.cost.weight_time;
         self.gradient_count += 1;
@@ -600,8 +637,18 @@ mod tests {
             obstacle: Some((1.0, ObstaclePenalty::new(0.1, 0.5, 2.0, 5.0, 5, planes))),
             ..MincoCost::default()
         };
+        let mut astar = firefly_search::Astar::default();
         let mut objective = MincoObjective::new(start, end, 1, make_cost(vec![Vec::new(); 6]))
-            .with_detector(&map, 5, 10.0, false, vec![Vec::new(); 6], false, false);
+            .with_detector(
+                &map,
+                &mut astar,
+                5,
+                10.0,
+                false,
+                vec![Vec::new(); 6],
+                false,
+                false,
+            );
         let mut reference = MincoObjective::new(start, end, 1, make_cost(vec![Vec::new(); 6]));
         let x = DVector::from_vec(vec![real_to_virtual(4.0)]);
         let mut gradient = DVector::zeros(1);
@@ -845,7 +892,17 @@ mod tests {
             "测试前提:该点必须在平面错误侧"
         );
 
-        let mut det = ReboundDetector::new(&map, 5, 10.0, false, planes.clone(), true, false);
+        let mut astar = firefly_search::Astar::default();
+        let mut det = ReboundDetector::new(
+            &map,
+            &mut astar,
+            5,
+            10.0,
+            false,
+            planes.clone(),
+            true,
+            false,
+        );
         assert!(!det.gate_latched(), "完整优化入口的初始锁存位为 false");
         assert!(
             !det.check(&traj),
@@ -853,8 +910,16 @@ mod tests {
         );
         assert!(!det.gate_latched(), "未避开时不得锁存");
 
-        let mut det_single =
-            ReboundDetector::new(&map, 5, 10.0, false, planes.clone(), false, false);
+        let mut det_single = ReboundDetector::new(
+            &map,
+            &mut astar,
+            5,
+            10.0,
+            false,
+            planes.clone(),
+            false,
+            false,
+        );
         assert!(det_single.check(&traj), "开关关时不允许被 criterion 3 拦截");
     }
 
@@ -868,7 +933,8 @@ mod tests {
             points[2] + Vector3::new(0.0, 1.5, 0.0),
             Vector3::new(0.0, -1.0, 0.0),
         ));
-        let mut det = ReboundDetector::new(&map, 5, 10.0, false, planes, true, false);
+        let mut astar = firefly_search::Astar::default();
+        let mut det = ReboundDetector::new(&map, &mut astar, 5, 10.0, false, planes, true, false);
         assert!(det.check(&traj), "已避开时应放行内循环检测");
         assert!(det.gate_latched(), "判定已避开后必须锁存为 true");
     }
