@@ -116,14 +116,14 @@ impl DepthSampling {
         (self.margin..size.saturating_sub(self.margin)).step_by(self.step)
     }
 
-    pub(super) fn coordinates(
-        self,
-        width: usize,
-        height: usize,
-    ) -> impl Iterator<Item = (usize, usize)> {
-        let columns = self.axis(width);
-        self.axis(height)
-            .flat_map(move |v| columns.clone().map(move |u| (u, v)))
+    pub(super) fn bounds(self, width: usize, height: usize) -> (usize, usize, usize, usize, usize) {
+        (
+            self.margin,
+            width.saturating_sub(self.margin),
+            self.margin,
+            height.saturating_sub(self.margin),
+            self.step,
+        )
     }
 }
 
