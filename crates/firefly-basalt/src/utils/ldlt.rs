@@ -16,51 +16,64 @@ impl<S: BasaltScalar> Ldlt<S> {
         assert!(matrix.is_square());
         let size = matrix.nrows();
         let mut transpositions: Vec<_> = (0..size).collect();
-        let mut temp = DVector::zeros(size);
+        let mut temp = vec![S::zero(); size];
+        let mut update_col = vec![S::zero(); size];
+        let data = matrix.as_mut_slice();
         for k in 0..size {
             let mut pivot = k;
+            let mut max_diag = data[k * size + k].abs();
             for i in k + 1..size {
-                if matrix[(i, i)].abs() > matrix[(pivot, pivot)].abs() {
+                let diag = data[i * size + i].abs();
+                if diag > max_diag {
+                    max_diag = diag;
                     pivot = i;
                 }
             }
             transpositions[k] = pivot;
             if k != pivot {
                 for j in 0..k {
-                    matrix.swap((k, j), (pivot, j));
+                    data.swap(j * size + k, j * size + pivot);
                 }
                 for i in pivot + 1..size {
-                    matrix.swap((i, k), (i, pivot));
+                    data.swap(k * size + i, pivot * size + i);
                 }
-                matrix.swap((k, k), (pivot, pivot));
+                data.swap(k * size + k, pivot * size + pivot);
                 for i in k + 1..pivot {
-                    matrix.swap((i, k), (pivot, i));
+                    data.swap(k * size + i, i * size + pivot);
                 }
-            }
-            for j in 0..k {
-                temp[j] = matrix[(j, j)] * matrix[(k, j)];
             }
             let mut update = S::zero();
-            for j in 0..k {
-                update += matrix[(k, j)] * temp[j];
+            for (j, temp_j) in temp.iter_mut().enumerate().take(k) {
+                let l_kj = data[j * size + k];
+                let d_l = data[j * size + j] * l_kj;
+                *temp_j = d_l;
+                update += l_kj * d_l;
             }
-            matrix[(k, k)] -= update;
-            for i in k + 1..size {
-                let mut update = S::zero();
-                for j in 0..k {
-                    update += matrix[(i, j)] * temp[j];
+            data[k * size + k] -= update;
+            if k + 1 < size {
+                let len = size - (k + 1);
+                let upd = &mut update_col[..len];
+                upd.fill(S::zero());
+                for (j, &tj) in temp.iter().enumerate().take(k) {
+                    let col_j = &data[j * size + k + 1..(j + 1) * size];
+                    for (dst, &src) in upd.iter_mut().zip(col_j) {
+                        *dst += src * tj;
+                    }
                 }
-                matrix[(i, k)] -= update;
+                let col_k = &mut data[k * size + k + 1..(k + 1) * size];
+                for (dst, &u) in col_k.iter_mut().zip(upd.iter()) {
+                    *dst -= u;
+                }
             }
-            let diagonal = matrix[(k, k)];
+            let diagonal = data[k * size + k];
             let valid = diagonal.abs() > S::zero();
             if k == 0 && !valid {
                 transpositions = (0..size).collect();
                 break;
             }
-            if valid {
-                for i in k + 1..size {
-                    matrix[(i, k)] /= diagonal;
+            if valid && k + 1 < size {
+                for entry in &mut data[k * size + k + 1..(k + 1) * size] {
+                    *entry /= diagonal;
                 }
             }
         }
@@ -170,8 +183,48 @@ impl<S: BasaltScalar> Ldlt<S> {
     /// Panics if the vector length differs from the decomposition size.
     #[must_use]
     pub fn solve_vector(&self, rhs: &DVector<S>) -> DVector<S> {
-        self.solve(&DMatrix::from_column_slice(rhs.len(), 1, rhs.as_slice()))
-            .column(0)
-            .into_owned()
+        let size = self.matrix.nrows();
+        assert_eq!(rhs.len(), size);
+        let mut result = rhs.clone();
+        let x = result.as_mut_slice();
+        let data = self.matrix.as_slice();
+        for (row, &pivot) in self.transpositions.iter().enumerate() {
+            x.swap(row, pivot);
+        }
+        // Forward substitution L y = P b (column-major AXPY).
+        for j in 0..size {
+            let xj = x[j];
+            if j + 1 < size {
+                let col_j = &data[j * size + j + 1..(j + 1) * size];
+                for (dst, &l_ij) in x[j + 1..size].iter_mut().zip(col_j) {
+                    *dst -= l_ij * xj;
+                }
+            }
+        }
+        // Diagonal scaling D z = y.
+        let min_pos = S::min_positive_value();
+        for (row, entry) in x.iter_mut().enumerate() {
+            let diagonal = data[row * size + row];
+            *entry = if diagonal.abs() > min_pos {
+                *entry / diagonal
+            } else {
+                S::zero()
+            };
+        }
+        // Back substitution L^T w = z (column-major dot).
+        for row in (0..size).rev() {
+            if row + 1 < size {
+                let col_row = &data[row * size + row + 1..(row + 1) * size];
+                let mut update = S::zero();
+                for (&l_jr, &xj) in col_row.iter().zip(&x[row + 1..size]) {
+                    update += l_jr * xj;
+                }
+                x[row] -= update;
+            }
+        }
+        for (row, &pivot) in self.transpositions.iter().enumerate().rev() {
+            x.swap(row, pivot);
+        }
+        result
     }
 }
