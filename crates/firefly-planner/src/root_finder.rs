@@ -349,44 +349,172 @@ where
     rts
 }
 
-fn shrink_interval(coeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> f64 {
-    let dcoeffs = poly_deri(coeffs);
+/// Prebuilt stack-allocated Sturm chain for polynomials of length `<= 10` (degree `<= 9`).
+/// Built once per polynomial instead of rebuilding on every bisection node.
+struct SturmChain {
+    seqs: [[f64; 10]; 10],
+    lens: [usize; 10],
+    count: usize,
+}
+
+impl SturmChain {
+    fn build(coeffs: &[f64]) -> Option<Self> {
+        let original_size = coeffs.len();
+        if original_size > 10 {
+            return None;
+        }
+        let mut valid = original_size;
+        for &c in coeffs {
+            if c.abs() < DBL_EPSILON {
+                valid -= 1;
+            } else {
+                break;
+            }
+        }
+        if valid == 0 || coeffs[original_size - 1].abs() < DBL_EPSILON {
+            return Some(Self {
+                seqs: [[0.0; 10]; 10],
+                lens: [0; 10],
+                count: 0,
+            });
+        }
+        let offset = original_size - valid;
+        let leading = coeffs[offset];
+        let mut chain = Self {
+            seqs: [[0.0; 10]; 10],
+            lens: [0; 10],
+            count: 0,
+        };
+        chain.seqs[0][0] = 1.0;
+        for i in 1..valid {
+            chain.seqs[0][i] = coeffs[offset + i] / leading;
+        }
+        chain.lens[0] = valid;
+        if valid == 1 {
+            chain.count = 1;
+            return Some(chain);
+        }
+        let order = valid - 1;
+        let inv_order = 1.0 / order as f64;
+        for i in 0..order {
+            chain.seqs[1][i] = (order - i) as f64 * chain.seqs[0][i] * inv_order;
+        }
+        chain.lens[1] = order;
+        chain.count = 2;
+
+        let mut idx = 0;
+        let mut r_full = [0.0; 10];
+        loop {
+            let a_len = chain.lens[idx];
+            let b_len = chain.lens[idx + 1];
+            let a = chain.seqs[idx];
+            let b = chain.seqs[idx + 1];
+            r_full[..a_len].fill(0.0);
+            let r_len = poly_mod(&a[..a_len], &b[..b_len], &mut r_full[..a_len]);
+            let r_slice = &r_full[a_len - r_len..a_len];
+            let first_abs = r_slice[0].abs();
+            if first_abs < DBL_EPSILON {
+                break;
+            }
+            let inv_neg = -1.0 / first_abs;
+            let dst_idx = chain.count;
+            for (k, &v) in r_slice.iter().enumerate() {
+                chain.seqs[dst_idx][k] = v * inv_neg;
+            }
+            chain.lens[dst_idx] = r_len;
+            chain.count += 1;
+            if r_len == 1 || chain.count >= 10 {
+                break;
+            }
+            idx += 1;
+        }
+        Some(chain)
+    }
+
+    #[inline]
+    fn count_roots(&self, l: f64, r: f64) -> i32 {
+        if self.count < 2 {
+            return 0;
+        }
+        let mut n_roots = 0;
+        let mut last_yl = poly_eval(&self.seqs[0][..self.lens[0]], l);
+        let mut last_yr = poly_eval(&self.seqs[0][..self.lens[0]], r);
+        for i in 1..self.count {
+            let s = &self.seqs[i][..self.lens[i]];
+            let yl = poly_eval(s, l);
+            let yr = poly_eval(s, r);
+            if last_yl == 0.0 || last_yl * yl < 0.0 {
+                n_roots += 1;
+            }
+            if last_yr == 0.0 || last_yr * yr < 0.0 {
+                n_roots -= 1;
+            }
+            last_yl = yl;
+            last_yr = yr;
+        }
+        n_roots
+    }
+}
+
+fn shrink_interval(coeffs: &[f64], dcoeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> f64 {
     let func = |x: f64| poly_eval(coeffs, x);
-    let dfunc = |x: f64| poly_eval(&dcoeffs, x);
+    let dfunc = |x: f64| poly_eval(dcoeffs, x);
     safe_newton(&func, &dfunc, lbound, ubound, tol, 128)
 }
 
-/// 官方 `isolateRealRoots` (646)：区间隔离求根（Sturm 定理）
+/// 官方 `isolateRealRoots` (646)：区间隔离求根（Sturm 定理），Sturm 链与导数只构建一次。
 fn isolate_real_roots(coeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> BTreeSet<OrderedF64> {
     let leading = coeffs[0];
-    let mut monic = Vec::with_capacity(coeffs.len());
-    monic.push(1.0);
-    for i in 1..coeffs.len() {
-        monic.push(coeffs[i] / leading);
+    let inv_leading = 1.0 / leading;
+    let mut rho_c_max = 0.0_f64;
+    let mut rho_k_max = 0.0_f64;
+    let mut prev_nz = 1.0_f64;
+    let mut last_ratio = 0.0_f64;
+    let mut has_ratio = false;
+    for &c in &coeffs[1..] {
+        let m = c * inv_leading;
+        let am = m.abs();
+        if am > rho_c_max {
+            rho_c_max = am;
+        }
+        if am >= DBL_EPSILON {
+            if has_ratio && last_ratio > rho_k_max {
+                rho_k_max = last_ratio;
+            }
+            last_ratio = am / prev_nz;
+            has_ratio = true;
+            prev_nz = am;
+        }
     }
-    let rho_c = 1.0 + monic[1..].iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-    let nonzero: Vec<f64> = monic
-        .iter()
-        .copied()
-        .filter(|x| x.abs() >= DBL_EPSILON)
-        .collect();
-    if nonzero.is_empty() {
-        return BTreeSet::new();
+    if has_ratio {
+        let half_last = last_ratio * 0.5;
+        if half_last > rho_k_max {
+            rho_k_max = half_last;
+        }
     }
-    let nonzeros = nonzero.len();
-    let mut kojima_vec = Vec::with_capacity(nonzeros - 1);
-    for i in 0..nonzeros - 1 {
-        kojima_vec.push((nonzero[i + 1] / nonzero[i]).abs());
-    }
-    if let Some(last) = kojima_vec.last_mut() {
-        *last /= 2.0;
-    }
-    let rho_k = 2.0 * kojima_vec.iter().cloned().fold(0.0_f64, f64::max);
+    let rho_c = 1.0 + rho_c_max;
+    let rho_k = 2.0 * rho_k_max;
     let rho = rho_c.min(rho_k) + 1.0;
     let lb = lbound.max(-rho);
     let ub = ubound.min(rho);
-    fn rec(l: f64, r: f64, coeffs: &[f64], tol: f64, rts: &mut BTreeSet<OrderedF64>) {
-        let n = count_roots(coeffs, l, r);
+
+    let dcoeffs = poly_deri(coeffs);
+    let chain = SturmChain::build(coeffs);
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        l: f64,
+        r: f64,
+        coeffs: &[f64],
+        dcoeffs: &[f64],
+        chain: Option<&SturmChain>,
+        tol: f64,
+        rts: &mut BTreeSet<OrderedF64>,
+    ) {
+        let n = match chain {
+            Some(c) => c.count_roots(l, r),
+            None => count_roots(coeffs, l, r),
+        };
         if n == 0 {
             return;
         }
@@ -394,9 +522,8 @@ fn isolate_real_roots(coeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> BTr
             let fl = poly_val(coeffs, l, true);
             let fr = poly_val(coeffs, r, true);
             let root = if fl * fr < 0.0 {
-                shrink_interval(coeffs, l, r, tol)
+                shrink_interval(coeffs, dcoeffs, l, r, tol)
             } else {
-                // 无符号变化（如偶重根或区间未严格隔离），用采样找近似再 Newton 精化
                 let mut best_x = (l + r) * 0.5;
                 let mut best_v = f64::INFINITY;
                 for k in 0..32 {
@@ -408,10 +535,9 @@ fn isolate_real_roots(coeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> BTr
                     }
                 }
                 let mut x = best_x;
-                let dcoeffs = poly_deri(coeffs);
                 for _ in 0..32 {
                     let f = poly_val(coeffs, x, true);
-                    let df = poly_val(&dcoeffs, x, true);
+                    let df = poly_val(dcoeffs, x, true);
                     if df.abs() < DBL_EPSILON {
                         break;
                     }
@@ -439,18 +565,18 @@ fn isolate_real_roots(coeffs: &[f64], lbound: f64, ubound: f64, tol: f64) -> BTr
             rts.insert(OrderedF64(m));
             let eps = tol.max(1e-12);
             if m - eps > l {
-                rec(l, m - eps, coeffs, tol, rts);
+                rec(l, m - eps, coeffs, dcoeffs, chain, tol, rts);
             }
             if m + eps < r {
-                rec(m + eps, r, coeffs, tol, rts);
+                rec(m + eps, r, coeffs, dcoeffs, chain, tol, rts);
             }
             return;
         }
-        rec(l, m, coeffs, tol, rts);
-        rec(m, r, coeffs, tol, rts);
+        rec(l, m, coeffs, dcoeffs, chain, tol, rts);
+        rec(m, r, coeffs, dcoeffs, chain, tol, rts);
     }
     let mut rts = BTreeSet::new();
-    rec(lb, ub, coeffs, tol, &mut rts);
+    rec(lb, ub, coeffs, &dcoeffs, chain.as_ref(), tol, &mut rts);
     rts
 }
 /// 官方 `polyConv` (741)：卷积
@@ -538,6 +664,9 @@ pub fn poly_val(coeffs: &[f64], x: f64, numerical_stability: bool) -> f64 {
 /// 官方 `countRoots` (907)：Sturm 计数 `(l,r)` 内互异实根数
 #[must_use]
 pub fn count_roots(coeffs: &[f64], l: f64, r: f64) -> i32 {
+    if let Some(chain) = SturmChain::build(coeffs) {
+        return chain.count_roots(l, r);
+    }
     let original_size = coeffs.len();
     let mut valid = original_size;
     for &c in coeffs {
