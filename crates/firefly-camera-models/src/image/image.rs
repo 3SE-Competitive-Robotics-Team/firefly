@@ -8,21 +8,70 @@ pub trait ImageScalar: RealField + Copy {
     fn as_f64(self) -> f64;
     /// Smallest positive normal value, matching C++ `numeric_limits::min()`.
     fn min_positive_value() -> Self;
+    fn from_f64_fast(v: f64) -> Self;
+    fn from_u16_fast(v: u16) -> Self;
+    fn from_usize_fast(v: usize) -> Self;
+    fn to_usize_trunc(self) -> usize;
+    fn half() -> Self;
 }
 impl ImageScalar for f32 {
+    #[inline]
     fn as_f64(self) -> f64 {
         f64::from(self)
     }
+    #[inline]
     fn min_positive_value() -> Self {
         Self::MIN_POSITIVE
+    }
+    #[inline]
+    fn from_f64_fast(v: f64) -> Self {
+        v as Self
+    }
+    #[inline]
+    fn from_u16_fast(v: u16) -> Self {
+        Self::from(v)
+    }
+    #[inline]
+    fn from_usize_fast(v: usize) -> Self {
+        v as Self
+    }
+    #[inline]
+    fn to_usize_trunc(self) -> usize {
+        self as usize
+    }
+    #[inline]
+    fn half() -> Self {
+        0.5
     }
 }
 impl ImageScalar for f64 {
+    #[inline]
     fn as_f64(self) -> f64 {
         self
     }
+    #[inline]
     fn min_positive_value() -> Self {
         Self::MIN_POSITIVE
+    }
+    #[inline]
+    fn from_f64_fast(v: f64) -> Self {
+        v
+    }
+    #[inline]
+    fn from_u16_fast(v: u16) -> Self {
+        Self::from(v)
+    }
+    #[inline]
+    fn from_usize_fast(v: usize) -> Self {
+        v as Self
+    }
+    #[inline]
+    fn to_usize_trunc(self) -> usize {
+        self as usize
+    }
+    #[inline]
+    fn half() -> Self {
+        0.5
     }
 }
 
@@ -168,6 +217,7 @@ impl<'a, T> Image<'a, T> {
     }
     /// # Panics
     /// Panics if `y` is outside the view.
+    #[inline]
     #[must_use]
     pub fn row(&self, y: usize) -> &'a [T] {
         assert!(y < self.h);
@@ -197,12 +247,13 @@ impl<'a, T> Image<'a, T> {
     /// Floating-point bounds require all four bilinear neighbors.
     /// # Panics
     /// Panics if the scalar type cannot represent the image dimensions.
+    #[inline]
     #[must_use]
     pub fn in_bounds<S: ImageScalar>(&self, p: &Vector2<S>, border: S) -> bool {
         border <= p.x
-            && p.x < S::from_usize(self.w).unwrap() - border - S::one()
+            && p.x < S::from_usize_fast(self.w) - border - S::one()
             && border <= p.y
-            && p.y < S::from_usize(self.h).unwrap() - border - S::one()
+            && p.y < S::from_usize_fast(self.h) - border - S::one()
     }
     pub fn accumulate<U>(&self, init: U, mut op: impl FnMut(U, &T) -> U) -> U {
         let mut result = init;
@@ -228,24 +279,25 @@ impl<'a, T> Image<'a, T> {
     }
 }
 impl<T: Pixel> Image<'_, T> {
+    #[inline]
     fn value<S: ImageScalar>(&self, x: usize, y: usize) -> S {
-        S::from_f64(self.get(x, y).as_f64()).unwrap()
+        S::from_f64_fast(self.get(x, y).as_f64())
     }
-    fn bilinear<S: ImageScalar>(&self, x: usize, y: usize, weights: [S; 4]) -> S {
+    #[inline]
+    fn bilinear_pixels<S: ImageScalar>(p00: T, p01: T, p10: T, p11: T, weights: [S; 4]) -> S {
         let [top_left, bottom_left, top_right, bottom_right] = weights;
         if T::DOUBLE {
-            S::from_f64(
-                top_left.as_f64() * self.get(x, y).as_f64()
-                    + bottom_left.as_f64() * self.get(x, y + 1).as_f64()
-                    + top_right.as_f64() * self.get(x + 1, y).as_f64()
-                    + bottom_right.as_f64() * self.get(x + 1, y + 1).as_f64(),
+            S::from_f64_fast(
+                top_left.as_f64() * p00.as_f64()
+                    + bottom_left.as_f64() * p01.as_f64()
+                    + top_right.as_f64() * p10.as_f64()
+                    + bottom_right.as_f64() * p11.as_f64(),
             )
-            .unwrap()
         } else {
-            top_left * self.value(x, y)
-                + bottom_left * self.value(x, y + 1)
-                + top_right * self.value(x + 1, y)
-                + bottom_right * self.value(x + 1, y + 1)
+            top_left * S::from_f64_fast(p00.as_f64())
+                + bottom_left * S::from_f64_fast(p01.as_f64())
+                + top_right * S::from_f64_fast(p10.as_f64())
+                + bottom_right * S::from_f64_fast(p11.as_f64())
         }
     }
     fn weighted_pair<S: ImageScalar>(
@@ -265,35 +317,136 @@ impl<T: Pixel> Image<'_, T> {
     /// Bilinear interpolation, preserving the upstream multiplication/addition order.
     /// # Panics
     /// Requires `in_bounds(p, 0)`.
+    #[inline]
     #[must_use]
     pub fn interp<S: ImageScalar>(&self, p: &Vector2<S>) -> S {
         assert!(self.in_bounds(p, S::zero()));
         let (ix, iy) = (p.x.as_f64() as usize, p.y.as_f64() as usize);
-        let dx = p.x - S::from_usize(ix).unwrap();
-        let dy = p.y - S::from_usize(iy).unwrap();
+        let dx = p.x - S::from_usize_fast(ix);
+        let dy = p.y - S::from_usize_fast(iy);
         let ddx = S::one() - dx;
         let ddy = S::one() - dy;
-        self.bilinear(ix, iy, [ddx * ddy, ddx * dy, dx * ddy, dx * dy])
+        let stride = self.stride;
+        let base = iy * stride + ix;
+        let s = &self.data[base..base + stride + 2];
+        Self::bilinear_pixels(
+            s[0],
+            s[stride],
+            s[1],
+            s[stride + 1],
+            [ddx * ddy, ddx * dy, dx * ddy, dx * dy],
+        )
     }
     /// Bilinear value with bilinearly interpolated central-difference gradients.
     /// # Panics
     /// Requires `in_bounds(p, 1)`.
+    #[inline]
     #[must_use]
     pub fn interp_grad<S: ImageScalar>(&self, p: &Vector2<S>) -> Vector3<S> {
         assert!(self.in_bounds(p, S::one()));
         let (ix, iy) = (p.x.as_f64() as usize, p.y.as_f64() as usize);
-        let dx = p.x - S::from_usize(ix).unwrap();
-        let dy = p.y - S::from_usize(iy).unwrap();
+        let dx = p.x - S::from_usize_fast(ix);
+        let dy = p.y - S::from_usize_fast(iy);
         let ddx = S::one() - dx;
         let ddy = S::one() - dy;
-        let bilinear = |x, y| self.bilinear(x, y, [ddx * ddy, ddx * dy, dx * ddy, dx * dy]);
-        let half = S::from_f64(0.5).unwrap();
-        Vector3::new(
-            bilinear(ix, iy),
-            half * (bilinear(ix + 1, iy) - bilinear(ix - 1, iy)),
-            half * (bilinear(ix, iy + 1) - bilinear(ix, iy - 1)),
-        )
+        let w = [ddx * ddy, ddx * dy, dx * ddy, dx * dy];
+        let stride = self.stride;
+        let base = (iy - 1) * stride + (ix - 1);
+        let s = &self.data[base..base + 3 * stride + 4];
+        let r0 = 0;
+        let r1 = stride;
+        let r2 = 2 * stride;
+        let r3 = 3 * stride;
+        let p10 = s[r0 + 1];
+        let p20 = s[r0 + 2];
+        let p01 = s[r1];
+        let p11 = s[r1 + 1];
+        let p21 = s[r1 + 2];
+        let p31 = s[r1 + 3];
+        let p02 = s[r2];
+        let p12 = s[r2 + 1];
+        let p22 = s[r2 + 2];
+        let p32 = s[r2 + 3];
+        let p13 = s[r3 + 1];
+        let p23 = s[r3 + 2];
+        let val = Self::bilinear_pixels(p11, p12, p21, p22, w);
+        let right = Self::bilinear_pixels(p21, p22, p31, p32, w);
+        let left = Self::bilinear_pixels(p01, p02, p11, p12, w);
+        let down = Self::bilinear_pixels(p12, p13, p22, p23, w);
+        let up = Self::bilinear_pixels(p10, p11, p20, p21, w);
+        let half = S::half();
+        Vector3::new(val, half * (right - left), half * (down - up))
     }
+}
+impl Image<'_, u16> {
+    /// Fast bilinear interpolation for `u16` images when caller has verified
+    /// `0 <= x < w - 1` and `0 <= y < h - 1`.
+    /// # Panics
+    /// Panics if `(x, y)` lies outside the valid interpolation domain.
+    #[inline]
+    #[must_use]
+    pub fn interp_u16<S: ImageScalar>(&self, x: S, y: S) -> S {
+        debug_assert!(self.in_bounds(&Vector2::new(x, y), S::zero()));
+        let (ix, iy) = (x.to_usize_trunc(), y.to_usize_trunc());
+        let dx = x - S::from_usize_fast(ix);
+        let dy = y - S::from_usize_fast(iy);
+        let ddx = S::one() - dx;
+        let ddy = S::one() - dy;
+        let stride = self.stride;
+        let base = iy * stride + ix;
+        let s = &self.data[base..base + stride + 2];
+        let p00 = S::from_u16_fast(s[0]);
+        let p01 = S::from_u16_fast(s[stride]);
+        let p10 = S::from_u16_fast(s[1]);
+        let p11 = S::from_u16_fast(s[stride + 1]);
+        (ddx * ddy) * p00 + (ddx * dy) * p01 + (dx * ddy) * p10 + (dx * dy) * p11
+    }
+
+    /// Fast bilinear value and central-difference gradients for `u16` images when
+    /// caller has verified `1 <= x < w - 2` and `1 <= y < h - 2`.
+    /// # Panics
+    /// Panics if `(x, y)` lies outside the valid gradient domain.
+    #[inline]
+    #[must_use]
+    pub fn interp_grad_u16<S: ImageScalar>(&self, x: S, y: S) -> Vector3<S> {
+        debug_assert!(self.in_bounds(&Vector2::new(x, y), S::one()));
+        let (ix, iy) = (x.to_usize_trunc(), y.to_usize_trunc());
+        let dx = x - S::from_usize_fast(ix);
+        let dy = y - S::from_usize_fast(iy);
+        let ddx = S::one() - dx;
+        let ddy = S::one() - dy;
+        let w00 = ddx * ddy;
+        let w01 = ddx * dy;
+        let w10 = dx * ddy;
+        let w11 = dx * dy;
+        let stride = self.stride;
+        let base = (iy - 1) * stride + (ix - 1);
+        let s = &self.data[base..base + 3 * stride + 4];
+        let r1 = stride;
+        let r2 = 2 * stride;
+        let r3 = 3 * stride;
+        let p10 = S::from_u16_fast(s[1]);
+        let p20 = S::from_u16_fast(s[2]);
+        let p01 = S::from_u16_fast(s[r1]);
+        let p11 = S::from_u16_fast(s[r1 + 1]);
+        let p21 = S::from_u16_fast(s[r1 + 2]);
+        let p31 = S::from_u16_fast(s[r1 + 3]);
+        let p02 = S::from_u16_fast(s[r2]);
+        let p12 = S::from_u16_fast(s[r2 + 1]);
+        let p22 = S::from_u16_fast(s[r2 + 2]);
+        let p32 = S::from_u16_fast(s[r2 + 3]);
+        let p13 = S::from_u16_fast(s[r3 + 1]);
+        let p23 = S::from_u16_fast(s[r3 + 2]);
+        let val = w00 * p11 + w01 * p12 + w10 * p21 + w11 * p22;
+        let right = w00 * p21 + w01 * p22 + w10 * p31 + w11 * p32;
+        let left = w00 * p01 + w01 * p02 + w10 * p11 + w11 * p12;
+        let down = w00 * p12 + w01 * p13 + w10 * p22 + w11 * p23;
+        let up = w00 * p10 + w01 * p11 + w10 * p20 + w11 * p21;
+        let half = S::half();
+        Vector3::new(val, half * (right - left), half * (down - up))
+    }
+}
+impl<T: Pixel> Image<'_, T> {
     /// Exact derivative of the bilinearly interpolated image.
     /// # Panics
     /// Requires `in_bounds(p, 0)`.
