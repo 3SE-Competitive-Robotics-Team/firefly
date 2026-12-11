@@ -1,5 +1,6 @@
 use super::{GridMap, Index, OBSTACLE_FLAG};
 use crate::VoxelBox;
+#[cfg(test)]
 use crate::observed::brick_address;
 use nalgebra::Vector3;
 
@@ -11,6 +12,7 @@ impl GridMap {
         let local = id.zip_map(&size, i32::rem_euclid);
         (size.x * size.y * local.z + size.x * local.y + local.x) as usize
     }
+    #[cfg(test)]
     pub(super) fn address(&self, id: Index) -> usize {
         let local = id.zip_map(&self.size, i32::rem_euclid);
         brick_address(
@@ -46,6 +48,7 @@ impl GridMap {
             low + (local[i] - low).rem_euclid(self.size[i])
         })
     }
+    #[cfg(test)]
     pub(super) fn contains_position(&self, bounds: VoxelBox, point: Vector3<f64>) -> bool {
         let r = self.parameters.resolution;
         point
@@ -54,6 +57,7 @@ impl GridMap {
             .all(|(i, &v)| v >= bounds.low()[i] as f64 * r && v < bounds.end()[i] as f64 * r)
             && bounds.contains(self.position_to_index(point).map(i64::from).into())
     }
+    #[cfg(test)]
     pub(super) fn is_in_buffer(&self, point: Vector3<f64>) -> bool {
         self.window
             .is_some_and(|b| self.contains_position(b, point))
@@ -299,27 +303,6 @@ impl GridMap {
                 ilz = 0;
             }
         }
-    }
-    pub(super) fn closest_point_in_map(&self, point: Vector3<f64>) -> Vector3<f64> {
-        let bounds = self.window.expect("ray integration initializes the window");
-        let direction = point - self.camera_position;
-        let mut t = 1.0_f64;
-        for i in 0..3 {
-            if direction[i] == 0. {
-                continue;
-            }
-            let edge = if direction[i] > 0. {
-                bounds.end()[i]
-            } else {
-                bounds.low()[i]
-            };
-            t = t.min(
-                (edge as f64 * self.parameters.resolution - self.camera_position[i]) / direction[i],
-            );
-        }
-        // Stay on the ray and strictly inside the last measured voxel.
-        self.camera_position
-            + direction * (t - (self.parameters.resolution * 1e-6 / direction.amax())).max(0.)
     }
 }
 
